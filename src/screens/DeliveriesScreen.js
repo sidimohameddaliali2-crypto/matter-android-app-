@@ -284,6 +284,9 @@ const DeliveriesScreen = ({ navigation, route }) => {
       <View style={[styles.fixedHeader, { paddingTop: insets.top + 16 }]}>
         <Text style={styles.screenTitle}>Deliveries</Text>
 
+        {syncQueue.some(item => item.bagUnderReview) && (
+          <Text style={{ color: colors.blue }}>Bag submissions sent for review.{syncQueue.some(item => item.collectionOpen) ? ' A collection is still open.' : ''}</Text>
+        )}
         {(syncError || syncQueue.some(item => item.status !== 'synced')) && (
           <View style={{ paddingVertical: 10 }}>
             <Text style={{ color: syncError ? colors.danger : colors.blue }}>

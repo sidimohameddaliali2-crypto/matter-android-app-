@@ -1,7 +1,7 @@
 ﻿import AsyncStorage from '@react-native-async-storage/async-storage';
 import api from './api';
 import { deliveryService } from './deliveryService';
-import { toBagResourceId } from '../utils/bagId';
+import { toBagResourceId, bagReviewResponse, hasBagExceptions } from '../utils/bagId';
 
 let storageLock = Promise.resolve();
 let account = null;
@@ -27,6 +27,19 @@ export const isRetryableError = error => {
   return !status || status === 408 || status === 429 || status >= 500;
 };
 
+// Old queues recorded a typed label as QR-verified. Deliver the original
+// label for review without inventing a new acquisition time or method.
+const completionForReplay = data => {
+  const proof = data.proof;
+  if (!(data.bagId || proof?.bagId) || !proof || proof.bagAcquisitions?.length) return data;
+  return { ...data, proof: {
+    ...proof, verified: false,
+    type: proof.type === 'qr_and_photo' ? 'photo_only' : proof.type,
+    deliveryMethod: proof.deliveryMethod === 'qr_verified' ? 'photo_only' : proof.deliveryMethod,
+    notes: proof.notes === 'Delivery verified with QR code' ? 'Bag ID submitted without camera verification' : proof.notes,
+  } };
+};
+
 export const offlineSyncService = {
   SYNC_QUEUE_KEY: 'delivery_sync_queue',
   MAX_SYNC_RETRIES: 5,
@@ -47,7 +60,8 @@ export const offlineSyncService = {
     return locked(async () => {
       if (expectedGeneration !== generation) throw Object.assign(new Error('Session changed. Please try again.'), { retryable: false });
       const queue = await readQueue(key);
-      const existing = queue.find(item => item.deliveryId === resourceId && item.action === action && item.status !== 'synced');
+      const existing = queue.find(item => item.deliveryId === resourceId && item.action === action && item.status !== 'synced'
+        && (action !== 'returnBag' || item.data.eventId === normalized.eventId));
       if (existing?.status === 'syncing' && JSON.stringify(existing.data) === JSON.stringify(normalized)) return existing;
       if (existing && existing.status !== 'syncing') {
         Object.assign(existing, { data: normalized, status: 'pending', error: null, retryable: true });
@@ -92,9 +106,13 @@ export const offlineSyncService = {
       if (currentGeneration !== generation) return;
       let response;
       switch (item.action) {
-        case 'completeDelivery': response = options ? await api.post(`/deliveries/${item.deliveryId}/complete`, item.data, options) : await api.post(`/deliveries/${item.deliveryId}/complete`, item.data); break;
+        case 'completeDelivery': {
+          const payload = completionForReplay(item.data);
+          response = options ? await api.post(`/deliveries/${item.deliveryId}/complete`, payload, options) : await api.post(`/deliveries/${item.deliveryId}/complete`, payload);
+          break;
+        }
         case 'completeDeliveryWithPhoto': {
-          const { photo, proof, bagId, location } = item.data;
+          const { photo, proof, bagId, location } = completionForReplay(item.data);
           const photoUrl = item.data.photoUrl || (photo ? await deliveryService.uploadPhoto(photo, token) : null);
           if (currentGeneration !== generation) return;
           if (photoUrl) await locked(async () => {
@@ -120,14 +138,19 @@ export const offlineSyncService = {
         case 'updateLocation': response = options ? await api.put(`/drivers/${item.data.driverId}/location`, item.data, options) : await api.put(`/drivers/${item.data.driverId}/location`, item.data); break;
         default: throw Object.assign(new Error(`Unknown sync action: ${item.action}`), { retryable: false });
       }
-      await this.updateSyncItemStatus(item.id, 'synced', null, { key });
+      await this.updateSyncItemStatus(item.id, 'synced', null, { key, review: hasBagExceptions(response.data) });
       return response.data;
     } catch (error) {
+      const review = bagReviewResponse(error);
+      if (review && ['returnBag', 'completeDelivery', 'completeDeliveryWithPhoto'].includes(item.action)) {
+        await this.updateSyncItemStatus(item.id, 'synced', null, { key, review: true, collectionOpen: item.action !== 'returnBag' });
+        return review;
+      }
       await this.updateSyncItemStatus(item.id, 'failed', error.message, { key, incrementRetry: true, retryable: isRetryableError(error) });
       throw error;
     }
   },
-  async updateSyncItemStatus(itemId, status, error = null, { incrementRetry = false, retryable, key = keyForAccount() } = {}) {
+  async updateSyncItemStatus(itemId, status, error = null, { incrementRetry = false, retryable, review, collectionOpen, key = keyForAccount() } = {}) {
     return locked(async () => {
       const queue = await readQueue(key);
       const item = queue.find(i => i.id === itemId);
@@ -136,6 +159,8 @@ export const offlineSyncService = {
       item.error = error;
       if (incrementRetry) item.retries = (item.retries || 0) + 1;
       if (retryable !== undefined) item.retryable = retryable;
+      if (review) item.bagUnderReview = true;
+      if (collectionOpen) item.collectionOpen = true;
       item.lastAttempt = new Date().toISOString();
       await AsyncStorage.setItem(key, JSON.stringify(queue));
     });

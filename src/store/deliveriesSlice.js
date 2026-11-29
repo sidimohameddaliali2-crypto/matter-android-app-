@@ -1,6 +1,7 @@
 import { createSlice, createAsyncThunk } from '@reduxjs/toolkit';
 import { driverService } from '../services/driverService';
 import { deliveryService } from '../services/deliveryService';
+import { bagReviewResponse } from '../utils/bagId';
 import { bagService } from '../services/bagService';
 import { offlineSyncService, isRetryableError } from '../services/offlineSyncService';
 import { parseDeliveryResponse, attachDisplayStatus } from '../services/deliveryParser';
@@ -23,7 +24,8 @@ const setLocalStatus = (state, id, status) => {
 };
 const applyQueue = (state, queue) => {
   for (const item of queue) {
-    if (item.retryable === false && item.status !== 'synced') continue;
+    if (item.data?.proof?.type === 'bag_collection' && item.status !== 'synced') continue;
+    if (item.collectionOpen || (item.retryable === false && item.status !== 'synced')) continue;
     if (item.action === 'completeDelivery' || item.action === 'completeDeliveryWithPhoto') setLocalStatus(state, item.deliveryId, 'delivered');
     else if (item.action === 'updateStatus') setLocalStatus(state, item.deliveryId, item.data.status);
   }
@@ -95,6 +97,7 @@ export const completeDelivery = createAsyncThunk(
       });
       return response;
     } catch (error) {
+      if (bagReviewResponse(error)) return rejectWithValue('Bag submitted for review. The collection is still open.');
       return saveForRetry(error, deliveryId, 'completeDelivery', {
         status: 'delivered',
         proof,
@@ -124,13 +127,15 @@ export const updateDeliveryStatus = createAsyncThunk(
 // RETURN BAG - submit bag return
 export const returnBag = createAsyncThunk(
   'deliveries/returnBag',
-  async ({ bagId, notes, photoUrl }, { rejectWithValue }) => {
+  async ({ bagId, notes, photoUrl, acquisition, eventId }, { rejectWithValue }) => {
     const session = offlineSyncService.getSessionGeneration();
     try {
-      const response = await bagService.returnBag(bagId, notes, photoUrl);
+      const response = await bagService.returnBag(bagId, notes, photoUrl, { acquisition, eventId });
       return response;
     } catch (error) {
-      return saveForRetry(error, bagId, 'returnBag', { bagId, notes, photoUrl }, rejectWithValue, session);
+      const review = bagReviewResponse(error);
+      if (review) return review;
+      return saveForRetry(error, bagId, 'returnBag', { bagId, notes, photoUrl, acquisition, eventId }, rejectWithValue, session);
     }
   }
 );
@@ -263,7 +268,7 @@ const deliveriesSlice = createSlice({
       .addCase(completeDelivery.fulfilled, (state, action) => {
         if (action.meta.requestId && !state.requests?.completeDelivery?.includes(action.meta.requestId)) return;
         state.requests.completeDelivery = (state.requests.completeDelivery || []).filter(id => id !== action.meta.requestId);
-        setLocalStatus(state, action.meta.arg.deliveryId, 'delivered');
+        if (!(action.payload?.queued && action.meta.arg.proof?.type === 'bag_collection')) setLocalStatus(state, action.meta.arg.deliveryId, 'delivered');
         if (action.payload?.queueItem) state.syncQueue = [...state.syncQueue.filter(i => i.id !== action.payload.queueItem.id), action.payload.queueItem];
         state.syncStatus = 'idle';
         state.syncError = null;
