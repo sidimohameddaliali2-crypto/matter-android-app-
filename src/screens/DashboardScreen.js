@@ -7,6 +7,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { fetchDriverDeliveries } from '../store/deliveriesSlice';
 import { isAvailableDeliveryDay } from '../utils/uaeTime';
 import logger from '../utils/logger';
+import PendingHandovers from '../components/PendingHandovers';
 import MatterLogo from '../components/MatterLogo';
 import NotificationsModal from '../components/NotificationsModal';
 import { colors } from '../theme/matterTheme';
@@ -192,14 +193,15 @@ const DashboardScreen = ({ navigation }) => {
         </View>
       )}
 
-      <Text style={styles.sectionLabel}>Bags to return</Text>
+      <PendingHandovers key={user?.id || user?._id} />
+      <Text style={styles.sectionLabel}>Bag collections</Text>
       <TouchableOpacity
         style={styles.returnsCard}
         activeOpacity={0.85}
         onPress={() => navigation?.navigate('BagReturn')}
       >
-        <Text style={styles.returnsCardText}>Return empty bags at the depot</Text>
-        <Text style={styles.returnsCardLink}>Scan returns →</Text>
+        <Text style={styles.returnsCardText}>Record bags collected from customers</Text>
+        <Text style={styles.returnsCardLink}>Scan collections →</Text>
       </TouchableOpacity>
     </ScrollView>
 

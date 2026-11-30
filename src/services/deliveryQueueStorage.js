@@ -17,7 +17,10 @@ export async function readQueue(key) {
   const raw = await AsyncStorage.getItem(key);
   const queue = raw ? JSON.parse(raw) : [];
   if (!Array.isArray(queue)) throw new Error('Invalid offline queue. Saved actions have not been overwritten.');
-  return queue;
+  // Older versions marked an open collection synced. Recover surviving
+  // entries before photo ownership and queue cleanup inspect their status.
+  return queue.map(item => item.status === 'synced' && item.collectionOpen
+    ? { ...item, status: 'needs_review', retryable: false } : item);
 }
 
 // Retain the unscoped legacy queue without assigning it to another login.

@@ -6,7 +6,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useIsFocused } from '@react-navigation/native';
 import { useDispatch } from 'react-redux';
 import { returnBag } from '../store/deliveriesSlice';
-import { isBagCode, toBagScanCode } from '../utils/bagId';
+import { isBagCode, toBagScanCode, bagAcquisition, returnEvidence, hasBagExceptions } from '../utils/bagId';
 
 const QRScannerScreen = ({ navigation, route }) => {
   const dispatch = useDispatch();
@@ -15,7 +15,9 @@ const QRScannerScreen = ({ navigation, route }) => {
   const active = useRef(false);
   useEffect(() => {
     active.current = isFocused;
+    locked.current = false;
     setScanned(false);
+    setManualCode('');
     setShowSuccess(false);
     setReturning(false);
     return () => { active.current = false; clearTimeout(successTimer.current); };
@@ -24,9 +26,10 @@ const QRScannerScreen = ({ navigation, route }) => {
   const [permission, requestPermission] = useCameraPermissions();
   const [scanned, setScanned] = useState(false);
   const [showSuccess, setShowSuccess] = useState(false);
-  const [manualCode, setManualCode] = useState('BAG-0');
+  const [manualCode, setManualCode] = useState('');
   const [returning, setReturning] = useState(false);
-  const [returnQueued, setReturnQueued] = useState(false);
+  const [feedback, setFeedback] = useState('');
+  const locked = useRef(false);
   const [isFlashOn, setIsFlashOn] = useState(false);
 
   const { mode, deliveryId } = route.params || {};
@@ -37,6 +40,17 @@ const QRScannerScreen = ({ navigation, route }) => {
     }
   }, [permission]);
 
+  const skipBag = () => {
+    if (locked.current) return;
+    locked.current = true;
+    navigation.navigate({ name: 'DeliveryDetails', params: { deliveryId, qrSkipped: true, scannedBagId: undefined, acquisition: undefined }, merge: true });
+  };
+  const skipButton = mode === 'delivery' && (
+    <TouchableOpacity onPress={skipBag} className="p-3 items-center">
+      <Text className="text-white font-semibold">Continue with photo only</Text>
+    </TouchableOpacity>
+  );
+
   if (!isFocused || !permission) return <View />;
 
   if (!permission.granted) {
@@ -46,11 +60,15 @@ const QRScannerScreen = ({ navigation, route }) => {
         <TouchableOpacity className="bg-iosBlue px-4 py-4 rounded-lg mt-5" onPress={requestPermission}>
           <Text className="text-white text-base font-bold text-center">Grant Permission</Text>
         </TouchableOpacity>
+        {skipButton}
       </View>
     );
   }
 
-  const processBagCode = (rawCode) => {
+  const processBagCode = (rawCode, method) => {
+    if (locked.current) return;
+    locked.current = true;
+    setScanned(true);
     if (!isBagCode(rawCode)) {
       handleInvalidScan();
       return;
@@ -58,21 +76,21 @@ const QRScannerScreen = ({ navigation, route }) => {
 
     if (mode === 'return') {
       // bagService normalizes to the REST resource-id format internally.
-      handleReturnScan(rawCode.toString().trim().toUpperCase());
+      handleReturnScan(rawCode.toString().trim().toUpperCase(), bagAcquisition(method));
     } else {
       // Delivery-completion proof carries the literal QR scan-code format.
-      handleDeliveryScan(toBagScanCode(rawCode));
+      handleDeliveryScan(toBagScanCode(rawCode), bagAcquisition(method));
     }
   };
 
   const handleBarcodeScanned = ({ type, data }) => {
     if (active.current && !scanned) {
-      setScanned(true);
-      processBagCode(data);
+      processBagCode(data, 'qr');
     }
   };
 
-  const handleDeliveryScan = (bagId) => {
+  const handleDeliveryScan = (bagId, acquisition) => {
+    setFeedback(acquisition.method === 'qr' ? 'Bag scanned. Submitting delivery proof next.' : 'Bag ID entered manually. Submitting delivery proof next.');
     setShowSuccess(true);
     
     successTimer.current = setTimeout(() => {
@@ -82,29 +100,34 @@ const QRScannerScreen = ({ navigation, route }) => {
         params: {
           deliveryId,
           scannedBagId: bagId,
+          acquisition,
+          qrSkipped: false,
         },
         merge: true,
       });
     }, 1500);
   };
 
-  const handleReturnScan = async (bagId) => {
+  const handleReturnScan = async (bagId, acquisition) => {
     setReturning(true);
     try {
-      const result = await dispatch(returnBag({ bagId, notes: '', photoUrl: null })).unwrap();
+      const result = await dispatch(returnBag({ bagId, notes: '', photoUrl: null, ...returnEvidence(acquisition) })).unwrap();
       if (!active.current) return;
-      setReturnQueued(!!result?.queued);
+      const message = hasBagExceptions(result) ? 'Bag submitted for review.'
+        : result?.queued ? 'Bag collection saved offline.' : 'Bag collection recorded. Warehouse receipt is still required.';
+      setFeedback(message);
       setShowSuccess(true);
       successTimer.current = setTimeout(() => {
         setShowSuccess(false);
         setReturning(false);
-        Alert.alert(result?.queued ? 'Saved offline' : 'Bag Returned', result?.queued ? `Bag ${bagId} saved offline for sync` : `Bag ${bagId} has been returned successfully`, [
+        Alert.alert('Bag collection', message, [
           { text: 'OK', onPress: () => navigation.navigate('BagReturn') },
         ]);
       }, 1500);
     } catch (error) {
       if (!active.current) return;
       setReturning(false);
+      locked.current = false;
       setScanned(false);
       Alert.alert(
         'Return Failed',
@@ -116,7 +139,7 @@ const QRScannerScreen = ({ navigation, route }) => {
 
   const handleInvalidScan = () => {
     Alert.alert('Invalid QR Code', 'Please scan a valid bag QR code', [
-      { text: 'Try Again', onPress: () => setScanned(false) }
+      { text: 'Try Again', onPress: () => { locked.current = false; setScanned(false); } }
     ]);
   };
 
@@ -126,8 +149,7 @@ const QRScannerScreen = ({ navigation, route }) => {
       return;
     }
 
-    setScanned(true);
-    processBagCode(manualCode);
+    processBagCode(manualCode, 'manual');
   };
 
   const getTitle = () => mode === 'return' ? 'Scan Bag for Return' : 'Scan Bag QR Code';
@@ -199,7 +221,7 @@ const QRScannerScreen = ({ navigation, route }) => {
                 autoCapitalize="characters"
                 autoCorrect={false}
                 editable={!showSuccess}
-                placeholder="BAG-0"
+                placeholder="Printed bag ID"
                 placeholderTextColor="#9CA3AF"
                 className="bg-white rounded-xl px-4 py-3 text-base text-neutral-900"
               />
@@ -207,23 +229,17 @@ const QRScannerScreen = ({ navigation, route }) => {
                 className="mt-3 rounded-xl px-4 py-3 items-center"
                 style={{ backgroundColor: showSuccess ? '#6B7280' : '#0A84FF' }}
                 onPress={handleManualSubmit}
-                disabled={showSuccess}
+                disabled={scanned}
               >
                 <Text className="text-white font-semibold">Submit Code</Text>
               </TouchableOpacity>
             </View>
             
+            {skipButton}
             {!scanned && (
               <View className="flex-row items-center bg-white/10 px-3 py-1.5 rounded-2xl gap-1.5">
                 <Ionicons name="scan" size={16} color="white" />
                 <Text className="text-white text-xs font-medium">Auto-scanning enabled</Text>
-              </View>
-            )}
-            
-            {scanned && !showSuccess && (
-              <View className="flex-row items-center bg-green-500/20 px-3 py-1.5 rounded-2xl gap-1.5 border border-green-500/30">
-                <Ionicons name="checkmark-circle" size={16} color="#34C759" />
-                <Text className="text-green-500 text-xs font-medium">QR Code Detected</Text>
               </View>
             )}
           </View>
@@ -243,9 +259,9 @@ const QRScannerScreen = ({ navigation, route }) => {
                 <View className="mb-5">
                   <Ionicons name="checkmark-circle" size={80} color="#34C759" />
                 </View>
-                <Text className="text-white text-2xl font-bold mb-2">Success!</Text>
+                <Text className="text-white text-2xl font-bold mb-2">Bag submission</Text>
                 <Text className="text-white/80 text-base text-center mb-5">
-                  {mode === 'return' ? (returnQueued ? 'Bag return saved offline' : 'Bag returned successfully') : 'Bag scanned. Submitting delivery proof next.'}
+                  {feedback}
                 </Text>
                 <View className="w-5 h-5 rounded-full border-2 border-green-500 border-t-transparent" />
               </>
