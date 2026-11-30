@@ -31,7 +31,7 @@ component TabPill inherits Rectangle {
 }
 
 component DeliveryCard inherits Rectangle {
-    in property <StopRow> row;
+    in property <StopRow> stop;
     height: inner.preferred-height;
     background: transparent;
     inner := VerticalLayout {
@@ -43,7 +43,7 @@ component DeliveryCard inherits Rectangle {
             HorizontalLayout {
                 Rectangle {
                     width: 5px;
-                    background: row.status-kind == "delivered" ? Theme.lime : row.status-kind == "failed" ? Theme.danger : row.status-kind == "collection" ? Theme.purple : Theme.blue;
+                    background: stop.status-kind == "delivered" ? Theme.lime : stop.status-kind == "failed" ? Theme.danger : stop.status-kind == "collection" ? Theme.purple : Theme.blue;
                 }
                 VerticalLayout {
                     padding: 14px;
@@ -56,7 +56,7 @@ component DeliveryCard inherits Rectangle {
                             border-radius: 8px;
                             background: Theme.bg;
                             Text {
-                                text: row.stop-number;
+                                text: stop.stop-number;
                                 color: Theme.muted;
                                 font-size: 11px;
                                 font-weight: 700;
@@ -65,7 +65,7 @@ component DeliveryCard inherits Rectangle {
                             }
                         }
                         Text {
-                            text: row.name;
+                            text: stop.name;
                             color: Theme.text;
                             font-size: 17px;
                             font-weight: 700;
@@ -73,7 +73,7 @@ component DeliveryCard inherits Rectangle {
                             horizontal-stretch: 1;
                             vertical-alignment: center;
                         }
-                        if row.change-active: Rectangle {
+                        if stop.change-active: Rectangle {
                             width: 8px;
                             height: 8px;
                             border-radius: 4px;
@@ -82,13 +82,13 @@ component DeliveryCard inherits Rectangle {
                         Rectangle {
                             height: 24px;
                             border-radius: 12px;
-                            background: row.status-kind == "delivered" ? Theme.lime : row.status-kind == "failed" ? Theme.danger : row.status-kind == "collection" ? Theme.purple : Theme.blue;
+                            background: stop.status-kind == "delivered" ? Theme.lime : stop.status-kind == "failed" ? Theme.danger : stop.status-kind == "collection" ? Theme.purple : Theme.blue;
                             VerticalLayout {
                                 padding-left: 10px;
                                 padding-right: 10px;
                                 alignment: center;
                                 Text {
-                                    text: row.status-label;
+                                    text: stop.status-label;
                                     color: Theme.bg-alt;
                                     font-size: 11px;
                                     font-weight: 700;
@@ -108,7 +108,7 @@ component DeliveryCard inherits Rectangle {
                                 padding-right: 8px;
                                 alignment: center;
                                 Text {
-                                    text: row.zone;
+                                    text: stop.zone;
                                     color: Theme.blue;
                                     font-size: 11px;
                                     font-weight: 700;
@@ -116,7 +116,7 @@ component DeliveryCard inherits Rectangle {
                             }
                         }
                         Text {
-                            text: row.address;
+                            text: stop.address;
                             color: Theme.paper;
                             font-size: 13px;
                             overflow: elide;
@@ -135,7 +135,7 @@ component DeliveryCard inherits Rectangle {
                                 padding-right: 10px;
                                 alignment: center;
                                 Text {
-                                    text: row.bags-label;
+                                    text: stop.bags-label;
                                     color: Theme.blue;
                                     font-size: 11px;
                                     font-weight: 700;
@@ -143,20 +143,20 @@ component DeliveryCard inherits Rectangle {
                             }
                         }
                         Text {
-                            text: "⏱ " + row.time-label;
+                            text: "⏱ " + stop.time-label;
                             color: Theme.muted;
                             font-size: 13px;
                             font-weight: 600;
                             vertical-alignment: center;
                         }
                     }
-                    if row.note != "": Rectangle {
+                    if stop.note != "": Rectangle {
                         background: Theme.bg;
                         border-radius: 14px;
                         VerticalLayout {
                             padding: 10px;
                             Text {
-                                text: row.note;
+                                text: stop.note;
                                 color: Theme.paper;
                                 font-size: 13px;
                                 wrap: word-wrap;
@@ -167,7 +167,7 @@ component DeliveryCard inherits Rectangle {
             }
             TouchArea {
                 clicked => {
-                    AppState.open-delivery(root.row.id);
+                    AppState.open-delivery(root.stop.id);
                 }
             }
         }
@@ -286,11 +286,13 @@ export component DeliveriesScreen inherits Rectangle {
                 }
             }
         }
-        if AppState.list-loading: Text {
-            text: "Loading deliveries...";
-            color: Theme.muted;
-            horizontal-alignment: center;
+        if AppState.list-loading: VerticalLayout {
             padding-top: 24px;
+            Text {
+                text: "Loading deliveries...";
+                color: Theme.muted;
+                horizontal-alignment: center;
+            }
         }
         if !AppState.list-loading && AppState.list-empty: VerticalLayout {
             padding-top: 48px;
@@ -314,7 +316,7 @@ export component DeliveriesScreen inherits Rectangle {
         if !AppState.list-loading && !AppState.list-empty: ListView {
             vertical-stretch: 1;
             for row in AppState.rows: DeliveryCard {
-                row: row;
+                stop: row;
             }
         }
     }

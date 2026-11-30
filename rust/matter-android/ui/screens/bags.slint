@@ -108,11 +108,13 @@ export component BagsScreen inherits Rectangle {
                 font-size: 13px;
                 wrap: word-wrap;
             }
-            if AppState.bag-empty: Text {
-                text: "No bags scanned yet";
-                color: Theme.muted;
-                horizontal-alignment: center;
+            if AppState.bag-empty: VerticalLayout {
                 padding-top: 12px;
+                Text {
+                    text: "No bags scanned yet";
+                    color: Theme.muted;
+                    horizontal-alignment: center;
+                }
             }
             if !AppState.bag-empty: ListView {
                 vertical-stretch: 1;

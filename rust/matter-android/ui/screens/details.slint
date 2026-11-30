@@ -174,17 +174,19 @@ export component DetailsScreen inherits Rectangle {
                 AppState.report-failed();
             }
         }
-        Text {
-            text: "Cancel";
-            color: Theme.muted;
-            font-weight: 700;
-            horizontal-alignment: center;
-        }
-        TouchArea {
+        Rectangle {
             height: 36px;
-            y: parent.height - 36px;
-            clicked => {
-                AppState.cancel-fail();
+            Text {
+                text: "Cancel";
+                color: Theme.muted;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                clicked => {
+                    AppState.cancel-fail();
+                }
             }
         }
     }
@@ -239,7 +241,7 @@ export component DetailsScreen inherits Rectangle {
     if AppState.details-step == "details": Flickable {
         width: 100%;
         height: 100%;
-        viewport-height: body.preferred-height;
+        content-height: body.preferred-height;
         body := VerticalLayout {
             padding: 20px;
             padding-top: 28px;
@@ -529,12 +531,14 @@ export component DetailsScreen inherits Rectangle {
                         }
                     }
                 }
-                if !AppState.is-delivered: Text {
-                    text: "Can't deliver? Report an issue";
-                    color: Theme.muted;
-                    font-weight: 600;
-                    horizontal-alignment: center;
+                if !AppState.is-delivered: VerticalLayout {
                     padding-top: 8px;
+                    Text {
+                        text: "Can't deliver? Report an issue";
+                        color: Theme.muted;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
                 }
                 if !AppState.is-delivered: TouchArea {
                     height: 36px;

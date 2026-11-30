@@ -288,6 +288,7 @@ mod imp {
     }
 }
 
+#[cfg(any(test, target_os = "android"))]
 fn fix_from_array(buf: [f64; 3]) -> Fix {
     Fix {
         latitude: buf[0],

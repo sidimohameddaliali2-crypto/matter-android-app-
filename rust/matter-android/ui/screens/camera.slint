@@ -111,7 +111,7 @@ export component CameraScreen inherits Rectangle {
                 glyph: AppState.camera-flash ? "⚡" : "⚡";
                 on: AppState.camera-flash;
                 clicked => {
-                    AppState.camera-flash();
+                    AppState.toggle-camera-flash();
                 }
             }
         }

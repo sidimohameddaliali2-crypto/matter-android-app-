@@ -79,6 +79,13 @@ struct KeptTimers {
     taps: Timer,
 }
 
+impl KeptTimers {
+    /// The timers only exist so their callbacks stay scheduled for `ui.run()`.
+    fn keep_alive(&self) {
+        let _ = (&self.qr, &self.location, &self.taps);
+    }
+}
+
 pub fn start_host() {
     launch();
 }
@@ -108,6 +115,7 @@ fn launch() {
     let boot_ctx = Arc::clone(&ctx);
     std::thread::spawn(move || boot(&boot_ctx));
     let timers = start_timers(&ctx);
+    timers.keep_alive();
     if let Err(err) = ui.run() {
         eprintln!("ui run: {err}");
     }
@@ -266,16 +274,16 @@ fn wire(ui: &AppWindow, ctx: &Arc<Ctx>) {
         let ctx = Arc::clone(ctx);
         move || {
             with_ui(&ctx, |ui| {
-                ui.global::<AppState>().set_details_step(ss("fail"))
-            })
+                ui.global::<AppState>().set_details_step(ss("fail"));
+            });
         }
     });
     state.on_cancel_fail({
         let ctx = Arc::clone(ctx);
         move || {
             with_ui(&ctx, |ui| {
-                ui.global::<AppState>().set_details_step(ss("details"))
-            })
+                ui.global::<AppState>().set_details_step(ss("details"));
+            });
         }
     });
     state.on_pick_fail_reason({
@@ -343,7 +351,7 @@ fn wire(ui: &AppWindow, ctx: &Arc<Ctx>) {
         let ctx = Arc::clone(ctx);
         move || close_camera(&ctx)
     });
-    state.on_camera_flash({
+    state.on_toggle_camera_flash({
         let ctx = Arc::clone(ctx);
         move || toggle_camera_flash(&ctx)
     });
@@ -359,7 +367,7 @@ fn wire(ui: &AppWindow, ctx: &Arc<Ctx>) {
         let ctx = Arc::clone(ctx);
         move || close_qr(&ctx)
     });
-    state.on_qr_flash({
+    state.on_toggle_qr_flash({
         let ctx = Arc::clone(ctx);
         move || toggle_qr_flash(&ctx)
     });
@@ -441,7 +449,7 @@ fn wire(ui: &AppWindow, ctx: &Arc<Ctx>) {
         move || {
             lock(&ctx.store).mark_all_read();
             with_ui(&ctx, |ui| {
-                ui.global::<AppState>().set_notifications_open(true)
+                ui.global::<AppState>().set_notifications_open(true);
             });
             publish(&ctx);
         }
@@ -450,8 +458,8 @@ fn wire(ui: &AppWindow, ctx: &Arc<Ctx>) {
         let ctx = Arc::clone(ctx);
         move || {
             with_ui(&ctx, |ui| {
-                ui.global::<AppState>().set_notifications_open(false)
-            })
+                ui.global::<AppState>().set_notifications_open(false);
+            });
         }
     });
     state.on_open_note({
@@ -462,16 +470,16 @@ fn wire(ui: &AppWindow, ctx: &Arc<Ctx>) {
         let ctx = Arc::clone(ctx);
         move || {
             with_ui(&ctx, |ui| {
-                ui.global::<AppState>().set_sign_out_confirm(true)
-            })
+                ui.global::<AppState>().set_sign_out_confirm(true);
+            });
         }
     });
     state.on_cancel_sign_out({
         let ctx = Arc::clone(ctx);
         move || {
             with_ui(&ctx, |ui| {
-                ui.global::<AppState>().set_sign_out_confirm(false)
-            })
+                ui.global::<AppState>().set_sign_out_confirm(false);
+            });
         }
     });
     state.on_confirm_sign_out({
@@ -1484,7 +1492,7 @@ fn apply_route(state: &AppState, snap: &Extra) {
         state.set_route_note_visible(!stop.note.is_empty());
         state.set_route_maps_enabled(stop.latitude != 0.0 || stop.longitude != 0.0);
         state.set_route_action(ss(if stop.kind == "collection" {
-            "Scan bags & complete"
+            "Scan collection & complete"
         } else {
             "Scan bags & complete"
         }));

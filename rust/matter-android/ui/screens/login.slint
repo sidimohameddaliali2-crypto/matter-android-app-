@@ -52,12 +52,14 @@ export component LoginScreen inherits Rectangle {
                 secret: true;
                 text <=> AppState.password;
             }
-            if AppState.login-error != "": Text {
-                text: AppState.login-error;
-                color: Theme.danger;
-                font-size: 13px;
-                wrap: word-wrap;
+            if AppState.login-error != "": VerticalLayout {
                 padding-top: 6px;
+                Text {
+                    text: AppState.login-error;
+                    color: Theme.danger;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
             }
             VerticalLayout {
                 padding-top: 22px;
