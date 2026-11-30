@@ -31,6 +31,7 @@ export const offlineSyncService = {
   SYNC_QUEUE_KEY: 'delivery_sync_queue',
   MAX_SYNC_RETRIES: 5,
   getSessionGeneration: () => generation,
+  getAccountId: () => account,
   // Keep unsent work for its owner. Retain the old unscoped queue without
   // assigning it to an arbitrary login, since its owner cannot be determined.
   async configureAccount(id) {
@@ -90,6 +91,10 @@ export const offlineSyncService = {
       const token = await AsyncStorage.getItem('token');
       const options = token ? { headers: { Authorization: `Bearer ${token}` } } : undefined;
       if (currentGeneration !== generation) return;
+      const binding = item.data?.proof?.cameraBinding;
+      if (binding && (binding.orderId !== item.deliveryId || binding.actorId !== account)) {
+        throw Object.assign(new Error('Photo belongs to another delivery or account.'), { retryable: false });
+      }
       let response;
       switch (item.action) {
         case 'completeDelivery': response = options ? await api.post(`/deliveries/${item.deliveryId}/complete`, item.data, options) : await api.post(`/deliveries/${item.deliveryId}/complete`, item.data); break;
@@ -103,6 +108,7 @@ export const offlineSyncService = {
             if (saved) saved.data.photoUrl = photoUrl;
             await AsyncStorage.setItem(key, JSON.stringify(queue));
           });
+          if (currentGeneration !== generation) return;
           const payload = {
             status: 'delivered',
             proof: { ...proof, images: photoUrl ? [photoUrl] : (proof?.images || []), photoUrl: photoUrl || proof?.photoUrl || null },

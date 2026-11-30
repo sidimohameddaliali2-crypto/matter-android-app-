@@ -64,11 +64,6 @@ export const deliveryService = {
 
   // DELIVERY STATUS UPDATES
   async completeDelivery(id, data) {
-    logger.log('📤 Submitting delivery completion:', {
-      deliveryId: id,
-      proof: data.proof,
-      status: data.status
-    });
     const response = await api.post(`/deliveries/${id}/complete`, data);
     return response.data;
   },

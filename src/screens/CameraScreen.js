@@ -4,13 +4,16 @@ import { View, Text, TouchableOpacity, Alert, Image, ActivityIndicator, StyleShe
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImageManipulator from 'expo-image-manipulator';
 import * as MediaLibrary from 'expo-media-library';
+import * as Location from 'expo-location';
 import { Ionicons } from '@expo/vector-icons';
 import logger from '../utils/logger';
 import { useIsFocused } from '@react-navigation/native';
 import { persistProofPhoto, deletePhotoFile } from '../services/photoStorage';
+import { offlineSyncService } from '../services/offlineSyncService';
+import { cameraEvidence, canBindCamera, foregroundPosition } from '../services/cameraProof';
 
 const CameraScreen = ({ navigation, route }) => {
-  const { source } = route.params || {};
+  const { source, deliveryId } = route.params || {};
   const [permission, requestPermission] = useCameraPermissions();
   const [isFlashOn, setIsFlashOn] = useState(false);
   const [photo, setPhoto] = useState(null);
@@ -22,6 +25,7 @@ const CameraScreen = ({ navigation, route }) => {
   const captureLock = useRef(false);
   const generation = useRef(0);
   const ownedPhoto = useRef(null);
+  const locationPermission = useRef(null);
 
   useEffect(() => {
     setIsCameraReady(false);
@@ -34,7 +38,13 @@ const CameraScreen = ({ navigation, route }) => {
       ownedPhoto.current = null;
       deletePhotoFile(abandoned?.uri);
     };
-  }, [isFocused]);
+  }, [isFocused, deliveryId]);
+
+  useEffect(() => {
+    if (!isFocused || !permission?.granted || !canBindCamera(deliveryId, offlineSyncService.getAccountId())) return;
+    locationPermission.current = Location.requestForegroundPermissionsAsync().catch(() => null);
+    return () => { locationPermission.current = null; };
+  }, [isFocused, deliveryId, permission?.granted]);
 
   useEffect(() => {
     if (permission && !permission.granted && permission.canAskAgain) {
@@ -46,13 +56,19 @@ const CameraScreen = ({ navigation, route }) => {
     if (!isFocused || !cameraRef.current || !isCameraReady || captureLock.current) return;
     captureLock.current = true;
     const captureGeneration = generation.current;
-    const isCurrent = () => captureGeneration === generation.current;
+    const session = offlineSyncService.getSessionGeneration();
+    const actorId = offlineSyncService.getAccountId();
+    const isCurrent = () => captureGeneration === generation.current && session === offlineSyncService.getSessionGeneration();
     let raw;
     let compressed;
     let saved;
     setIsCapturing(true);
     try {
-      raw = await cameraRef.current.takePictureAsync({ quality: 1, base64: false, skipProcessing: true });
+      const bind = canBindCamera(deliveryId, actorId);
+      const position = bind ? foregroundPosition(locationPermission.current, Location.Accuracy.High) : null;
+      const started = Date.now();
+      raw = await cameraRef.current.takePictureAsync({ quality: 1, base64: false, skipProcessing: true, exif: bind });
+      const finished = Date.now();
       if (!isCurrent()) return;
       setCompressing(true);
       compressed = await ImageManipulator.manipulateAsync(
@@ -72,6 +88,11 @@ const CameraScreen = ({ navigation, route }) => {
         logger.warn('Could not save delivery photo to gallery:', error?.message || error);
       }
       if (!isCurrent()) return;
+      if (deliveryId) {
+        const evidence = cameraEvidence({ orderId: deliveryId, actorId, exif: raw.exif, started, finished, position: await position });
+        if (!isCurrent()) return;
+        saved = { ...saved, capture: { orderId: deliveryId, actorId, session, evidence } };
+      }
       ownedPhoto.current = saved;
       setIsCameraReady(false);
       setPhoto(saved);
@@ -84,7 +105,7 @@ const CameraScreen = ({ navigation, route }) => {
     } finally {
       await Promise.all([deletePhotoFile(raw?.uri), deletePhotoFile(compressed?.uri), deletePhotoFile(saved?.uri)]);
       captureLock.current = false;
-      if (isCurrent()) {
+      if (captureGeneration === generation.current) {
         setCompressing(false);
         setIsCapturing(false);
       }
@@ -103,6 +124,10 @@ const CameraScreen = ({ navigation, route }) => {
 
   const handleConfirm = () => {
     if (!photo) return;
+    if (photo.capture && (photo.capture.session !== offlineSyncService.getSessionGeneration() || photo.capture.orderId !== deliveryId)) {
+      handleRetake();
+      return;
+    }
     ownedPhoto.current = null; // DeliveryDetails/offline queue now owns this file.
     navigation.navigate({
       name: 'DeliveryDetails',
