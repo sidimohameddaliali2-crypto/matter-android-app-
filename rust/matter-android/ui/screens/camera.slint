@@ -1,0 +1,228 @@
+import { Theme } from "../theme.slint";
+import { AppState } from "../state.slint";
+import { PrimaryButton } from "../widgets.slint";
+
+component RoundIcon inherits Rectangle {
+    callback clicked();
+    in property <string> glyph;
+    in property <bool> on: false;
+    width: 40px;
+    height: 40px;
+    border-radius: 20px;
+    background: root.on ? #eab308cc : #00000088;
+    Text {
+        text: root.glyph;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        font-weight: 700;
+    }
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component Frame inherits Rectangle {
+    background: transparent;
+    border-width: 0px;
+    Rectangle {
+        width: 28px;
+        height: 28px;
+        x: 0;
+        y: 0;
+        border-width: 3px;
+        border-color: Theme.blue;
+        border-radius: 8px;
+        background: transparent;
+    }
+    Rectangle {
+        width: 28px;
+        height: 28px;
+        x: parent.width - self.width;
+        y: 0;
+        border-width: 3px;
+        border-color: Theme.blue;
+        border-radius: 8px;
+    }
+    Rectangle {
+        width: 28px;
+        height: 28px;
+        x: 0;
+        y: parent.height - self.height;
+        border-width: 3px;
+        border-color: Theme.blue;
+        border-radius: 8px;
+    }
+    Rectangle {
+        width: 28px;
+        height: 28px;
+        x: parent.width - self.width;
+        y: parent.height - self.height;
+        border-width: 3px;
+        border-color: Theme.blue;
+        border-radius: 8px;
+    }
+}
+
+export component CameraScreen inherits Rectangle {
+    background: Theme.black;
+    if !AppState.camera-granted: VerticalLayout {
+        alignment: center;
+        padding: 24px;
+        spacing: 16px;
+        Text {
+            text: "We need your permission to use the camera";
+            color: Theme.text;
+            font-size: 16px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if AppState.camera-error != "": Text {
+            text: AppState.camera-error;
+            color: Theme.danger;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        PrimaryButton {
+            label: "Grant";
+            fill: Theme.blue;
+            label-color: Theme.text;
+            clicked => {
+                AppState.camera-grant();
+            }
+        }
+    }
+    if AppState.camera-granted: VerticalLayout {
+        padding: 20px;
+        padding-top: 36px;
+        padding-bottom: 24px;
+        spacing: 12px;
+        HorizontalLayout {
+            alignment: space-between;
+            RoundIcon {
+                glyph: "✕";
+                clicked => {
+                    AppState.camera-close();
+                }
+            }
+            RoundIcon {
+                glyph: AppState.camera-flash ? "⚡" : "⚡";
+                on: AppState.camera-flash;
+                clicked => {
+                    AppState.camera-flash();
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            background: #0a1230;
+            border-radius: 24px;
+            border-width: 1px;
+            border-color: Theme.border;
+            Frame {
+                width: 220px;
+                height: 220px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+            }
+            Text {
+                text: "Camera";
+                color: Theme.text;
+                font-size: 22px;
+                font-weight: 800;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        if AppState.camera-status != "": Text {
+            text: AppState.camera-status;
+            color: Theme.text;
+            horizontal-alignment: center;
+            font-size: 13px;
+        }
+        if AppState.camera-error != "": Text {
+            text: AppState.camera-error;
+            color: Theme.danger;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            font-size: 13px;
+        }
+        if AppState.camera-has-photo: VerticalLayout {
+            spacing: 10px;
+            Text {
+                text: AppState.camera-photo;
+                color: Theme.muted;
+                font-size: 12px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 48px;
+                    border-radius: 12px;
+                    background: #4b5563;
+                    Text {
+                        text: "Retake";
+                        color: Theme.text;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        clicked => {
+                            AppState.camera-retake();
+                        }
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 48px;
+                    border-radius: 12px;
+                    background: Theme.blue;
+                    Text {
+                        text: "Use Photo";
+                        color: Theme.text;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        clicked => {
+                            AppState.camera-use();
+                        }
+                    }
+                }
+            }
+        }
+        if !AppState.camera-has-photo: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 80px;
+                height: 80px;
+                border-radius: 40px;
+                background: Theme.text;
+                border-width: 4px;
+                border-color: #d1d5db;
+                opacity: AppState.camera-busy ? 0.7 : 1;
+                Rectangle {
+                    width: 64px;
+                    height: 64px;
+                    border-radius: 32px;
+                    background: Theme.text;
+                    x: 8px;
+                    y: 8px;
+                }
+                TouchArea {
+                    enabled: !AppState.camera-busy;
+                    clicked => {
+                        AppState.camera-shutter();
+                    }
+                }
+            }
+        }
+    }
+}

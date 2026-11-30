@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      Launcher artwork: copy assets/matter-icon.png into mipmap density folders
+      at build time if the branded PNG is wanted. The checked-in adaptive icon
+      is only so @mipmap/ic_launcher resolves without a binary PNG.
+    -->
+    <string name="app_name">Delivery Driver</string>
+</resources>

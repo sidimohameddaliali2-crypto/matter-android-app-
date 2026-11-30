@@ -1,0 +1,118 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { AppState, NoteRow } from "../state.slint";
+
+component NoteCard inherits VerticalLayout {
+    in property <NoteRow> note;
+    padding-bottom: 10px;
+    Rectangle {
+        background: Theme.card;
+        border-radius: 22px;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle {
+                    width: 5px;
+                    border-radius: 3px;
+                    background: note.kind == "delivery_removed" ? Theme.danger : note.kind == "delivery_reassigned" ? Theme.purple : note.kind == "delivery_updated" ? Theme.lime : Theme.blue;
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        if note.unread: Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: Theme.lime;
+                        }
+                        Text {
+                            text: note.title;
+                            color: Theme.text;
+                            font-size: 16px;
+                            font-weight: 700;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    if note.body != "": Text {
+                        text: note.body;
+                        color: Theme.muted;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: note.time-label;
+                        color: Theme.muted;
+                        font-size: 12px;
+                    }
+                }
+            }
+        }
+        TouchArea {
+            clicked => {
+                AppState.open-note(root.note.id);
+            }
+        }
+    }
+}
+
+export component NotificationsScreen inherits Rectangle {
+    background: Theme.bg;
+    VerticalLayout {
+        width: 100%;
+        height: 100%;
+        padding-top: 28px;
+        spacing: 8px;
+        HorizontalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            alignment: space-between;
+            Text {
+                text: "Notifications";
+                color: Theme.text;
+                font-size: 24px;
+                font-weight: 800;
+            }
+            Rectangle {
+                width: 40px;
+                height: 40px;
+                border-radius: 20px;
+                background: Theme.card;
+                Text {
+                    text: "✕";
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    clicked => {
+                        AppState.close-bell();
+                    }
+                }
+            }
+        }
+        if AppState.notes-empty: VerticalLayout {
+            alignment: center;
+            padding-top: 80px;
+            Text {
+                text: "No notifications yet";
+                color: Theme.muted;
+                horizontal-alignment: center;
+            }
+        }
+        if !AppState.notes-empty: ListView {
+            vertical-stretch: 1;
+            for note in AppState.notes: VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                NoteCard {
+                    note: note;
+                }
+            }
+        }
+    }
+}

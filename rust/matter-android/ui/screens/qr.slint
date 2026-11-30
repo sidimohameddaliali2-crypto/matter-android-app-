@@ -1,0 +1,144 @@
+import { Theme } from "../theme.slint";
+import { AppState } from "../state.slint";
+import { Field, PrimaryButton } from "../widgets.slint";
+
+export component QrScreen inherits Rectangle {
+    background: Theme.black;
+    if !AppState.qr-granted: VerticalLayout {
+        alignment: center;
+        padding: 24px;
+        spacing: 16px;
+        Text {
+            text: "We need your permission to use the camera";
+            color: Theme.text;
+            font-size: 16px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        PrimaryButton {
+            label: "Grant";
+            fill: Theme.blue;
+            label-color: Theme.text;
+            clicked => {
+                AppState.qr-grant();
+            }
+        }
+    }
+    if AppState.qr-granted: VerticalLayout {
+        padding: 20px;
+        padding-top: 36px;
+        padding-bottom: 20px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: space-between;
+            Rectangle {
+                width: 40px;
+                height: 40px;
+                border-radius: 20px;
+                background: #00000099;
+                Text {
+                    text: "✕";
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    clicked => {
+                        AppState.qr-close();
+                    }
+                }
+            }
+            Text {
+                text: AppState.qr-title;
+                color: Theme.text;
+                font-size: 16px;
+                font-weight: 800;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            Rectangle {
+                width: 40px;
+                height: 40px;
+                border-radius: 20px;
+                background: AppState.qr-flash ? #ffd60a : #00000099;
+                Text {
+                    text: "⚡";
+                    color: AppState.qr-flash ? Theme.bg : Theme.text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    clicked => {
+                        AppState.qr-flash();
+                    }
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 180px;
+            Rectangle {
+                width: 220px;
+                height: 220px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2 - 10px;
+                Rectangle { width: 28px; height: 28px; x: 0; y: 0; border-width: 4px; border-color: Theme.blue; border-radius: 8px; }
+                Rectangle { width: 28px; height: 28px; x: parent.width - self.width; y: 0; border-width: 4px; border-color: Theme.blue; border-radius: 8px; }
+                Rectangle { width: 28px; height: 28px; x: 0; y: parent.height - self.height; border-width: 4px; border-color: Theme.blue; border-radius: 8px; }
+                Rectangle { width: 28px; height: 28px; x: parent.width - self.width; y: parent.height - self.height; border-width: 4px; border-color: Theme.blue; border-radius: 8px; }
+                Text {
+                    text: "Camera";
+                    color: Theme.text;
+                    font-weight: 800;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        Text {
+            text: AppState.qr-instruction;
+            color: Theme.text;
+            font-size: 14px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        Rectangle {
+            background: #00000088;
+            border-radius: 18px;
+            VerticalLayout {
+                padding: 14px;
+                spacing: 8px;
+                Text {
+                    text: "Enter QR Code Manually";
+                    color: Theme.text;
+                    font-size: 13px;
+                    font-weight: 700;
+                }
+                Field {
+                    text <=> AppState.qr-manual;
+                    placeholder: "BAG-0";
+                }
+                PrimaryButton {
+                    label: "Submit Code";
+                    fill: Theme.blue;
+                    label-color: Theme.text;
+                    enabled: !AppState.qr-busy;
+                    clicked => {
+                        AppState.qr-submit();
+                    }
+                }
+            }
+        }
+        if AppState.qr-status != "": Text {
+            text: AppState.qr-status;
+            color: AppState.qr-status-kind == "invalid" ? Theme.danger : AppState.qr-status-kind == "queued" ? Theme.blue : AppState.qr-status-kind == "success" ? Theme.lime : Theme.muted;
+            font-size: 13px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}

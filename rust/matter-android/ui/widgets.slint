@@ -1,0 +1,120 @@
+import { Theme } from "theme.slint";
+
+export component Field inherits Rectangle {
+    callback edited(string);
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> secret: false;
+    height: 52px;
+    background: Theme.bg-alt;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: 16px;
+    if root.text == "": Text {
+        x: 14px;
+        y: (parent.height - self.preferred-height) / 2;
+        text: root.placeholder;
+        color: Theme.muted;
+        opacity: 0.55;
+        font-size: 16px;
+    }
+    TextInput {
+        x: 14px;
+        width: parent.width - 28px;
+        y: (parent.height - self.preferred-height) / 2;
+        text <=> root.text;
+        color: Theme.text;
+        font-size: 16px;
+        single-line: true;
+        input-type: root.secret ? InputType.password : InputType.text;
+        edited => {
+            root.edited(root.text);
+        }
+    }
+}
+
+export component NoteField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    height: 96px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: 16px;
+    if root.text == "": Text {
+        x: 14px;
+        y: 14px;
+        text: root.placeholder;
+        color: Theme.muted;
+        font-size: 15px;
+    }
+    TextInput {
+        x: 14px;
+        y: 12px;
+        width: parent.width - 28px;
+        height: parent.height - 24px;
+        text <=> root.text;
+        color: Theme.text;
+        font-size: 15px;
+        wrap: word-wrap;
+        single-line: false;
+    }
+}
+
+export component PrimaryButton inherits Rectangle {
+    callback clicked();
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <color> fill: Theme.lime;
+    in property <color> label-color: Theme.bg-alt;
+    height: 52px;
+    border-radius: 26px;
+    background: root.enabled ? root.fill : Theme.border;
+    opacity: root.enabled ? 1 : 0.65;
+    Text {
+        text: root.label;
+        color: root.enabled ? root.label-color : Theme.muted;
+        font-size: 16px;
+        font-weight: 800;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    TouchArea {
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component OutlineButton inherits Rectangle {
+    callback clicked();
+    in property <string> label;
+    in property <color> tint: Theme.danger;
+    height: 52px;
+    border-radius: 26px;
+    border-width: 1.5px;
+    border-color: root.tint;
+    background: transparent;
+    Text {
+        text: root.label;
+        color: root.tint;
+        font-size: 16px;
+        font-weight: 800;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component SectionLabel inherits Text {
+    color: Theme.muted;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 1px;
+}

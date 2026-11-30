@@ -1,0 +1,53 @@
+import { AppState, StopRow, BagRow, NoteRow, AddressLine, RouteStopRow } from "state.slint";
+import { LoadingScreen } from "screens/loading.slint";
+import { LoginScreen } from "screens/login.slint";
+import { DashboardScreen } from "screens/dashboard.slint";
+import { DeliveriesScreen } from "screens/deliveries.slint";
+import { DetailsScreen } from "screens/details.slint";
+import { CameraScreen } from "screens/camera.slint";
+import { QrScreen } from "screens/qr.slint";
+import { BagsScreen } from "screens/bags.slint";
+import { RouteScreen } from "screens/route.slint";
+import { ProfileScreen } from "screens/profile.slint";
+import { NotificationsScreen } from "screens/notifications.slint";
+import { TabBar } from "tabs.slint";
+
+export { AppState, StopRow, BagRow, NoteRow, AddressLine, RouteStopRow }
+
+export component AppWindow inherits Window {
+    title: "Delivery Driver";
+    background: #050f2b;
+    preferred-width: 400px;
+    preferred-height: 800px;
+    in-out property <string> screen <=> AppState.screen;
+    in-out property <[StopRow]> rows <=> AppState.rows;
+    in-out property <[BagRow]> bag-rows <=> AppState.bag-rows;
+    in-out property <[NoteRow]> notes <=> AppState.notes;
+    in-out property <[AddressLine]> address-lines <=> AppState.address-lines;
+    in-out property <[RouteStopRow]> route-stops <=> AppState.route-stops;
+
+    Rectangle {
+        background: #050f2b;
+        VerticalLayout {
+            Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+                if AppState.screen == "loading": LoadingScreen { width: 100%; height: 100%; }
+                if AppState.screen == "login": LoginScreen { width: 100%; height: 100%; }
+                if AppState.screen == "dashboard": DashboardScreen { width: 100%; height: 100%; }
+                if AppState.screen == "deliveries": DeliveriesScreen { width: 100%; height: 100%; }
+                if AppState.screen == "delivery-details": DetailsScreen { width: 100%; height: 100%; }
+                if AppState.screen == "camera": CameraScreen { width: 100%; height: 100%; }
+                if AppState.screen == "qr": QrScreen { width: 100%; height: 100%; }
+                if AppState.screen == "bag-return": BagsScreen { width: 100%; height: 100%; }
+                if AppState.screen == "route": RouteScreen { width: 100%; height: 100%; }
+                if AppState.screen == "profile": ProfileScreen { width: 100%; height: 100%; }
+            }
+            if AppState.screen == "dashboard" || AppState.screen == "deliveries" || AppState.screen == "delivery-details" || AppState.screen == "bag-return" || AppState.screen == "route" || AppState.screen == "profile": TabBar { }
+        }
+        if AppState.notifications-open: NotificationsScreen {
+            width: 100%;
+            height: 100%;
+        }
+    }
+}

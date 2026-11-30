@@ -1,0 +1,38 @@
+// MATTER Driver palette from src/theme/matterTheme.js.
+// Text wordmark only — PNG assets stay out of the binary.
+
+export global Theme {
+    out property <color> bg: #050f2b;
+    out property <color> bg-alt: #051747;
+    out property <color> card: #051747;
+    out property <color> card-alt: #0a1230;
+    out property <color> border: #12275e;
+    out property <color> text: #ede5de;
+    out property <color> muted: #a8ccf5;
+    out property <color> lime: #bcf679;
+    out property <color> blue: #4d9eff;
+    out property <color> purple: #c994ff;
+    out property <color> danger: #ff3b00;
+    out property <color> paper: #e3d1c2;
+    out property <color> black: #000000;
+}
+
+export component Wordmark inherits HorizontalLayout {
+    in property <length> mark: 22px;
+    in property <length> title-size: 16px;
+    spacing: 8px;
+    alignment: center;
+    Rectangle {
+        width: root.mark;
+        height: root.mark;
+        border-radius: root.mark / 2;
+        background: Theme.lime;
+    }
+    Text {
+        text: "MATTER";
+        color: Theme.lime;
+        font-size: root.title-size;
+        font-weight: 800;
+        vertical-alignment: center;
+    }
+}

@@ -1,0 +1,74 @@
+import { Theme, Wordmark } from "../theme.slint";
+import { AppState } from "../state.slint";
+import { Field, PrimaryButton } from "../widgets.slint";
+
+export component LoginScreen inherits Rectangle {
+    background: Theme.bg;
+    VerticalLayout {
+        alignment: center;
+        padding-left: 32px;
+        padding-right: 32px;
+        spacing: 0px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 8px;
+            Wordmark {
+                mark: 46px;
+                title-size: 22px;
+                alignment: center;
+            }
+            Text {
+                text: "Driver Portal";
+                color: Theme.muted;
+                font-size: 13px;
+                font-weight: 700;
+                letter-spacing: 2px;
+                horizontal-alignment: center;
+            }
+        }
+        VerticalLayout {
+            spacing: 6px;
+            padding-top: 28px;
+            Text {
+                text: "EMAIL";
+                color: Theme.muted;
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 1px;
+            }
+            Field {
+                placeholder: "driver@matter.com";
+                text <=> AppState.email;
+            }
+            Text {
+                text: "PASSWORD";
+                color: Theme.muted;
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 1px;
+            }
+            Field {
+                placeholder: "••••••••";
+                secret: true;
+                text <=> AppState.password;
+            }
+            if AppState.login-error != "": Text {
+                text: AppState.login-error;
+                color: Theme.danger;
+                font-size: 13px;
+                wrap: word-wrap;
+                padding-top: 6px;
+            }
+            VerticalLayout {
+                padding-top: 22px;
+                PrimaryButton {
+                    label: AppState.login-button;
+                    enabled: !AppState.login-busy;
+                    clicked => {
+                        AppState.sign-in();
+                    }
+                }
+            }
+        }
+    }
+}

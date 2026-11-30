@@ -1,0 +1,241 @@
+export struct StopRow {
+    id: string,
+    stop-number: string,
+    name: string,
+    zone: string,
+    address: string,
+    bags-label: string,
+    time-label: string,
+    note: string,
+    status-label: string,
+    status-kind: string,
+    change-active: bool,
+}
+
+export struct BagRow {
+    id: string,
+    subtitle: string,
+}
+
+export struct NoteRow {
+    id: string,
+    title: string,
+    body: string,
+    kind: string,
+    time-label: string,
+    unread: bool,
+    delivery-id: string,
+}
+
+export struct AddressLine {
+    label: string,
+    value: string,
+}
+
+export struct RouteStopRow {
+    id: string,
+    stop-number: string,
+    name: string,
+    address: string,
+    bags-label: string,
+    kind: string,
+    note: string,
+}
+
+export global AppState {
+    in-out property <string> screen: "loading";
+    in-out property <string> active-tab: "dashboard";
+
+    in-out property <string> email;
+    in-out property <string> password;
+    in-out property <bool> login-busy: false;
+    in-out property <string> login-error;
+    in-out property <string> login-button: "Sign in";
+
+    in-out property <string> greeting: "Morning,\nDriver";
+    in-out property <string> shift-line: "0 of 0 delivery done";
+    in-out property <float> shift-ratio: 0;
+    in-out property <string> shift-percent: "0%";
+    in-out property <int> pending-count: 0;
+    in-out property <int> delivered-count: 0;
+    in-out property <int> collection-count: 0;
+    in-out property <bool> next-visible: false;
+    in-out property <string> next-id;
+    in-out property <string> next-title;
+    in-out property <string> next-zone;
+    in-out property <bool> next-zone-visible: false;
+    in-out property <string> next-address;
+    in-out property <string> next-time;
+    in-out property <int> unread-count: 0;
+    in-out property <string> unread-label;
+
+    in-out property <[StopRow]> rows;
+    in-out property <string> search;
+    in-out property <string> status-tab: "pending";
+    in-out property <bool> show-today: true;
+    in-out property <string> today-label: "Today only";
+    in-out property <string> sync-line;
+    in-out property <bool> sync-is-error: false;
+    in-out property <bool> list-loading: false;
+    in-out property <bool> list-empty: true;
+    in-out property <string> empty-title: "No pending deliveries";
+    in-out property <string> empty-subtitle: "Pull to refresh to check for new assignments";
+    in-out property <string> pending-tab: "Pending · 0";
+    in-out property <string> collection-tab: "Collection · 0";
+    in-out property <string> delivered-tab: "Delivered · 0";
+    in-out property <string> failed-tab: "Failed · 0";
+
+    in-out property <string> details-step: "details";
+    in-out property <string> detail-stop: "•";
+    in-out property <string> detail-name;
+    in-out property <string> detail-zone;
+    in-out property <string> detail-address;
+    in-out property <string> detail-window;
+    in-out property <string> detail-phone;
+    in-out property <string> detail-bags;
+    in-out property <string> detail-status: "Pending";
+    in-out property <string> detail-kind: "pending";
+    in-out property <[AddressLine]> address-lines;
+    in-out property <bool> address-copied: false;
+    in-out property <bool> maps-enabled: false;
+    in-out property <bool> two-gis-enabled: false;
+    in-out property <bool> change-active: false;
+    in-out property <string> change-note;
+    in-out property <bool> change-busy: false;
+    in-out property <bool> instructions-visible: false;
+    in-out property <string> instructions;
+    in-out property <bool> is-failed: false;
+    in-out property <bool> is-delivered: false;
+    in-out property <bool> submitting: false;
+    in-out property <string> complete-title: "Complete Delivery";
+    in-out property <string> complete-desc: "Take photo first, then QR scanner opens automatically";
+    in-out property <string> fail-reason;
+    in-out property <string> fail-note;
+    in-out property <bool> fail-busy: false;
+    in-out property <bool> retrying: false;
+    in-out property <string> detail-error;
+    in-out property <string> done-title: "Delivered";
+    in-out property <string> done-subtitle;
+    in-out property <string> done-sync: "Synced to ops";
+    in-out property <bool> done-failed: false;
+    in-out property <bool> done-offline: false;
+
+    in-out property <bool> camera-granted: false;
+    in-out property <bool> camera-busy: false;
+    in-out property <bool> camera-flash: false;
+    in-out property <string> camera-status;
+    in-out property <string> camera-photo;
+    in-out property <string> camera-error;
+    in-out property <bool> camera-has-photo: false;
+
+    in-out property <string> qr-mode: "delivery";
+    in-out property <string> qr-title: "Scan Bag QR Code";
+    in-out property <string> qr-instruction: "Position the bag QR code within the frame to complete delivery";
+    in-out property <bool> qr-granted: false;
+    in-out property <string> qr-manual: "BAG-0";
+    in-out property <bool> qr-flash: false;
+    in-out property <string> qr-status;
+    in-out property <string> qr-status-kind: "idle";
+    in-out property <bool> qr-busy: false;
+
+    in-out property <[BagRow]> bag-rows;
+    in-out property <int> bag-count: 0;
+    in-out property <bool> bag-busy: false;
+    in-out property <string> bag-message;
+    in-out property <string> bag-manual: "BAG-0";
+    in-out property <string> bag-done-label: "Done - Return 0 Bags";
+    in-out property <bool> bag-empty: true;
+
+    in-out property <string> route-phase: "idle";
+    in-out property <string> route-phase-label: "Not started";
+    in-out property <string> route-subtitle: "0 stops left";
+    in-out property <bool> route-banner: false;
+    in-out property <string> route-maneuver: "straight";
+    in-out property <string> route-distance;
+    in-out property <string> route-instruction;
+    in-out property <string> route-error;
+    in-out property <bool> route-loading: false;
+    in-out property <string> route-location-error;
+    in-out property <string> route-start-label: "Getting your location…";
+    in-out property <bool> route-can-start: false;
+    in-out property <string> route-stop-name;
+    in-out property <string> route-stop-address;
+    in-out property <string> route-stop-number;
+    in-out property <string> route-bags;
+    in-out property <string> route-kind;
+    in-out property <string> route-note;
+    in-out property <bool> route-note-visible: false;
+    in-out property <string> route-eta;
+    in-out property <string> route-left;
+    in-out property <bool> route-eta-visible: false;
+    in-out property <[RouteStopRow]> route-stops;
+    in-out property <string> route-summary;
+    in-out property <string> route-kicker: "ROUTE READY";
+    in-out property <string> route-action: "Scan bags & complete";
+    in-out property <bool> route-maps-enabled: false;
+
+    in-out property <string> profile-name: "Driver";
+    in-out property <string> profile-initials: "DR";
+    in-out property <string> profile-driver-id: "N/A";
+    in-out property <string> profile-phone: "N/A";
+    in-out property <string> profile-zone: "N/A";
+    in-out property <string> profile-vehicle: "N/A";
+    in-out property <string> profile-shift: "N/A";
+    in-out property <string> profile-sync: "Just now";
+    in-out property <bool> sign-out-confirm: false;
+
+    in-out property <bool> notifications-open: false;
+    in-out property <[NoteRow]> notes;
+    in-out property <bool> notes-empty: true;
+
+    callback sign-in();
+    callback refresh-dashboard();
+    callback refresh-deliveries();
+    callback toggle-today();
+    callback set-status-tab(string);
+    callback search-changed(string);
+    callback open-delivery(string);
+    callback open-next();
+    callback back();
+    callback copy-address();
+    callback open-maps();
+    callback open-two-gis();
+    callback acknowledge();
+    callback complete-delivery();
+    callback open-fail();
+    callback cancel-fail();
+    callback pick-fail-reason(string);
+    callback report-failed();
+    callback retry-delivery();
+    callback back-to-list();
+    callback camera-grant();
+    callback camera-shutter();
+    callback camera-retake();
+    callback camera-use();
+    callback camera-close();
+    callback camera-flash();
+    callback qr-grant();
+    callback qr-submit();
+    callback qr-close();
+    callback qr-flash();
+    callback open-bag-scan();
+    callback bag-add-manual();
+    callback bag-remove(string);
+    callback bag-clear();
+    callback bag-done();
+    callback route-start();
+    callback route-retry-location();
+    callback route-arrived();
+    callback route-complete();
+    callback route-end();
+    callback route-maps();
+    callback route-retry-directions();
+    callback open-bell();
+    callback close-bell();
+    callback open-note(string);
+    callback ask-sign-out();
+    callback confirm-sign-out();
+    callback cancel-sign-out();
+    callback open-tab(string);
+    callback open-returns();
+}

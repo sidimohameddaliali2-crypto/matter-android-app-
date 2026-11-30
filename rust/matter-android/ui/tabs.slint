@@ -1,0 +1,84 @@
+import { Theme } from "theme.slint";
+import { AppState } from "state.slint";
+
+component TabButton inherits Rectangle {
+    callback clicked();
+    in property <string> label;
+    in property <string> id;
+    vertical-stretch: 1;
+    HorizontalLayout {
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            Rectangle {
+                height: 3px;
+                border-radius: 2px;
+                background: AppState.active-tab == root.id ? Theme.lime : transparent;
+            }
+            Text {
+                text: root.label;
+                color: AppState.active-tab == root.id ? Theme.lime : Theme.muted;
+                font-size: 10px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component TabBar inherits Rectangle {
+    height: 82px;
+    background: Theme.bg-alt;
+    VerticalLayout {
+        Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+        HorizontalLayout {
+            padding-top: 8px;
+            padding-bottom: 10px;
+            TabButton {
+                label: "Dashboard";
+                id: "dashboard";
+                clicked => {
+                    AppState.open-tab("dashboard");
+                }
+            }
+            TabButton {
+                label: "Delivery";
+                id: "deliveries";
+                clicked => {
+                    AppState.open-tab("deliveries");
+                }
+            }
+            TabButton {
+                label: "Return Bag";
+                id: "bag-return";
+                clicked => {
+                    AppState.open-tab("bag-return");
+                }
+            }
+            TabButton {
+                label: "Route";
+                id: "route";
+                clicked => {
+                    AppState.open-tab("route");
+                }
+            }
+            TabButton {
+                label: "Profile";
+                id: "profile";
+                clicked => {
+                    AppState.open-tab("profile");
+                }
+            }
+        }
+    }
+}

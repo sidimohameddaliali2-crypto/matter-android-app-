@@ -1,0 +1,362 @@
+import { Theme } from "../theme.slint";
+import { AppState, RouteStopRow } from "../state.slint";
+import { PrimaryButton } from "../widgets.slint";
+
+component MiniStop inherits Rectangle {
+    in property <RouteStopRow> stop;
+    width: 150px;
+    height: 64px;
+    border-radius: 14px;
+    background: Theme.card-alt;
+    border-width: 1px;
+    border-color: Theme.border;
+    VerticalLayout {
+        padding: 8px;
+        spacing: 3px;
+        Text {
+            text: stop.stop-number + ". " + stop.name;
+            color: Theme.text;
+            font-size: 13px;
+            font-weight: 700;
+            overflow: elide;
+        }
+        Text {
+            text: stop.bags-label;
+            color: Theme.muted;
+            font-size: 11px;
+            overflow: elide;
+        }
+    }
+}
+
+export component RouteScreen inherits Rectangle {
+    background: Theme.bg;
+    if AppState.route-phase == "denied": VerticalLayout {
+        alignment: center;
+        padding: 28px;
+        spacing: 8px;
+        Text {
+            text: "Location permission needed";
+            color: Theme.text;
+            font-size: 18px;
+            font-weight: 800;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        Text {
+            text: "Route Navigator needs your location to guide you between stops. Enable location access for this app in your device settings.";
+            color: Theme.muted;
+            font-size: 14px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+    if AppState.route-phase == "empty": VerticalLayout {
+        alignment: center;
+        padding: 28px;
+        spacing: 8px;
+        Text {
+            text: "No routable stops";
+            color: Theme.text;
+            font-size: 18px;
+            font-weight: 800;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: "None of today's pending stops have GPS coordinates yet.";
+            color: Theme.muted;
+            font-size: 14px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+    if AppState.route-phase != "denied" && AppState.route-phase != "empty": VerticalLayout {
+        spacing: 0px;
+        Rectangle {
+            background: Theme.bg-alt;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 28px;
+                padding-bottom: 12px;
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Text {
+                        text: "Today's route";
+                        color: Theme.text;
+                        font-size: 16px;
+                        font-weight: 800;
+                    }
+                    Text {
+                        text: AppState.route-subtitle;
+                        color: Theme.muted;
+                        font-size: 12px;
+                    }
+                }
+                Rectangle {
+                    height: 30px;
+                    border-radius: 15px;
+                    background: Theme.lime;
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        alignment: center;
+                        Text {
+                            text: AppState.route-phase-label;
+                            color: Theme.bg-alt;
+                            font-size: 12px;
+                            font-weight: 800;
+                        }
+                    }
+                }
+            }
+        }
+        if AppState.route-banner: Rectangle {
+            background: Theme.lime;
+            VerticalLayout {
+                padding: 14px;
+                spacing: 4px;
+                Text {
+                    text: AppState.route-maneuver;
+                    color: Theme.bg-alt;
+                    font-size: 13px;
+                    font-weight: 800;
+                }
+                Text {
+                    text: AppState.route-distance;
+                    color: Theme.bg-alt;
+                    font-size: 20px;
+                    font-weight: 800;
+                }
+                Text {
+                    text: AppState.route-instruction;
+                    color: Theme.bg-alt;
+                    font-size: 13px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 120px;
+            background: Theme.card-alt;
+            VerticalLayout {
+                alignment: center;
+                padding: 16px;
+                spacing: 8px;
+                Text {
+                    text: "Map opens in Google Maps";
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 800;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "Turn-by-turn stays in the app. The live map opens outside so this screen does not keep a map SDK in memory.";
+                    color: Theme.muted;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                if AppState.route-loading: Text {
+                    text: "Loading route…";
+                    color: Theme.lime;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+                if AppState.route-error != "": HorizontalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    Text {
+                        text: AppState.route-error;
+                        color: Theme.muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Retry";
+                        color: Theme.lime;
+                        font-size: 12px;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        clicked => {
+                            AppState.route-retry-directions();
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            background: Theme.bg-alt;
+            border-radius: 24px;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Text {
+                    text: AppState.route-kicker;
+                    color: AppState.route-phase == "arrived" || AppState.route-phase == "done" ? Theme.lime : Theme.muted;
+                    font-size: 11px;
+                    font-weight: 800;
+                    letter-spacing: 1px;
+                }
+                if AppState.route-phase == "idle": VerticalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: AppState.route-summary;
+                        color: Theme.text;
+                        font-size: 18px;
+                        font-weight: 800;
+                        wrap: word-wrap;
+                    }
+                    Flickable {
+                        height: 72px;
+                        viewport-height: 72px;
+                        viewport-width: strip.preferred-width;
+                        strip := HorizontalLayout {
+                            spacing: 8px;
+                            padding-right: 8px;
+                            for stop in AppState.route-stops: MiniStop {
+                                stop: stop;
+                            }
+                        }
+                    }
+                    if AppState.route-location-error != "": Text {
+                        text: AppState.route-location-error;
+                        color: Theme.danger;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    if AppState.route-location-error != "": PrimaryButton {
+                        label: "Retry location";
+                        clicked => {
+                            AppState.route-retry-location();
+                        }
+                    }
+                    if AppState.route-location-error == "": PrimaryButton {
+                        label: AppState.route-start-label;
+                        enabled: AppState.route-can-start;
+                        clicked => {
+                            AppState.route-start();
+                        }
+                    }
+                }
+                if AppState.route-phase == "driving" || AppState.route-phase == "arrived": VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: AppState.route-stop-name;
+                        color: Theme.text;
+                        font-size: 18px;
+                        font-weight: 800;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: AppState.route-stop-address;
+                        color: Theme.muted;
+                        font-size: 13px;
+                        overflow: elide;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        if AppState.route-kind == "collection": Rectangle {
+                            height: 26px;
+                            border-radius: 13px;
+                            background: Theme.purple;
+                            VerticalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                alignment: center;
+                                Text {
+                                    text: "Collection";
+                                    color: Theme.bg-alt;
+                                    font-size: 12px;
+                                    font-weight: 800;
+                                }
+                            }
+                        }
+                        Rectangle {
+                            height: 26px;
+                            border-radius: 13px;
+                            background: Theme.paper;
+                            VerticalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                alignment: center;
+                                Text {
+                                    text: AppState.route-bags;
+                                    color: Theme.bg-alt;
+                                    font-size: 12px;
+                                    font-weight: 800;
+                                }
+                            }
+                        }
+                        if AppState.route-eta-visible: Text {
+                            text: AppState.route-eta + " · " + AppState.route-left;
+                            color: Theme.text;
+                            font-size: 12px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            horizontal-alignment: right;
+                        }
+                    }
+                    if AppState.route-note-visible: Rectangle {
+                        background: Theme.card-alt;
+                        border-radius: 14px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        VerticalLayout {
+                            padding: 10px;
+                            Text {
+                                text: AppState.route-note;
+                                color: Theme.text;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if AppState.route-phase == "driving": PrimaryButton {
+                        label: "I've arrived";
+                        clicked => {
+                            AppState.route-arrived();
+                        }
+                    }
+                    if AppState.route-phase == "arrived": PrimaryButton {
+                        label: AppState.route-action;
+                        clicked => {
+                            AppState.route-complete();
+                        }
+                    }
+                }
+                if AppState.route-phase == "done": VerticalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "All stops handled";
+                        color: Theme.text;
+                        font-size: 20px;
+                        font-weight: 800;
+                    }
+                    PrimaryButton {
+                        label: "Back to dashboard";
+                        clicked => {
+                            AppState.route-end();
+                        }
+                    }
+                }
+                PrimaryButton {
+                    label: "Open in Google Maps";
+                    fill: Theme.card;
+                    label-color: Theme.text;
+                    enabled: AppState.route-maps-enabled;
+                    clicked => {
+                        AppState.route-maps();
+                    }
+                }
+            }
+        }
+    }
+}

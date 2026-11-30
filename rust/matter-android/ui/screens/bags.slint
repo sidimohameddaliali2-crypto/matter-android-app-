@@ -1,0 +1,182 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { AppState, BagRow } from "../state.slint";
+import { Field, PrimaryButton } from "../widgets.slint";
+
+export component BagsScreen inherits Rectangle {
+    background: Theme.bg;
+    VerticalLayout {
+        spacing: 0px;
+        Rectangle {
+            background: Theme.card;
+            border-width: 1px;
+            border-color: Theme.border;
+            VerticalLayout {
+                padding: 20px;
+                padding-top: 28px;
+                spacing: 6px;
+                Text {
+                    text: "Return Bags";
+                    color: Theme.text;
+                    font-size: 22px;
+                    font-weight: 800;
+                }
+                Text {
+                    text: "Scan multiple bag QR codes, then tap Done to return all.";
+                    color: Theme.muted;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+            vertical-stretch: 1;
+            Rectangle {
+                height: 120px;
+                border-radius: 24px;
+                border-width: 1.5px;
+                border-color: Theme.blue;
+                background: Theme.card;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    Text {
+                        text: "Scan";
+                        color: Theme.blue;
+                        font-size: 18px;
+                        font-weight: 800;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "Each scan adds one bag to the return list";
+                        color: Theme.muted;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                    }
+                }
+                TouchArea {
+                    enabled: !AppState.bag-busy;
+                    clicked => {
+                        AppState.open-bag-scan();
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Scanned Bags (" + AppState.bag-count + ")";
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                }
+                if AppState.bag-count > 0: Rectangle {
+                    width: 64px;
+                    height: 28px;
+                    Text {
+                        text: "Clear";
+                        color: Theme.danger;
+                        font-size: 14px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        clicked => {
+                            AppState.bag-clear();
+                        }
+                    }
+                }
+            }
+            Field {
+                placeholder: "BAG-0";
+                text <=> AppState.bag-manual;
+            }
+            PrimaryButton {
+                label: "Add bag code";
+                fill: Theme.blue;
+                label-color: Theme.text;
+                enabled: !AppState.bag-busy;
+                clicked => {
+                    AppState.bag-add-manual();
+                }
+            }
+            if AppState.bag-message != "": Text {
+                text: AppState.bag-message;
+                color: Theme.muted;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            if AppState.bag-empty: Text {
+                text: "No bags scanned yet";
+                color: Theme.muted;
+                horizontal-alignment: center;
+                padding-top: 12px;
+            }
+            if !AppState.bag-empty: ListView {
+                vertical-stretch: 1;
+                for bag in AppState.bag-rows: Rectangle {
+                    height: 64px;
+                    VerticalLayout {
+                        padding-bottom: 8px;
+                        Rectangle {
+                            background: Theme.card;
+                            border-radius: 16px;
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 8px;
+                                alignment: space-between;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: bag.id;
+                                        color: Theme.text;
+                                        font-weight: 700;
+                                    }
+                                    Text {
+                                        text: bag.subtitle;
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                    }
+                                }
+                                Rectangle {
+                                    width: 36px;
+                                    height: 36px;
+                                    Text {
+                                        text: "✕";
+                                        color: Theme.danger;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    TouchArea {
+                                        enabled: !AppState.bag-busy;
+                                        clicked => {
+                                            AppState.bag-remove(bag.id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            background: Theme.card;
+            border-width: 1px;
+            border-color: Theme.border;
+            VerticalLayout {
+                padding: 16px;
+                padding-bottom: 12px;
+                PrimaryButton {
+                    label: AppState.bag-busy ? "Returning bags..." : AppState.bag-done-label;
+                    enabled: !AppState.bag-busy && AppState.bag-count > 0;
+                    clicked => {
+                        AppState.bag-done();
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,548 @@
+import { Theme } from "../theme.slint";
+import { AppState, AddressLine } from "../state.slint";
+import { NoteField, OutlineButton, PrimaryButton } from "../widgets.slint";
+
+component IconButton inherits Rectangle {
+    callback clicked();
+    in property <string> glyph: "←";
+    width: 40px;
+    height: 40px;
+    border-radius: 20px;
+    background: Theme.card;
+    Text {
+        text: root.glyph;
+        color: Theme.text;
+        font-size: 18px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component InfoLine inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 12px;
+    alignment: space-between;
+    Text {
+        text: root.label;
+        color: Theme.muted;
+        font-size: 14px;
+    }
+    Text {
+        text: root.value;
+        color: Theme.text;
+        font-size: 14px;
+        font-weight: 600;
+        horizontal-alignment: right;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+    }
+}
+
+export component DetailsScreen inherits Rectangle {
+    background: Theme.bg;
+    if AppState.details-step == "loading": VerticalLayout {
+        alignment: center;
+        spacing: 12px;
+        Text {
+            text: "Loading delivery...";
+            color: Theme.muted;
+            font-size: 16px;
+            horizontal-alignment: center;
+        }
+    }
+    if AppState.details-step == "missing": VerticalLayout {
+        alignment: center;
+        padding: 24px;
+        spacing: 12px;
+        Text {
+            text: "Delivery details unavailable.";
+            color: Theme.muted;
+            font-size: 16px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        OutlineButton {
+            label: "Back";
+            tint: Theme.muted;
+            clicked => {
+                AppState.back();
+            }
+        }
+    }
+    if AppState.details-step == "fail": VerticalLayout {
+        padding: 20px;
+        padding-top: 28px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 12px;
+            IconButton {
+                clicked => {
+                    AppState.cancel-fail();
+                }
+            }
+            Text {
+                text: "Can't deliver";
+                color: Theme.text;
+                font-size: 22px;
+                font-weight: 800;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: "Why can't this stop be delivered?";
+            color: Theme.muted;
+            font-size: 14px;
+        }
+        Rectangle {
+            border-radius: 22px;
+            border-width: 1.5px;
+            border-color: AppState.fail-reason == "kitchen" ? Theme.danger : Theme.border;
+            background: AppState.fail-reason == "kitchen" ? Theme.danger : Theme.card;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 4px;
+                Text {
+                    text: "No meal in the kitchen";
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Order was not prepared";
+                    color: Theme.text;
+                    font-size: 12px;
+                    opacity: 0.8;
+                }
+            }
+            TouchArea {
+                clicked => {
+                    AppState.pick-fail-reason("kitchen");
+                }
+            }
+        }
+        Rectangle {
+            border-radius: 22px;
+            border-width: 1.5px;
+            border-color: AppState.fail-reason == "location" ? Theme.danger : Theme.border;
+            background: AppState.fail-reason == "location" ? Theme.danger : Theme.card;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 4px;
+                Text {
+                    text: "Wrong location";
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Address does not match the stop";
+                    color: Theme.text;
+                    font-size: 12px;
+                    opacity: 0.8;
+                }
+            }
+            TouchArea {
+                clicked => {
+                    AppState.pick-fail-reason("location");
+                }
+            }
+        }
+        Text {
+            text: "NOTE TO OPS (OPTIONAL)";
+            color: Theme.muted;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 1px;
+        }
+        NoteField {
+            placeholder: "Anything ops should know";
+            text <=> AppState.fail-note;
+        }
+        PrimaryButton {
+            label: AppState.fail-busy ? "Reporting..." : "Report failed stop";
+            fill: AppState.fail-reason == "" ? Theme.border : Theme.danger;
+            label-color: Theme.text;
+            enabled: AppState.fail-reason != "" && !AppState.fail-busy;
+            clicked => {
+                AppState.report-failed();
+            }
+        }
+        Text {
+            text: "Cancel";
+            color: Theme.muted;
+            font-weight: 700;
+            horizontal-alignment: center;
+        }
+        TouchArea {
+            height: 36px;
+            y: parent.height - 36px;
+            clicked => {
+                AppState.cancel-fail();
+            }
+        }
+    }
+    if AppState.details-step == "done": VerticalLayout {
+        alignment: center;
+        padding: 32px;
+        spacing: 10px;
+        Rectangle {
+            width: 80px;
+            height: 80px;
+            border-radius: 40px;
+            background: AppState.done-failed ? Theme.danger : Theme.lime;
+            Text {
+                text: AppState.done-failed ? "!" : "✓";
+                color: AppState.done-failed ? Theme.text : Theme.bg-alt;
+                font-size: 36px;
+                font-weight: 800;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: AppState.done-title;
+            color: Theme.text;
+            font-size: 24px;
+            font-weight: 800;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: AppState.done-subtitle;
+            color: Theme.muted;
+            font-size: 14px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        Text {
+            text: AppState.done-sync;
+            color: AppState.done-offline ? Theme.blue : Theme.lime;
+            font-size: 12px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        PrimaryButton {
+            label: "Back to deliveries";
+            fill: Theme.blue;
+            clicked => {
+                AppState.back-to-list();
+            }
+        }
+    }
+    if AppState.details-step == "details": Flickable {
+        width: 100%;
+        height: 100%;
+        viewport-height: body.preferred-height;
+        body := VerticalLayout {
+            padding: 20px;
+            padding-top: 28px;
+            padding-bottom: 28px;
+            spacing: 12px;
+            HorizontalLayout {
+                spacing: 12px;
+                IconButton {
+                    clicked => {
+                        AppState.back();
+                    }
+                }
+                Text {
+                    text: "Stop details";
+                    color: Theme.text;
+                    font-size: 22px;
+                    font-weight: 800;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                background: Theme.card;
+                border-radius: 24px;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 10px;
+                            background: Theme.card-alt;
+                            Text {
+                                text: AppState.detail-stop;
+                                color: Theme.muted;
+                                font-size: 13px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Text {
+                            text: AppState.detail-name;
+                            color: Theme.text;
+                            font-size: 20px;
+                            font-weight: 800;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            height: 26px;
+                            border-radius: 13px;
+                            background: AppState.detail-kind == "delivered" ? Theme.lime : AppState.detail-kind == "failed" ? Theme.danger : AppState.detail-kind == "collection" ? Theme.purple : Theme.blue;
+                            VerticalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                alignment: center;
+                                Text {
+                                    text: AppState.detail-status;
+                                    color: Theme.bg-alt;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                }
+                            }
+                        }
+                    }
+                    InfoLine {
+                        label: "Zone";
+                        value: AppState.detail-zone;
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: "Address";
+                            color: Theme.muted;
+                            font-size: 14px;
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: end;
+                            Text {
+                                text: AppState.detail-address;
+                                color: Theme.text;
+                                font-size: 14px;
+                                font-weight: 600;
+                                horizontal-alignment: right;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: AppState.address-copied ? "Copied" : "Copy address";
+                                color: AppState.address-copied ? Theme.lime : Theme.muted;
+                                font-size: 12px;
+                                font-weight: 700;
+                                horizontal-alignment: right;
+                            }
+                        }
+                        TouchArea {
+                            clicked => {
+                                AppState.copy-address();
+                            }
+                        }
+                    }
+                    for line in AppState.address-lines: InfoLine {
+                        label: line.label;
+                        value: line.value;
+                    }
+                    InfoLine {
+                        label: "Window";
+                        value: AppState.detail-window;
+                    }
+                    InfoLine {
+                        label: "Phone";
+                        value: AppState.detail-phone;
+                    }
+                    InfoLine {
+                        label: "Bags";
+                        value: AppState.detail-bags;
+                    }
+                }
+            }
+            if AppState.change-active: Rectangle {
+                background: Theme.card;
+                border-radius: 22px;
+                border-width: 1.5px;
+                border-color: Theme.purple;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 8px;
+                    Text {
+                        text: "CHANGED SINCE ASSIGNMENT";
+                        color: Theme.purple;
+                        font-size: 11px;
+                        font-weight: 700;
+                        letter-spacing: 1px;
+                    }
+                    Text {
+                        text: AppState.change-note;
+                        color: Theme.text;
+                        font-size: 14px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    PrimaryButton {
+                        label: AppState.change-busy ? "Clearing..." : "Got it";
+                        fill: Theme.purple;
+                        enabled: !AppState.change-busy;
+                        clicked => {
+                            AppState.acknowledge();
+                        }
+                    }
+                }
+            }
+            if AppState.instructions-visible: Rectangle {
+                background: Theme.paper;
+                border-radius: 22px;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 6px;
+                    Text {
+                        text: "CUSTOMER NOTE";
+                        color: Theme.bg-alt;
+                        opacity: 0.6;
+                        font-size: 11px;
+                        font-weight: 700;
+                        letter-spacing: 1px;
+                    }
+                    Text {
+                        text: AppState.instructions;
+                        color: Theme.bg-alt;
+                        font-size: 15px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 48px;
+                    border-radius: 24px;
+                    background: Theme.card;
+                    border-width: 1.5px;
+                    border-color: Theme.border;
+                    opacity: AppState.maps-enabled ? 1 : 0.45;
+                    Text {
+                        text: "Google Maps";
+                        color: Theme.text;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        enabled: AppState.maps-enabled;
+                        clicked => {
+                            AppState.open-maps();
+                        }
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 48px;
+                    border-radius: 24px;
+                    background: Theme.card;
+                    border-width: 1.5px;
+                    border-color: Theme.border;
+                    opacity: AppState.two-gis-enabled ? 1 : 0.45;
+                    Text {
+                        text: "2GIS";
+                        color: Theme.text;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        enabled: AppState.two-gis-enabled;
+                        clicked => {
+                            AppState.open-two-gis();
+                        }
+                    }
+                }
+            }
+            if AppState.detail-error != "": Text {
+                text: AppState.detail-error;
+                color: Theme.danger;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            if AppState.is-failed: Rectangle {
+                border-radius: 22px;
+                border-width: 1.5px;
+                border-color: Theme.danger;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 8px;
+                    Text {
+                        text: "MARKED FAILED";
+                        color: Theme.danger;
+                        font-size: 12px;
+                        font-weight: 700;
+                        letter-spacing: 1px;
+                    }
+                    Text {
+                        text: "Ops has been notified. Retry once resolved.";
+                        color: Theme.muted;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                    PrimaryButton {
+                        label: AppState.retrying ? "Retrying..." : "Retry this stop";
+                        fill: Theme.blue;
+                        enabled: !AppState.retrying;
+                        clicked => {
+                            AppState.retry-delivery();
+                        }
+                    }
+                }
+            }
+            if !AppState.is-failed: VerticalLayout {
+                spacing: 4px;
+                Rectangle {
+                    background: Theme.lime;
+                    border-radius: 22px;
+                    opacity: AppState.is-delivered || AppState.submitting ? 0.6 : 1;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 4px;
+                        Text {
+                            text: AppState.submitting ? "Processing..." : AppState.complete-title;
+                            color: Theme.bg-alt;
+                            font-size: 18px;
+                            font-weight: 800;
+                        }
+                        Text {
+                            text: AppState.submitting ? "Completing delivery" : AppState.complete-desc;
+                            color: Theme.bg-alt;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    TouchArea {
+                        enabled: !AppState.is-delivered && !AppState.submitting;
+                        clicked => {
+                            AppState.complete-delivery();
+                        }
+                    }
+                }
+                if !AppState.is-delivered: Text {
+                    text: "Can't deliver? Report an issue";
+                    color: Theme.muted;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    padding-top: 8px;
+                }
+                if !AppState.is-delivered: TouchArea {
+                    height: 36px;
+                    clicked => {
+                        AppState.open-fail();
+                    }
+                }
+            }
+        }
+    }
+}

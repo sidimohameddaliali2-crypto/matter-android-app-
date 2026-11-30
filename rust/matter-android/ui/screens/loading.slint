@@ -1,0 +1,22 @@
+import { Theme, Wordmark } from "../theme.slint";
+
+export component LoadingScreen inherits Rectangle {
+    background: Theme.bg;
+    VerticalLayout {
+        alignment: center;
+        spacing: 14px;
+        Wordmark {
+            mark: 46px;
+            title-size: 28px;
+            alignment: center;
+        }
+        Text {
+            text: "Driver";
+            color: Theme.muted;
+            font-size: 14px;
+            font-weight: 700;
+            letter-spacing: 2px;
+            horizontal-alignment: center;
+        }
+    }
+}
