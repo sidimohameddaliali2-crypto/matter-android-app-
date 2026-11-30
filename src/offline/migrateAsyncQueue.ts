@@ -40,21 +40,38 @@ function parseQueue(raw: string): LegacyQueueItem[] {
   return items;
 }
 
+function matchingPayload(prior: LegacyQueueItem, incoming: LegacyQueueItem): unknown {
+  if (JSON.stringify(prior.data) === JSON.stringify(incoming.data)) return prior.data;
+  if (prior.action !== 'completeDeliveryWithPhoto' ||
+      !prior.data || typeof prior.data !== 'object' || Array.isArray(prior.data) ||
+      !incoming.data || typeof incoming.data !== 'object' || Array.isArray(incoming.data)) throw new Error(ABORT);
+
+  // syncItem records the upload URL before it attempts delivery completion.
+  const { photoUrl: previousUrl, ...previousInput } = prior.data as Record<string, unknown>;
+  const { photoUrl: incomingUrl, ...incomingInput } = incoming.data as Record<string, unknown>;
+  if (JSON.stringify(previousInput) !== JSON.stringify(incomingInput) ||
+      (previousUrl != null && typeof previousUrl !== 'string') ||
+      (incomingUrl != null && typeof incomingUrl !== 'string') ||
+      (previousUrl && incomingUrl && previousUrl !== incomingUrl)) throw new Error(ABORT);
+
+  const receipt = previousUrl || incomingUrl;
+  return receipt ? { ...previousInput, photoUrl: receipt } : previousInput;
+}
+
 // Older builds can leave the original copy after a crash between writing its
 // marker and deleting it. Keep the last recorded attempt for the same action.
 function mergeCopy(prior: LegacyQueueItem, incoming: LegacyQueueItem): LegacyQueueItem {
-  if (JSON.stringify(prior) === JSON.stringify(incoming)) return prior;
   if (prior.deliveryId !== incoming.deliveryId || prior.action !== incoming.action ||
       prior.timestamp !== incoming.timestamp) throw new Error(ABORT);
-  const samePayload = JSON.stringify(prior.data) === JSON.stringify(incoming.data);
-  if (samePayload) {
-    if (prior.status === 'synced') return prior;
-    if (incoming.status === 'synced') return incoming;
-    const previousAttempt = Date.parse(prior.lastAttempt ?? prior.timestamp);
-    const incomingAttempt = Date.parse(incoming.lastAttempt ?? incoming.timestamp);
-    if (previousAttempt > incomingAttempt) return prior;
-    if (incomingAttempt > previousAttempt) return incoming;
-  }
+  const data = matchingPayload(prior, incoming);
+  const saved = { ...prior, data };
+  const legacy = { ...incoming, data };
+  if (JSON.stringify(saved) === JSON.stringify(legacy) || saved.status === 'synced') return saved;
+  if (legacy.status === 'synced') return legacy;
+  const previousAttempt = saved.lastAttempt ? Date.parse(saved.lastAttempt) : -Infinity;
+  const incomingAttempt = legacy.lastAttempt ? Date.parse(legacy.lastAttempt) : -Infinity;
+  if (previousAttempt > incomingAttempt) return saved;
+  if (incomingAttempt > previousAttempt) return legacy;
   throw new Error(ABORT);
 }
 

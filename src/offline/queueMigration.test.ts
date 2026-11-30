@@ -1,4 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import api from '../services/api';
+import { deliveryService } from '../services/deliveryService';
 import { offlineSyncService } from '../services/offlineSyncService';
 import { initializeActionQueue } from './installOffline';
 import { MemoryOfflineRepository } from './memoryRepository';
@@ -135,4 +137,45 @@ test('an old migration marker and a stale pending copy cannot undo an acknowledg
   await initializeActionQueue(false, async () => repo);
   expect(await offlineSyncService.getSyncQueue()).toEqual([accepted]);
   expect(await AsyncStorage.getItem(key)).toBeNull();
+});
+
+test('a flag-off restart retries photo completion with the saved upload receipt', async () => {
+  const repo = new MemoryOfflineRepository();
+  const key = 'delivery_sync_queue:owner';
+  const photoUrl = 'https://example.test/photo/uploaded.jpg';
+  await offlineSyncService.configureAccount('owner');
+  const data = { photo: { uri: 'file:///delivery.jpg' }, proof: { note: 'original' } };
+  const pending = await offlineSyncService.addToSyncQueue('del-1', 'completeDeliveryWithPhoto', data);
+  await createOutboxQueueStorage(repo).write(key, [{
+    ...pending, status: 'syncing', lastAttempt: pending.timestamp, data: { ...data, photoUrl },
+  }]);
+  await AsyncStorage.setItem('offline_queue_migrated:' + key, 'done');
+  await initializeActionQueue(false, async () => repo);
+  const upload = jest.spyOn(deliveryService, 'uploadPhoto').mockRejectedValue(new Error('duplicate upload'));
+  const complete = jest.spyOn(api, 'post').mockResolvedValue({ data: {} });
+  try {
+    const [processed] = await offlineSyncService.processSyncQueue();
+    expect(complete).toHaveBeenCalledWith('/deliveries/del-1/complete', expect.objectContaining({ photoUrl }));
+    expect(upload).not.toHaveBeenCalled();
+    expect(processed).toEqual(expect.objectContaining({ id: pending.id, status: 'synced', data: { ...data, photoUrl } }));
+    expect(await AsyncStorage.getItem(key)).toBeNull();
+  } finally {
+    complete.mockRestore();
+    upload.mockRestore();
+  }
+});
+
+test('distinct receipts for one photo action retain both originals for reconciliation', async () => {
+  const repo = new MemoryOfflineRepository();
+  const key = 'delivery_sync_queue:owner';
+  await offlineSyncService.configureAccount('owner');
+  const original = { photo: { uri: 'file:///delivery.jpg' }, photoUrl: 'https://example.test/photo/one' };
+  const legacy = await offlineSyncService.addToSyncQueue('del-1', 'completeDeliveryWithPhoto', original);
+  const saved = { ...legacy, data: { ...original, photoUrl: 'https://example.test/photo/two' }, status: 'synced' };
+  const storage = createOutboxQueueStorage(repo);
+  await storage.write(key, [saved]);
+  await AsyncStorage.setItem('offline_queue_migrated:' + key, 'done');
+  await expect(initializeActionQueue(false, async () => repo)).rejects.toThrow(/left in AsyncStorage/);
+  expect(await storage.read(key)).toEqual([saved]);
+  expect(JSON.parse((await AsyncStorage.getItem(key))!)).toEqual([legacy]);
 });

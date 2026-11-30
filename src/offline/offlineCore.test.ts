@@ -22,6 +22,7 @@ const item = (clientId: string, kind = 'note'): OutboxItem => ({
 test('prune removes synced points older than the cutoff and keeps the unsynced trail', async () => {
   const repo = new MemoryOfflineRepository();
   const old = '2026-01-01T00:00:00.000Z';
+  await repo.insertGpsPoint({ clientId: 'legacy-live-ack', ownerKey: null, runId: 'v1', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: old, synced: 1 });
   await repo.insertGpsPoint({ clientId: 'old-synced', ownerKey: 'a', runId: 'r', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: old, synced: 1 });
   await repo.insertGpsPoint({ clientId: 'old-local', ownerKey: 'a', runId: 'old-run', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: old, synced: 2 });
   await repo.insertGpsPoint({ clientId: 'old-unsynced', ownerKey: 'a', runId: 'offline-run', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: old, synced: 0 });

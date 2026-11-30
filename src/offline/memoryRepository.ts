@@ -30,7 +30,7 @@ export class MemoryOfflineRepository implements OfflineRepository {
   async pruneSyncedGps(olderThanIso: string): Promise<number> {
     let removed = 0;
     for (const [clientId, point] of this.gps) {
-      if (point.synced === 1 && point.recordedAt < olderThanIso) {
+      if (point.ownerKey != null && point.synced === 1 && point.recordedAt < olderThanIso) {
         this.gps.delete(clientId);
         removed += 1;
       }

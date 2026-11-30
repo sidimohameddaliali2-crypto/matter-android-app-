@@ -213,8 +213,10 @@ export class SqliteOfflineRepository implements OfflineRepository {
   }
 
   async pruneSyncedGps(olderThanIso: string): Promise<number> {
+    // On v1, synced=1 only acknowledged the live position. Preserve that
+    // transport record alongside the other unattributed historical evidence.
     const result = await this.db.runAsync(
-      'DELETE FROM gps_points WHERE synced = 1 AND recorded_at < ?',
+      'DELETE FROM gps_points WHERE owner_key IS NOT NULL AND synced = 1 AND recorded_at < ?',
       olderThanIso
     );
     return result.changes ?? 0;

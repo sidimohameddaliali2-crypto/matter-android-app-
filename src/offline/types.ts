@@ -10,7 +10,7 @@ export type GpsPoint = {
   speed: number | null;
   heading: number | null;
   recordedAt: string;
-  /** Historical evidence: only 1 is acknowledged. Legacy 2 is unacknowledged. */
+  /** On owned points, 1 denotes a history acknowledgement. On v1 rows, 1 denotes a live-position PUT and 2 a skipped PUT. */
   synced: number;
 };
 
