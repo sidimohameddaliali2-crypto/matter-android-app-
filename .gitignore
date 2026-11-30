@@ -21,8 +21,6 @@ rust/target/
 !README.md
 !docs/**/*.md
 
-# Generated reports, local device captures, and build artifacts
+# Generated reports and local device captures
 coverage/
 %ProgramData%/
-scratchpad/*
-!scratchpad/*.test.js
