@@ -141,10 +141,17 @@ export default function RouteNavigatorScreen({ navigation }) {
   const { user, driverProfile } = useAuth();
   const accountId = user?.id || user?._id;
   const driverId = driverProfile?.id || driverProfile?._id || accountId;
+  const ownerKey = accountId && driverId ? driverOwnerKey(String(accountId), String(driverId)) : null;
   const { deliveries, completedDeliveries } = useSelector((state) => state.deliveries);
 
   const mapRef = useRef(null);
   const watchSubRef = useRef(null);
+  const routeRun = useRef(null);
+  const [trackingNotice, setTrackingNotice] = useState(null);
+  useEffect(() => {
+    setTrackingNotice(null);
+    return () => { routeRun.current = null; };
+  }, [ownerKey]);
 
   const [phase, setPhase] = useState('idle'); // idle | driving | arrived | done
   const [driverPosition, setDriverPosition] = useState(null);
@@ -343,11 +350,38 @@ export default function RouteNavigatorScreen({ navigation }) {
     fetchDirections(last.fromPosition, last.toStops, { force: true });
   }, [fetchDirections]);
 
+  const startTracking = useCallback(async () => {
+    const run = routeRun.current;
+    if (!run || run.starting || run.ownerKey !== ownerKey) return;
+    run.starting = true;
+    setTrackingNotice({ starting: true });
+    try {
+      if (!run.ownerKey) throw new Error('Sign in to start route tracking.');
+      await startRun(run.id, run.ownerKey);
+      if (routeRun.current === run) setTrackingNotice(null);
+    } catch (error) {
+      if (routeRun.current === run) {
+        logger.warn('Route tracking did not start:', error?.message || error);
+        setTrackingNotice({ error: error?.message || 'Background location is unavailable.' });
+      }
+    } finally {
+      run.starting = false;
+    }
+  }, [ownerKey]);
+
+  const stopTracking = useCallback(() => {
+    routeRun.current = null;
+    setTrackingNotice(null);
+    endRun().catch(error => logger.warn('Route tracking did not stop:', error?.message || error));
+  }, []);
+
   // Directions are requested one stop at a time — just the driver's current
   // position to the single active stop, never the whole remaining route —
   // so the map only ever draws the line to where the driver is headed next.
   const startRoute = useCallback(async () => {
-    if (!driverPosition || !activeStop) return;
+    if (!driverPosition || !activeStop || routeRun.current) return;
+    const runId = createClientId();
+    routeRun.current = { id: runId, ownerKey, starting: false };
     setPhase('driving');
     setCameraMode('car');
     // Trigger the tilted, heading-up "driver mode" camera immediately here —
@@ -358,19 +392,12 @@ export default function RouteNavigatorScreen({ navigation }) {
       { center: driverPosition, heading, pitch: 60, zoom: 17 },
       { duration: 450 }
     );
-    const runId = createClientId();
-    try {
-      if (!accountId || !driverId) throw new Error('Sign in to start route tracking.');
-      await startRun(runId, driverOwnerKey(String(accountId), String(driverId)));
-    } catch (error) {
-      logger.warn('Route tracking did not start:', error?.message || error);
-      setLocationError(error?.message || 'Background route tracking did not start.');
-    }
+    void startTracking();
     if (driverId) {
       prefetchTodayStops(String(driverId), runId).catch(error => logger.warn('Stop prefetch failed:', error?.message || error));
     }
     await fetchDirections(driverPosition, [activeStop]);
-  }, [driverPosition, heading, activeStop, accountId, driverId, fetchDirections]);
+  }, [driverPosition, heading, activeStop, ownerKey, driverId, fetchDirections, startTracking]);
 
   const endRoute = useCallback(() => {
     directionsRequestRef.current += 1;
@@ -378,8 +405,8 @@ export default function RouteNavigatorScreen({ navigation }) {
     setPhase('idle');
     setDirections(null);
     setDirectionsError(null);
-    endRun().catch(error => logger.warn('Route tracking did not stop:', error?.message || error));
-  }, []);
+    stopTracking();
+  }, [stopTracking]);
 
   const handleArrive = useCallback(() => {
     setPhase('arrived');
@@ -420,13 +447,13 @@ export default function RouteNavigatorScreen({ navigation }) {
       setDirectionsLoading(false);
       setPhase('done');
       setDirections(null);
-      endRun().catch(error => logger.warn('Route tracking did not stop:', error?.message || error));
+      stopTracking();
       return;
     }
 
     setPhase('driving');
     if (driverPosition) fetchDirections(driverPosition, [activeStop]);
-  }, [activeStop, phase, driverPosition, fetchDirections]);
+  }, [activeStop, phase, driverPosition, fetchDirections, stopTracking]);
 
   const handleCompleteStop = useCallback(() => {
     if (!activeStop) return;
@@ -660,6 +687,16 @@ export default function RouteNavigatorScreen({ navigation }) {
       </View>
 
       <View style={[styles.sheet, { paddingBottom: insets.bottom + 14 }]}>
+        {trackingNotice && (phase === 'driving' || phase === 'arrived') && (
+          trackingNotice.starting ? <Text style={styles.headSub}>Starting route recording…</Text> : (
+            <>
+              <Text style={styles.locationErrorText}>Route recording is off. {trackingNotice.error}</Text>
+              <TouchableOpacity style={styles.btn} onPress={startTracking}>
+                <Text style={styles.btnText}>Retry route recording</Text>
+              </TouchableOpacity>
+            </>
+          )
+        )}
         {phase === 'idle' && (
           <>
             <Text style={styles.kicker}>ROUTE READY</Text>

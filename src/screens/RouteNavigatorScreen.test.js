@@ -11,7 +11,8 @@ import { Provider } from 'react-redux';
 import { configureStore } from '@reduxjs/toolkit';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react-native';
 import RouteNavigatorScreen from './RouteNavigatorScreen';
-import deliveriesReducer from '../store/deliveriesSlice';
+import deliveriesReducer, { clearCompletedDeliveries, markDeliveryCompleted } from '../store/deliveriesSlice';
+import * as routeTracking from '../location/runTracking';
 import realRoute from './__fixtures__/realRouteDirections.json';
 import { useIsFocused } from '@react-navigation/native';
 
@@ -166,6 +167,58 @@ beforeEach(() => {
   useIsFocused.mockReturnValue(true);
   watchCallback = null;
   jest.clearAllMocks();
+});
+
+afterEach(() => jest.restoreAllMocks());
+
+it('continues navigation after recording fails and retries the same run from the arrival screen', async () => {
+  let finishRetry;
+  const start = jest.spyOn(routeTracking, 'startRun')
+    .mockRejectedValueOnce(new Error('Allow background location.'))
+    .mockImplementationOnce(() => new Promise(resolve => { finishRetry = resolve; }));
+  const directions = require('../services/driverService').driverService.getRouteDirections;
+  renderScreen([REAL_DELIVERY]);
+  fireEvent.press(await screen.findByText('Start route'));
+  expect(await screen.findByText('Route recording is off. Allow background location.')).toBeTruthy();
+  expect(await screen.findByText(realRoute.legs[0].steps[0].text)).toBeTruthy();
+  fireEvent.press(screen.getByText("I've arrived"));
+  const retry = screen.getByText('Retry route recording');
+  act(() => {
+    fireEvent.press(retry);
+    fireEvent.press(retry);
+  });
+  expect(start).toHaveBeenCalledTimes(2);
+  expect(start.mock.calls[1]).toEqual(start.mock.calls[0]);
+  expect(start.mock.calls[0]).toEqual([expect.any(String), JSON.stringify(['driver-1', 'driver-1'])]);
+  expect(screen.getByText('Starting route recording…')).toBeTruthy();
+  await act(async () => finishRetry());
+  expect(screen.queryByText('Starting route recording…')).toBeNull();
+  expect(screen.queryByText('Retry route recording')).toBeNull();
+  expect(screen.getByText('Scan bags & complete')).toBeTruthy();
+  expect(directions).toHaveBeenCalledTimes(1);
+});
+
+it('ignores a delayed tracking failure from a route that already ended', async () => {
+  let failFirstStart;
+  jest.spyOn(require('../offline/uuid'), 'createClientId')
+    .mockReturnValueOnce('first-run').mockReturnValueOnce('second-run');
+  const start = jest.spyOn(routeTracking, 'startRun')
+    .mockImplementationOnce(() => new Promise((_, reject) => { failFirstStart = reject; }))
+    .mockResolvedValueOnce();
+  const end = jest.spyOn(routeTracking, 'endRun').mockResolvedValue();
+  const { store } = renderScreen([REAL_DELIVERY]);
+  fireEvent.press(await screen.findByText('Start route'));
+  expect(await screen.findByText('Starting route recording…')).toBeTruthy();
+  await act(async () => store.dispatch(markDeliveryCompleted(REAL_DELIVERY._id)));
+  expect(end).toHaveBeenCalled();
+  fireEvent.press(screen.getByText('Back to dashboard'));
+  await act(async () => store.dispatch(clearCompletedDeliveries()));
+  fireEvent.press(await screen.findByText('Start route'));
+  expect(start.mock.calls.map(([runId]) => runId)).toEqual(['first-run', 'second-run']);
+  await act(async () => failFirstStart(new Error('Old run stopped.')));
+  expect(screen.queryByText(/Old run stopped/)).toBeNull();
+  expect(screen.queryByText('Retry route recording')).toBeNull();
+  expect(screen.getByText('Navigating')).toBeTruthy();
 });
 
 it('redraws changed pins without continuously tracking them or redrawing on GPS updates', async () => {
