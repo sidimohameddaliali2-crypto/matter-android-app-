@@ -1,5 +1,6 @@
+import api from '../services/api';
 import { MemoryOfflineRepository } from './memoryRepository';
-import { flush, resetSyncStateForTests, GPS_RETENTION_MS } from './syncEngine';
+import { defaultPutLocation, flush, resetSyncStateForTests, GPS_RETENTION_MS } from './syncEngine';
 import type { GpsPoint, OutboxItem } from './types';
 
 const now = Date.parse('2026-06-01T12:00:00.000Z');
@@ -147,4 +148,15 @@ test('an expired credential does not consume the last-position update', async ()
   const freshSession = {...driverA, token: 'test-new'};
   expect((await flush({...options, now: now + 5_000, getSession: async () => freshSession})).gpsSent).toBe(true);
   expect(putLocation).toHaveBeenLastCalledWith(freshSession, expect.objectContaining({clientId:'retry-on-login'}));
+});
+
+test('live GPS uses the captured account credentials for the HTTP request', async () => {
+  const put = jest.spyOn(api, 'put').mockResolvedValue({});
+  try {
+    await defaultPutLocation(driverA, point('fix-a', new Date(now).toISOString()));
+    expect(put).toHaveBeenCalledWith('/drivers/driver-7/location', expect.objectContaining({clientId:'fix-a'}),
+      {headers:{Authorization:'Bearer ' + driverA.token}});
+  } finally {
+    put.mockRestore();
+  }
 });
