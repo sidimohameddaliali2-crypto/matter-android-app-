@@ -58,7 +58,12 @@ mod tests {
         );
         register_push_token(&api, "", "android", Some("session-token"));
         assert!(transport.requests().is_empty());
-        register_push_token(&api, "ExponentPushToken[abc]", "android", Some("session-token"));
+        register_push_token(
+            &api,
+            "ExponentPushToken[abc]",
+            "android",
+            Some("session-token"),
+        );
         unregister_push_token(&api, "ExponentPushToken[abc]", Some("session-token"));
         let requests = transport.requests();
         assert_eq!(requests[0].method, "POST");
@@ -68,7 +73,8 @@ mod tests {
             Some("Bearer session-token")
         );
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(requests[0].body.as_ref().unwrap()).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(requests[0].body.as_ref().unwrap())
+                .unwrap(),
             json!({"token": "ExponentPushToken[abc]", "platform": "android"})
         );
         assert_eq!(requests[1].method, "DELETE");

@@ -35,7 +35,9 @@ pub fn local_date_range(now_ms: i64) -> DateRange {
 }
 
 pub fn get_driver_profile(api: &ApiClient, id: &str) -> Result<Value, ApiError> {
-    Ok(unwrap_data(api.get(&format!("/drivers/{id}"), &Value::Null)?))
+    Ok(unwrap_data(
+        api.get(&format!("/drivers/{id}"), &Value::Null)?,
+    ))
 }
 
 pub fn get_driver_deliveries(api: &ApiClient, id: &str) -> Result<Value, ApiError> {
@@ -131,7 +133,9 @@ pub fn update_driver_availability(
 }
 
 pub fn get_driver_stats(api: &ApiClient, id: &str) -> Result<Value, ApiError> {
-    Ok(unwrap_data(api.get(&format!("/drivers/{id}/stats"), &Value::Null)?))
+    Ok(unwrap_data(
+        api.get(&format!("/drivers/{id}/stats"), &Value::Null)?,
+    ))
 }
 
 pub fn get_performance_metrics(

@@ -35,7 +35,9 @@ pub fn collect_bag(
 
 pub fn get_bag_details(api: &ApiClient, bag_id: &str) -> Result<Value, ApiError> {
     let normalized = to_bag_resource_id(bag_id);
-    Ok(unwrap_data(api.get(&format!("/bags/{normalized}"), &Value::Null)?))
+    Ok(unwrap_data(
+        api.get(&format!("/bags/{normalized}"), &Value::Null)?,
+    ))
 }
 
 pub fn get_bag_inventory(api: &ApiClient) -> Result<Value, ApiError> {

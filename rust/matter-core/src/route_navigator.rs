@@ -49,12 +49,21 @@ pub fn build_stops(deliveries: &[Value], completed_ids: &[String]) -> Vec<Stop> 
             .get("routeOrder")
             .and_then(Value::as_f64)
             .map(|order| (order + 1.0) as i64)
-            .unwrap_or_else(|| i64::try_from(filtered_index).unwrap_or(i64::MAX).saturating_add(1));
+            .unwrap_or_else(|| {
+                i64::try_from(filtered_index)
+                    .unwrap_or(i64::MAX)
+                    .saturating_add(1)
+            });
         stops.push(Stop {
             name: customer_name(delivery),
             addr: customer_address(delivery),
             bags: bags_assigned(delivery),
-            bag_type: if cooler_task(delivery.get("taskType").and_then(Value::as_str).unwrap_or("")) {
+            bag_type: if cooler_task(
+                delivery
+                    .get("taskType")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            ) {
                 "cooler".to_string()
             } else {
                 "paper".to_string()
@@ -105,7 +114,8 @@ pub fn progress_along(position: LatLng, directions: &Value) -> Option<StepProgre
         if on_route.distance_travelled <= leg_end || i + 1 == legs.len() {
             let into_leg = (on_route.distance_travelled - cumulative).max(0.0);
             let left_in_leg = (leg_distance - into_leg).max(0.0);
-            let (step_text, maneuver) = step_at(leg.get("steps").and_then(Value::as_array), into_leg);
+            let (step_text, maneuver) =
+                step_at(leg.get("steps").and_then(Value::as_array), into_leg);
             return Some(StepProgress {
                 leg_index: i,
                 distance_left_in_leg: left_in_leg,
@@ -124,8 +134,16 @@ pub fn progress_along(position: LatLng, directions: &Value) -> Option<StepProgre
 /// `distance_left / max(4, (leg_distance || 1) / (leg_duration || 1))`.
 /// JavaScript `||` treats `0` as missing, so a zero leg distance or duration becomes 1.
 pub fn eta_seconds(distance_left: f64, leg_distance: f64, leg_duration: f64) -> f64 {
-    let distance = if leg_distance == 0.0 { 1.0 } else { leg_distance };
-    let duration = if leg_duration == 0.0 { 1.0 } else { leg_duration };
+    let distance = if leg_distance == 0.0 {
+        1.0
+    } else {
+        leg_distance
+    };
+    let duration = if leg_duration == 0.0 {
+        1.0
+    } else {
+        leg_duration
+    };
     distance_left / (distance / duration).max(4.0)
 }
 
@@ -386,7 +404,9 @@ fn stop_note(delivery: &Value) -> String {
 }
 
 fn nonempty(value: Option<&Value>) -> Option<&str> {
-    value.and_then(Value::as_str).filter(|text| !text.is_empty())
+    value
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
 }
 
 fn lat_lng_value(value: &Value) -> Option<LatLng> {
@@ -398,7 +418,10 @@ fn lat_lng_value(value: &Value) -> Option<LatLng> {
         .get("longitude")
         .and_then(Value::as_f64)
         .or_else(|| value.get("lng").and_then(Value::as_f64))?;
-    Some(LatLng { latitude, longitude })
+    Some(LatLng {
+        latitude,
+        longitude,
+    })
 }
 
 fn number_or_zero(value: Option<&Value>) -> f64 {
@@ -421,7 +444,11 @@ fn step_at(steps: Option<&Vec<Value>>, into_leg: f64) -> (String, String) {
             break;
         }
     }
-    let text = chosen.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+    let text = chosen
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let maneuver = chosen
         .get("maneuver")
         .and_then(Value::as_str)
@@ -436,12 +463,18 @@ mod tests {
     use crate::route_progress::nearest_point_on_polyline;
 
     fn ll(latitude: f64, longitude: f64) -> LatLng {
-        LatLng { latitude, longitude }
+        LatLng {
+            latitude,
+            longitude,
+        }
     }
 
     fn north_of(origin: LatLng, meters: f64) -> LatLng {
         const EARTH_RADIUS_M: f64 = 6_371_000.0;
-        ll(origin.latitude + (meters / EARTH_RADIUS_M).to_degrees(), origin.longitude)
+        ll(
+            origin.latitude + (meters / EARTH_RADIUS_M).to_degrees(),
+            origin.longitude,
+        )
     }
 
     fn sample_directions() -> Value {
@@ -567,10 +600,7 @@ mod tests {
     #[test]
     fn progress_selects_step_and_copies_off_route_distance() {
         let directions = sample_directions();
-        let polyline = [
-            ll(0.0, 0.0),
-            ll(0.0, 0.02),
-        ];
+        let polyline = [ll(0.0, 0.0), ll(0.0, 0.02)];
         let near_start = ll(0.0001, 0.00005);
         let near_end = ll(0.001, 0.019);
 
@@ -606,7 +636,10 @@ mod tests {
                 ]
             }]
         });
-        assert_eq!(progress_along(near_start, &lat_lng_keys).unwrap().step_text, "Head east");
+        assert_eq!(
+            progress_along(near_start, &lat_lng_keys).unwrap().step_text,
+            "Head east"
+        );
     }
 
     #[test]
@@ -619,11 +652,41 @@ mod tests {
         };
         let near = north_of(origin, 10.0);
         let far = north_of(origin, 30.0);
-        assert!(should_skip_directions(Some(&last), "stop-a", near, 2_000, false));
-        assert!(!should_skip_directions(Some(&last), "stop-a", near, 2_000, true));
-        assert!(!should_skip_directions(Some(&last), "stop-a", far, 2_000, false));
-        assert!(!should_skip_directions(Some(&last), "stop-a", near, 10_000, false));
-        assert!(!should_skip_directions(Some(&last), "stop-b", near, 2_000, false));
+        assert!(should_skip_directions(
+            Some(&last),
+            "stop-a",
+            near,
+            2_000,
+            false
+        ));
+        assert!(!should_skip_directions(
+            Some(&last),
+            "stop-a",
+            near,
+            2_000,
+            true
+        ));
+        assert!(!should_skip_directions(
+            Some(&last),
+            "stop-a",
+            far,
+            2_000,
+            false
+        ));
+        assert!(!should_skip_directions(
+            Some(&last),
+            "stop-a",
+            near,
+            10_000,
+            false
+        ));
+        assert!(!should_skip_directions(
+            Some(&last),
+            "stop-b",
+            near,
+            2_000,
+            false
+        ));
         assert!(!should_skip_directions(None, "stop-a", near, 2_000, false));
     }
 
@@ -710,7 +773,9 @@ mod tests {
         assert!(nav.directions_error.is_some());
 
         let skipped_gen = nav.request_gen;
-        assert!(nav.begin_fetch(false, "stop-a", north_of(moved, 10.0), 10_000).is_none());
+        assert!(nav
+            .begin_fetch(false, "stop-a", north_of(moved, 10.0), 10_000)
+            .is_none());
         assert_eq!(nav.request_gen, skipped_gen);
 
         let forced = nav.begin_fetch(true, "stop-a", moved, 10_500).unwrap();

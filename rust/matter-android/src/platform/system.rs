@@ -39,15 +39,20 @@ pub fn device_offset_minutes() -> i32 {
 pub fn local_hour() -> u32 {
     #[cfg(target_os = "android")]
     {
-        crate::platform::with_env(|env| crate::platform::static_int(env, CLASS, "localHour", "()I", &[]))
-            .unwrap_or(0)
-            .max(0) as u32
+        crate::platform::with_env(|env| {
+            crate::platform::static_int(env, CLASS, "localHour", "()I", &[])
+        })
+        .unwrap_or(0)
+        .max(0) as u32
     }
     // Host has no zone database. A coarse UTC hour still lets a greeting change through the day.
     #[cfg(not(target_os = "android"))]
     {
         use std::time::{SystemTime, UNIX_EPOCH};
-        let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         ((secs / 3600) % 24) as u32
     }
 }

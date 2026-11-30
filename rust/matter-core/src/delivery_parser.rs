@@ -259,7 +259,13 @@ mod tests {
 
     #[test]
     fn delivered_exact_set_and_missing_status() {
-        for status in ["delivered", "delivery_delivered", "completed", "complete", "done"] {
+        for status in [
+            "delivered",
+            "delivery_delivered",
+            "completed",
+            "complete",
+            "done",
+        ] {
             let out = attach_display_status(json!({ "status": status }));
             assert_eq!(out["displayStatus"], "delivered", "{status}");
         }

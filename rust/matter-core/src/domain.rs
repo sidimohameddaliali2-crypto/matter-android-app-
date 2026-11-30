@@ -284,7 +284,10 @@ fn parse_count_str(text: &str) -> i64 {
     if let Ok(number) = trimmed.parse::<i64>() {
         return number;
     }
-    trimmed.parse::<f64>().map(|float| float as i64).unwrap_or(0)
+    trimmed
+        .parse::<f64>()
+        .map(|float| float as i64)
+        .unwrap_or(0)
 }
 
 /// Howard Hinnant's `civil_from_days`. `z` is days since 1970-01-01.
@@ -349,7 +352,10 @@ mod tests {
             delivery_id(&json!({"_id": null, "id": "b"})).as_deref(),
             Some("b")
         );
-        assert_eq!(delivery_id(&json!({"_id": "", "id": "b"})).as_deref(), Some("b"));
+        assert_eq!(
+            delivery_id(&json!({"_id": "", "id": "b"})).as_deref(),
+            Some("b")
+        );
         assert_eq!(delivery_id(&json!({})), None);
     }
 
@@ -360,7 +366,9 @@ mod tests {
         assert!(is_collection(
             &json!({"type": "Task", "taskType": "Bag Collection"})
         ));
-        assert!(!is_collection(&json!({"type": "Task", "taskType": "Other"})));
+        assert!(!is_collection(
+            &json!({"type": "Task", "taskType": "Other"})
+        ));
         assert_eq!(customer_name(&json!({})), "Customer");
         assert_eq!(
             customer_name(&json!({"customer": {"name": ""}, "customerName": "Ada"})),

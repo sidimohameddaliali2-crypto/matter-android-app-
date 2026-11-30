@@ -78,7 +78,12 @@ mod imp {
             return;
         };
         let mut slot = STATE.lock().unwrap_or_else(|err| err.into_inner());
-        *slot = Some(State { app, vm, class, loader });
+        *slot = Some(State {
+            app,
+            vm,
+            class,
+            loader,
+        });
     }
 
     pub fn request_permission() -> bool {
@@ -92,7 +97,8 @@ mod imp {
     pub fn current_fix(timeout_ms: u64) -> Option<Fix> {
         let timeout = i64::try_from(timeout_ms).unwrap_or(i64::MAX) as jni::sys::jlong;
         with_env(|env, class| {
-            let value = env.call_static_method(class, "currentFix", "(J)[D", &[JValue::Long(timeout)])?;
+            let value =
+                env.call_static_method(class, "currentFix", "(J)[D", &[JValue::Long(timeout)])?;
             parse_fix(env, value)
         })
         .flatten()
@@ -101,12 +107,13 @@ mod imp {
     pub fn start_watch(time_interval_ms: u64, min_distance_m: f32) {
         let interval = i64::try_from(time_interval_ms).unwrap_or(i64::MAX) as jni::sys::jlong;
         let _ = with_env(|env, class| {
-            env.call_static_method(
+            let value = env.call_static_method(
                 class,
                 "startWatch",
-                "(JF)V",
+                "(JF)Z",
                 &[JValue::Long(interval), JValue::Float(min_distance_m)],
             )?;
+            let _started = value.z()?;
             Ok(())
         });
     }
@@ -206,14 +213,18 @@ mod imp {
         Some((Some(class_global), loader))
     }
 
-    fn class_loader<'local>(env: &mut JNIEnv<'local>, activity: &JObject<'_>) -> Option<JObject<'local>> {
-        let value = match env.call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[]) {
-            Ok(value) => value,
-            Err(_) => {
-                clear_exn(env);
-                return None;
-            }
-        };
+    fn class_loader<'local>(
+        env: &mut JNIEnv<'local>,
+        activity: &JObject<'_>,
+    ) -> Option<JObject<'local>> {
+        let value =
+            match env.call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[]) {
+                Ok(value) => value,
+                Err(_) => {
+                    clear_exn(env);
+                    return None;
+                }
+            };
         let loader = value.l().ok()?;
         if loader.as_raw().is_null() {
             None
@@ -222,7 +233,10 @@ mod imp {
         }
     }
 
-    fn load_class<'local>(env: &mut JNIEnv<'local>, loader: &JObject<'_>) -> Option<JClass<'local>> {
+    fn load_class<'local>(
+        env: &mut JNIEnv<'local>,
+        loader: &JObject<'_>,
+    ) -> Option<JClass<'local>> {
         let name = match env.new_string(BRIDGE_DOTS) {
             Ok(name) => name,
             Err(_) => {

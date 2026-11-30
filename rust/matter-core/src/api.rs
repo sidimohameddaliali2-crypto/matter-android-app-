@@ -96,7 +96,8 @@ impl HttpTransport for UreqTransport {
         match result {
             Ok(response) => {
                 let status = response.status();
-                let bytes = read_ureq_body(response).map_err(|_| ApiError::network(NETWORK_MESSAGE))?;
+                let bytes =
+                    read_ureq_body(response).map_err(|_| ApiError::network(NETWORK_MESSAGE))?;
                 Ok((status, bytes))
             }
             Err(ureq::Error::Status(status, response)) => {
@@ -226,6 +227,24 @@ impl ApiClient {
         self.execute("POST", path, None, Some(body), auth, true)
     }
 
+    pub fn put_with_auth(
+        &self,
+        path: &str,
+        body: &Value,
+        auth: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        self.execute("PUT", path, None, Some(body), auth, true)
+    }
+
+    pub fn patch_with_auth(
+        &self,
+        path: &str,
+        body: &Value,
+        auth: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        self.execute("PATCH", path, None, Some(body), auth, true)
+    }
+
     pub fn put(&self, path: &str, body: &Value) -> Result<Value, ApiError> {
         self.execute("PUT", path, None, Some(body), None, true)
     }
@@ -296,10 +315,7 @@ impl ApiClient {
         let mut headers = vec![("Accept".to_string(), "application/json".to_string())];
         let body_bytes = match body {
             Some(value) => {
-                headers.push((
-                    "Content-Type".to_string(),
-                    "application/json".to_string(),
-                ));
+                headers.push(("Content-Type".to_string(), "application/json".to_string()));
                 Some(serde_json::to_vec(value).map_err(|err| ApiError::rejected(err.to_string()))?)
             }
             None => None,
@@ -339,7 +355,10 @@ impl ApiClient {
         }
     }
 
-    fn apply_auth(&self, mut headers: Vec<(String, String)>) -> (Vec<(String, String)>, Option<String>) {
+    fn apply_auth(
+        &self,
+        mut headers: Vec<(String, String)>,
+    ) -> (Vec<(String, String)>, Option<String>) {
         let stored = match self.storage.get(TOKEN_KEY) {
             Ok(Some(token)) if !token.is_empty() => Some(token),
             _ => None,
@@ -399,10 +418,7 @@ fn multipart_bearer(client: &ApiClient, session_token: Option<Option<String>>) -
 }
 
 fn strip_bearer(value: &str) -> String {
-    value
-        .strip_prefix("Bearer ")
-        .unwrap_or(value)
-        .to_string()
+    value.strip_prefix("Bearer ").unwrap_or(value).to_string()
 }
 
 fn normalize_transport_error(err: ApiError) -> ApiError {
@@ -464,7 +480,11 @@ fn append_query(url: &str, query: &Value) -> String {
             Value::Number(number) => number.to_string(),
             other => other.to_string(),
         };
-        pairs.push(format!("{}={}", percent_encode(key), percent_encode(&rendered)));
+        pairs.push(format!(
+            "{}={}",
+            percent_encode(key),
+            percent_encode(&rendered)
+        ));
     }
     if pairs.is_empty() {
         return url.to_string();
@@ -628,7 +648,10 @@ mod scripted {
             match inner.queue.pop_front() {
                 Some(ScriptedResponse::Http { status, body }) => Ok((status, body)),
                 Some(ScriptedResponse::Error(error)) => Err(error),
-                None => Err(ApiError::http(599, "scripted transport has no queued response")),
+                None => Err(ApiError::http(
+                    599,
+                    "scripted transport has no queued response",
+                )),
             }
         }
     }
@@ -734,8 +757,14 @@ mod tests {
         assert_eq!(request.method, "GET");
         assert_eq!(request.url, "https://matterapp.online/api/deliveries");
         assert_eq!(request.timeout, TIMEOUT);
-        assert_eq!(header(request, "Authorization"), Some("Bearer current-token"));
-        assert_eq!(store.get("token").unwrap().as_deref(), Some("current-token"));
+        assert_eq!(
+            header(request, "Authorization"),
+            Some("Bearer current-token")
+        );
+        assert_eq!(
+            store.get("token").unwrap().as_deref(),
+            Some("current-token")
+        );
     }
 
     #[test]
@@ -797,7 +826,10 @@ mod tests {
         assert_eq!(err.status, None);
         assert!(err.is_retryable());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(store.get("token").unwrap().as_deref(), Some("current-token"));
+        assert_eq!(
+            store.get("token").unwrap().as_deref(),
+            Some("current-token")
+        );
     }
 
     #[test]
@@ -829,13 +861,23 @@ mod tests {
             seen.fetch_add(1, Ordering::SeqCst);
         })));
         let err = api
-            .post_multipart("/upload/delivery-photo", Multipart::new().text("image", "data:image/jpeg,abc"), None)
+            .post_multipart(
+                "/upload/delivery-photo",
+                Multipart::new().text("image", "data:image/jpeg,abc"),
+                None,
+            )
             .unwrap_err();
         assert_eq!(err.status, Some(401));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(store.get("token").unwrap().as_deref(), Some("current-token"));
+        assert_eq!(
+            store.get("token").unwrap().as_deref(),
+            Some("current-token")
+        );
         let request = &transport.requests()[0];
-        assert_eq!(header(request, "Authorization"), Some("Bearer current-token"));
+        assert_eq!(
+            header(request, "Authorization"),
+            Some("Bearer current-token")
+        );
         let content_type = header(request, "Content-Type").unwrap();
         assert!(content_type.starts_with("multipart/form-data; boundary="));
     }

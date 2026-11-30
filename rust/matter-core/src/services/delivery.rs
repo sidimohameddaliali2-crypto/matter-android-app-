@@ -73,10 +73,7 @@ pub fn get_delivery(api: &ApiClient, id: &str) -> Result<Value, ApiError> {
 }
 
 pub fn acknowledge_change(api: &ApiClient, id: &str) -> Result<Value, ApiError> {
-    let body = api.patch(
-        &format!("/deliveries/{id}/acknowledge-change"),
-        &json!({}),
-    )?;
+    let body = api.patch(&format!("/deliveries/{id}/acknowledge-change"), &json!({}))?;
     if let Some(data) = body.get("data") {
         if let Some(delivery) = data.get("delivery") {
             if !delivery.is_null() {
@@ -212,7 +209,11 @@ fn file_meta(uri: &str, file_name: &Option<String>, mime: &Option<String>) -> (S
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| {
             let extension = if from_uri.contains('.') {
-                from_uri.rsplit('.').next().unwrap_or("jpg").to_ascii_lowercase()
+                from_uri
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("jpg")
+                    .to_ascii_lowercase()
             } else {
                 "jpg".to_string()
             };
@@ -253,12 +254,10 @@ fn photo_url(payload: &Value) -> Result<String, ApiError> {
         payload.get("data").and_then(|data| data.get("photoUrl")),
     ];
     let mut chosen = None;
-    for candidate in candidates {
-        if let Some(value) = candidate {
-            if js_truthy(value) {
-                chosen = Some(value);
-                break;
-            }
+    for value in candidates.into_iter().flatten() {
+        if js_truthy(value) {
+            chosen = Some(value);
+            break;
         }
     }
     match chosen.and_then(|value| value.as_str()) {
@@ -298,10 +297,7 @@ mod tests {
     #[test]
     fn get_delivery_unwraps_server_envelope() {
         let transport = ScriptedTransport::new();
-        transport.enqueue(
-            200,
-            br#"{"data":{"delivery":{"_id":"a"},"bags":[]}}"#,
-        );
+        transport.enqueue(200, br#"{"data":{"delivery":{"_id":"a"},"bags":[]}}"#);
         let api = api_with(&transport, &MemoryStore::new());
         assert_eq!(get_delivery(&api, "a").unwrap(), json!({"_id": "a"}));
         assert_eq!(
@@ -339,8 +335,8 @@ mod tests {
             upload_photo(&api, &photo, Some(None)).unwrap(),
             "https://cdn.example/p.jpg"
         );
-        let body = transport.requests()[0].body.as_ref().unwrap();
-        let text = String::from_utf8_lossy(body);
+        let requests = transport.requests();
+        let text = String::from_utf8_lossy(requests[0].body.as_ref().unwrap()).into_owned();
         assert!(text.contains("name=\"image\""));
         assert!(!text.contains("filename="));
         assert!(text.contains("data:image/jpeg;base64,aaaa"));
@@ -371,7 +367,8 @@ mod tests {
             bytes: Some(b"png".to_vec()),
         };
         upload_photo(&api, &photo, None).unwrap();
-        let text = String::from_utf8_lossy(transport.requests()[0].body.as_ref().unwrap());
+        let requests = transport.requests();
+        let text = String::from_utf8_lossy(requests[0].body.as_ref().unwrap()).into_owned();
         assert!(text.contains("filename=\"shot.PNG\""));
         assert!(text.contains("Content-Type: image/png"));
     }
@@ -400,15 +397,21 @@ mod tests {
         update_delivery_status(&api, "a", "delivered", Some(&proof), Some("BAG_0042")).unwrap();
         update_delivery_status(&api, "a", "failed", None, None).unwrap();
         assert_eq!(transport.requests()[0].method, "POST");
-        assert!(transport.requests()[0].url.ends_with("/deliveries/a/complete"));
+        assert!(transport.requests()[0]
+            .url
+            .ends_with("/deliveries/a/complete"));
         assert_eq!(
-            serde_json::from_slice::<Value>(transport.requests()[0].body.as_ref().unwrap()).unwrap(),
+            serde_json::from_slice::<Value>(transport.requests()[0].body.as_ref().unwrap())
+                .unwrap(),
             json!({"status": "delivered", "proof": {"verified": true}, "bagId": "BAG_0042"})
         );
         assert_eq!(transport.requests()[1].method, "PUT");
-        assert!(transport.requests()[1].url.ends_with("/deliveries/a/status"));
+        assert!(transport.requests()[1]
+            .url
+            .ends_with("/deliveries/a/status"));
         assert_eq!(
-            serde_json::from_slice::<Value>(transport.requests()[1].body.as_ref().unwrap()).unwrap(),
+            serde_json::from_slice::<Value>(transport.requests()[1].body.as_ref().unwrap())
+                .unwrap(),
             json!({"status": "failed"})
         );
     }
@@ -422,12 +425,13 @@ mod tests {
         let api = api_with(&transport, &store);
         let photo = PhotoInput::DataUrl("data:image/png;base64,aa".to_string());
         upload_photo(&api, &photo, Some(Some("captured".to_string()))).unwrap();
-        let auth = transport.requests()[0]
+        let requests = transport.requests();
+        let auth = requests[0]
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-            .map(|(_, value)| value.as_str());
-        assert_eq!(auth, Some("Bearer captured"));
+            .map(|(_, value)| value.clone());
+        assert_eq!(auth.as_deref(), Some("Bearer captured"));
         assert_eq!(store.get("token").unwrap().as_deref(), Some("stored"));
     }
 }

@@ -113,12 +113,7 @@ fn project_onto_segment(position: &LatLng, a: &LatLng, b: &LatLng) -> SegmentPro
     if ab_len_sq == 0.0 {
         ab_len_sq = 1.0;
     }
-    let mut t = (px * bx + py * by) / ab_len_sq;
-    if t < 0.0 {
-        t = 0.0;
-    } else if t > 1.0 {
-        t = 1.0;
-    }
+    let t = ((px * bx + py * by) / ab_len_sq).clamp(0.0, 1.0);
     let proj_x = bx * t;
     let proj_y = by * t;
     SegmentProjection {

@@ -7,3 +7,18 @@ version = "1.0.5"
 edition = "2021"
 publish = false
 license = "UNLICENSED"
+
+# Disk is tight. No debuginfo in dev or release. Release is size-first.
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.release]
+debug = 0
+strip = true
+opt-level = "z"
+lto = true
+panic = "abort"
+codegen-units = 1

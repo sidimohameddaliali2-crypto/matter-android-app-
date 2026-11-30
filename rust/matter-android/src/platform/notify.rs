@@ -32,18 +32,20 @@ pub fn show_local(title: &str, body: &str, type_str: &str, count: i32) {
             let title = crate::platform::java_string(env, title)?;
             let body = crate::platform::java_string(env, body)?;
             let type_str = crate::platform::java_string(env, type_str)?;
-            crate::platform::static_void(
+            // Java returns boolean. The signature must be Z or JNI throws NoSuchMethodError.
+            let _posted = crate::platform::static_bool(
                 env,
                 CLASS,
                 "showLocal",
-                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Z",
                 &[
                     JValue::Object(title.as_ref()),
                     JValue::Object(body.as_ref()),
                     JValue::Object(type_str.as_ref()),
                     JValue::Int(count),
                 ],
-            )
+            )?;
+            Ok(())
         });
     }
     #[cfg(not(target_os = "android"))]

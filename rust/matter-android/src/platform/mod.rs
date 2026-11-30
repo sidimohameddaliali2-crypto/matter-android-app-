@@ -52,7 +52,11 @@ mod jni_vm {
         };
         let loader = capture_loader(&vm, app.activity_as_ptr());
         if let Ok(mut guard) = VM.lock() {
-            *guard = Some(VmState { _app: app, vm, loader });
+            *guard = Some(VmState {
+                _app: app,
+                vm,
+                loader,
+            });
         }
     }
 
@@ -65,7 +69,12 @@ mod jni_vm {
             // SAFETY: `activity_as_ptr` is AndroidApp's global ref, still held by `app`.
             // `JObject` does not delete on drop, so this does not free that global.
             let activity = unsafe { JObject::from_raw(activity_ptr as jni::sys::jobject) };
-            let called = env.call_method(&activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[]);
+            let called = env.call_method(
+                &activity,
+                "getClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            );
             let obj = called?.l()?;
             if obj.as_raw().is_null() {
                 return Err(BridgeError::Msg("null classloader".to_string()));
@@ -83,7 +92,9 @@ mod jni_vm {
 
     fn java_vm() -> Result<JavaVM, String> {
         let guard = VM.lock().map_err(|_| "vm lock poisoned".to_string())?;
-        let state = guard.as_ref().ok_or_else(|| "android vm not installed".to_string())?;
+        let state = guard
+            .as_ref()
+            .ok_or_else(|| "android vm not installed".to_string())?;
         let ptr = state.vm.get_java_vm_pointer();
         // SAFETY: wrapper drop does not destroy the process JVM.
         unsafe { JavaVM::from_raw(ptr) }.map_err(|err| err.to_string())
@@ -98,7 +109,8 @@ mod jni_vm {
         f: impl for<'local> FnOnce(&mut JNIEnv<'local>) -> Result<T, String>,
     ) -> Result<T, String> {
         let vm = java_vm()?;
-        let mut attached: AttachGuard<'_> = vm.attach_current_thread().map_err(|err| err.to_string())?;
+        let mut attached: AttachGuard<'_> =
+            vm.attach_current_thread().map_err(|err| err.to_string())?;
         // Clear a pending exception before popping the frame; PopLocalFrame is not exception-safe.
         let result = attached.with_local_frame(jni::DEFAULT_LOCAL_FRAME_CAPACITY, |env| {
             let result = f(env);
@@ -116,7 +128,10 @@ mod jni_vm {
         }
     }
 
-    pub(crate) fn clear_on_err<T>(env: &JNIEnv<'_>, result: jni::errors::Result<T>) -> Result<T, String> {
+    pub(crate) fn clear_on_err<T>(
+        env: &JNIEnv<'_>,
+        result: jni::errors::Result<T>,
+    ) -> Result<T, String> {
         match result {
             Ok(value) => Ok(value),
             Err(err) => {
@@ -126,13 +141,19 @@ mod jni_vm {
         }
     }
 
-    pub(crate) fn java_string<'local>(env: &mut JNIEnv<'local>, text: &str) -> Result<JString<'local>, String> {
+    pub(crate) fn java_string<'local>(
+        env: &mut JNIEnv<'local>,
+        text: &str,
+    ) -> Result<JString<'local>, String> {
         let created = env.new_string(text);
         clear_on_err(env, created)
     }
 
     /// `FindClass` on an attached worker uses the system loader. Fall back to the Activity loader.
-    pub(crate) fn bridge_class<'local>(env: &mut JNIEnv<'local>, slash_name: &str) -> Result<JClass<'local>, String> {
+    pub(crate) fn bridge_class<'local>(
+        env: &mut JNIEnv<'local>,
+        slash_name: &str,
+    ) -> Result<JClass<'local>, String> {
         match env.find_class(slash_name) {
             Ok(class) => Ok(class),
             Err(err) => {
@@ -146,7 +167,10 @@ mod jni_vm {
         }
     }
 
-    fn load_class<'local>(env: &mut JNIEnv<'local>, slash_name: &str) -> Result<Option<JClass<'local>>, String> {
+    fn load_class<'local>(
+        env: &mut JNIEnv<'local>,
+        slash_name: &str,
+    ) -> Result<Option<JClass<'local>>, String> {
         let Some(loader) = class_loader() else {
             return Ok(None);
         };
@@ -234,7 +258,13 @@ mod jni_vm {
 
     pub fn files_dir() -> std::path::PathBuf {
         let path = with_env(|env| {
-            static_string(env, "com/matterapp/online/bridge/SystemBridge", "filesDir", "()Ljava/lang/String;", &[])
+            static_string(
+                env,
+                "com/matterapp/online/bridge/SystemBridge",
+                "filesDir",
+                "()Ljava/lang/String;",
+                &[],
+            )
         })
         .ok()
         .flatten()
@@ -252,5 +282,6 @@ pub use jni_vm::files_dir;
 pub use jni_vm::install_android_app;
 #[cfg(target_os = "android")]
 pub(crate) use jni_vm::{
-    bridge_class, clear_on_err, java_string, static_bool, static_int, static_string, static_void, with_env,
+    bridge_class, clear_on_err, java_string, static_bool, static_int, static_string, static_void,
+    with_env,
 };

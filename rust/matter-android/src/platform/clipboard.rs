@@ -6,13 +6,18 @@ pub fn copy(text: &str) -> Result<(), String> {
     {
         crate::platform::with_env(|env| {
             let text = crate::platform::java_string(env, text)?;
-            crate::platform::static_void(
+            let copied = crate::platform::static_bool(
                 env,
                 CLASS,
                 "copy",
-                "(Ljava/lang/String;)V",
+                "(Ljava/lang/String;)Z",
                 &[jni::objects::JValue::Object(text.as_ref())],
-            )
+            )?;
+            if copied {
+                Ok(())
+            } else {
+                Err("clipboard copy failed".to_string())
+            }
         })
     }
     #[cfg(not(target_os = "android"))]

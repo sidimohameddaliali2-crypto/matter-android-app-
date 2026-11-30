@@ -100,10 +100,8 @@ fn civil_to_unix_ms(
         return None;
     }
     let days = days_from_civil(year, month, day);
-    let time = hour as i64 * 3_600_000
-        + minute as i64 * 60_000
-        + second as i64 * 1_000
-        + millis as i64;
+    let time =
+        hour as i64 * 3_600_000 + minute as i64 * 60_000 + second as i64 * 1_000 + millis as i64;
     days.checked_mul(86_400_000)?.checked_add(time)
 }
 
@@ -251,7 +249,10 @@ mod tests {
         assert_eq!(uae_hour(at_14), 14);
         assert_eq!(uae_hour(before_14), 13);
         assert!(is_available_delivery_day("2026-10-13T00:00:00Z", at_14));
-        assert!(!is_available_delivery_day("2026-10-13T00:00:00Z", before_14));
+        assert!(!is_available_delivery_day(
+            "2026-10-13T00:00:00Z",
+            before_14
+        ));
         assert!(is_available_delivery_day("2026-10-12T12:00:00Z", at_14));
         assert!(!is_available_delivery_day("2026-10-14T00:00:00Z", at_14));
     }

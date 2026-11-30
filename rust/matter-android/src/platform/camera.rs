@@ -13,7 +13,13 @@ pub fn capture_jpeg() -> Result<String, String> {
     #[cfg(target_os = "android")]
     {
         crate::platform::with_env(|env| {
-            match crate::platform::static_string(env, CLASS, "captureJpeg", "()Ljava/lang/String;", &[])? {
+            match crate::platform::static_string(
+                env,
+                CLASS,
+                "captureJpeg",
+                "()Ljava/lang/String;",
+                &[],
+            )? {
                 Some(path) if !path.is_empty() => Ok(path),
                 _ => Err("capture returned null".to_string()),
             }
@@ -44,7 +50,8 @@ pub fn compress_proof(source: &str, dest_dir: &str) -> Result<String, String> {
                     JValue::Int(PROOF_JPEG_QUALITY),
                 ],
             )?;
-            path.filter(|dest| !dest.is_empty()).ok_or_else(|| "compress returned null".to_string())
+            path.filter(|dest| !dest.is_empty())
+                .ok_or_else(|| "compress returned null".to_string())
         })
     }
     #[cfg(not(target_os = "android"))]
@@ -76,6 +83,8 @@ pub fn set_torch(on: bool) {
 pub fn release() {
     #[cfg(target_os = "android")]
     {
-        let _ = crate::platform::with_env(|env| crate::platform::static_void(env, CLASS, "release", "()V", &[]));
+        let _ = crate::platform::with_env(|env| {
+            crate::platform::static_void(env, CLASS, "release", "()V", &[])
+        });
     }
 }
