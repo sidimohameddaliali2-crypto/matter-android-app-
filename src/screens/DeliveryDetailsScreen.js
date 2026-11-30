@@ -6,13 +6,13 @@ import { Ionicons } from '@expo/vector-icons';
 import Svg, { Path, Circle, Rect, Text as SvgText } from 'react-native-svg';
 import * as Clipboard from 'expo-clipboard';
 import * as Location from 'expo-location';
-import { useDispatch } from 'react-redux';
+import { useDispatch, useSelector } from 'react-redux';
 import { deliveryService } from '../services/deliveryService';
 import { offlineSyncService, isRetryableError } from '../services/offlineSyncService';
 import { completeDelivery, updateDeliveryStatus, recordQueuedAction } from '../store/deliveriesSlice';
 import { attachDisplayStatus } from '../services/deliveryParser';
 import { foregroundPosition } from '../services/cameraProof';
-import { deletePhotoFile } from '../services/photoStorage';
+import { releaseProofPhoto, restoreProofPhoto } from '../services/photoStorage';
 import { isBagCode } from '../utils/bagId';
 import logger from '../utils/logger';
 import { colors } from '../theme/matterTheme';
@@ -97,11 +97,25 @@ function belongsToCurrentSession(capture, deliveryId) {
     capture.session === offlineSyncService.getSessionGeneration();
 }
 
+const savedDeliveryPhoto = delivery => delivery?.proof?.photoUrl || delivery?.proof?.images?.[0] || delivery?.deliveryPhoto || null;
+const isCompletionFor = (item, orderId) => item.deliveryId === orderId &&
+  (item.action === 'completeDelivery' || item.action === 'completeDeliveryWithPhoto');
+function completionQueueState(queue, orderId) {
+  const completions = queue.filter(item => isCompletionFor(item, orderId));
+  if (completions.some(item => item.status === 'pending' || item.status === 'syncing' ||
+      (item.status === 'failed' && item.retryable !== false))) return 'pending';
+  return completions.length ? 'settled' : 'empty';
+}
+
 const DeliveryDetailsScreen = ({ navigation, route }) => {
   const dispatch = useDispatch();
   const insets = useSafeAreaInsets();
   const initialDelivery = route?.params?.delivery || null;
   const deliveryId = route?.params?.deliveryId || initialDelivery?._id;
+  const actorId = offlineSyncService.getAccountId();
+  const session = offlineSyncService.getSessionGeneration();
+  const photoScope = actorId && deliveryId ? JSON.stringify([actorId, deliveryId, session]) : null;
+  const queueState = useSelector(state => completionQueueState(state.deliveries.syncQueue, deliveryId));
   const currentOrder = useRef(deliveryId);
   currentOrder.current = deliveryId;
   const selectedCameraPhoto = useRef(null);
@@ -110,9 +124,10 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   useEffect(() => {
     selectedCameraPhoto.current = null;
     pendingSubmission.current = null;
-  }, [deliveryId]);
+  }, [deliveryId, session]);
   const [delivery, setDelivery] = useState(initialDelivery);
-  const [deliveryPhoto, setDeliveryPhoto] = useState(initialDelivery?.deliveryPhoto || null);
+  const [deliveryPhoto, setDeliveryPhoto] = useState(savedDeliveryPhoto(initialDelivery));
+  const [refreshedOrder, setRefreshedOrder] = useState(null);
   const [loading, setLoading] = useState(!initialDelivery);
   const [submitting, setSubmitting] = useState(false);
   const [step, setStep] = useState('details'); // details | fail | done
@@ -123,6 +138,28 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   const [retrying, setRetrying] = useState(false);
   const [addressCopied, setAddressCopied] = useState(false);
   const [acknowledgingChange, setAcknowledgingChange] = useState(false);
+  const [recovery, setRecovery] = useState(null);
+  const [recoveryAttempt, retryRecovery] = useState(0);
+  const checkingPhoto = photoScope !== null && recovery?.scope !== photoScope;
+  const pendingCompletion = photoScope !== null && recovery?.scope === photoScope && recovery.pendingCompletion;
+  const awaitingRemotePhoto = !deliveryPhoto && refreshedOrder !== deliveryId;
+
+  useEffect(() => {
+    if (!photoScope) return;
+    let active = true;
+    setRecovery(previous => previous?.scope === photoScope && !previous.failed ? previous : null);
+    Promise.all([restoreProofPhoto(actorId, deliveryId), offlineSyncService.getSyncQueue()]).then(([photo, queue]) => {
+      if (!active || session !== offlineSyncService.getSessionGeneration()) return;
+      if (photo && !selectedCameraPhoto.current && belongsToCurrentSession(photo.capture, deliveryId)) {
+        selectedCameraPhoto.current = photo;
+        setDeliveryPhoto(photo);
+      }
+      setRecovery({ scope: photoScope, pendingCompletion: completionQueueState(queue, deliveryId) === 'pending' });
+    }).catch(() => {
+      if (active) setRecovery({ scope: photoScope, failed: true });
+    });
+    return () => { active = false; };
+  }, [actorId, deliveryId, session, photoScope, recoveryAttempt, queueState]);
 
   useEffect(() => {
     // React Navigation reuses this SAME screen instance when navigating to
@@ -135,7 +172,8 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
     // then B's (once the fetch below resolves) on the "Delivered ✓" screen,
     // making a delivery that was never touched look already completed.
     setDelivery(initialDelivery);
-    setDeliveryPhoto(selectedCameraPhoto.current || initialDelivery?.deliveryPhoto || null);
+    setDeliveryPhoto(selectedCameraPhoto.current || savedDeliveryPhoto(initialDelivery));
+    setRefreshedOrder(null);
     setStep('details');
     setDoneMode('delivered');
     setFailReason(null);
@@ -178,11 +216,9 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
           setDelivery(attachDisplayStatus(mergeWithFallback(response, initialDelivery || {})));
           setDeliveryPhoto((currentPhoto) => (
             selectedCameraPhoto.current ||
-            response?.proof?.images?.[0] ||
-            response?.deliveryPhoto ||
+            savedDeliveryPhoto(response) ||
             currentPhoto ||
-            initialDelivery?.deliveryPhoto ||
-            null
+            savedDeliveryPhoto(initialDelivery)
           ));
         }
       } catch (error) {
@@ -214,21 +250,23 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
           Alert.alert('Error', message, [{ text: 'OK', onPress: () => navigation.goBack() }]);
         }
       } finally {
-        if (isMounted && !initialDelivery) setLoading(false);
+        if (isMounted) {
+          setRefreshedOrder(deliveryId);
+          if (!initialDelivery) setLoading(false);
+        }
       }
     };
 
     fetchDelivery();
     return () => { isMounted = false; };
-  }, [deliveryId, initialDelivery, navigation]);
+  }, [deliveryId, initialDelivery, navigation, session]);
 
   // Handle photo returned from camera
   useEffect(() => {
-    if (route.params?.capturedPhoto) {
+    if (route.params?.capturedPhoto && !checkingPhoto) {
       const { capturedPhoto, photoSource } = route.params;
       navigation.setParams({ capturedPhoto: undefined, photoSource: undefined });
-      if (capturedPhoto.capture && !belongsToCurrentSession(capturedPhoto.capture, deliveryId)) {
-        deletePhotoFile(capturedPhoto.uri);
+      if (pendingCompletion || (capturedPhoto.capture && !belongsToCurrentSession(capturedPhoto.capture, deliveryId))) {
         return;
       }
       selectedCameraPhoto.current = capturedPhoto;
@@ -242,7 +280,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
         });
       }
     }
-  }, [deliveryId, navigation, route.params?.capturedPhoto]);
+  }, [deliveryId, navigation, route.params?.capturedPhoto, checkingPhoto, pendingCompletion]);
 
   const customer = delivery?.customer || {};
   const customerName = customer.name || delivery?.customerName || 'Customer';
@@ -402,7 +440,11 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   };
 
   const handleCompleteDeliveryFlow = () => {
-    if (delivery?.displayStatus === 'delivered' || submitting) {
+    if (checkingPhoto || pendingCompletion || delivery?.displayStatus === 'delivered' || submitting) {
+      return;
+    }
+    if (photoScope && recovery?.failed) {
+      retryRecovery(attempt => attempt + 1);
       return;
     }
 
@@ -435,8 +477,13 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
       const evidence = capture?.evidence;
       const camera = evidence?.photoCapturedAt && evidence.photoCapturedAt <= now ? evidence : {};
       const { location: shutterLocation, handsetFix, ...cameraFields } = camera;
-      const validFix = handsetFix && handsetFix.observedAt <= now;
+      const validFix = shutterLocation && handsetFix && handsetFix.observedAt <= now;
       const location = validFix ? shutterLocation : await legacyLocation();
+      let notes = bagId ? 'Delivery verified with QR code' : 'Driver completed delivery without QR code';
+      if (cameraFields.cameraBinding && !validFix) {
+        notes += '. Photo time is from the camera. GPS was unavailable at capture.';
+        if (location) notes += ' The location was recorded at delivery completion.';
+      }
       const proof = {
         timestamp: new Date().toISOString(),
         type: bagId ? 'qr_and_photo' : 'photo_only',
@@ -444,14 +491,13 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
         bagId: bagId || null,
         deliveryMethod: bagId ? 'qr_verified' : 'photo_only',
         qrSkipped: !bagId,
-        notes: bagId ? 'Delivery verified with QR code' : 'Driver completed delivery without QR code',
-        // The server associates any top-level point with an accompanying
-        // camera receipt. A later completion reading must stay legacy-only.
-        ...((validFix || !location) && cameraFields),
+        notes,
+        ...cameraFields,
         ...(validFix && { location, handsetFix }),
       };
       const assertCurrent = () => {
-        if (currentOrder.current !== deliveryId || session !== offlineSyncService.getSessionGeneration()) {
+        if (pendingSubmission.current !== submission || currentOrder.current !== deliveryId ||
+            session !== offlineSyncService.getSessionGeneration()) {
           throw new Error('Delivery or account changed. Please try again.');
         }
       };
@@ -492,6 +538,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
             bagId,
             location,
           }, session);
+          if (capture) await releaseProofPhoto(deliveryPhoto, { keepFile: true }).catch(() => logger.warn('Could not release queued photo draft'));
           assertCurrent();
           dispatch(recordQueuedAction(queueItem));
           setDelivery((d) => (d ? { ...d, displayStatus: 'delivered' } : d));
@@ -508,13 +555,15 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
       // same way every other completion path in the app already does.
       assertCurrent();
       const result = await dispatch(completeDelivery({ deliveryId, proof: proofData, photoUrl, bagId, location })).unwrap();
+      if (capture) await releaseProofPhoto(deliveryPhoto).catch(() => logger.warn('Could not release uploaded photo draft'));
       assertCurrent();
 
       setDelivery((d) => (d ? { ...d, displayStatus: 'delivered' } : d));
       setDoneMode(result?.queued ? 'delivered-offline' : 'delivered');
       setStep('done');
     } catch (error) {
-      if (currentOrder.current !== deliveryId || session !== offlineSyncService.getSessionGeneration()) return;
+      if (pendingSubmission.current !== submission || currentOrder.current !== deliveryId ||
+          session !== offlineSyncService.getSessionGeneration()) return;
       logger.error('Could not complete delivery:', error?.message);
       Alert.alert('Delivery not saved', typeof error === 'string' ? error : error?.message || 'Please try again.');
     } finally {
@@ -564,19 +613,25 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   useEffect(() => {
     const scannedBagId = route.params?.scannedBagId;
 
-    if (!scannedBagId) {
+    if (!scannedBagId || checkingPhoto || (photoScope && recovery?.failed)) {
       return;
     }
 
+    if (!pendingCompletion && awaitingRemotePhoto) return;
     navigation.setParams({ scannedBagId: undefined });
+    if (pendingCompletion || delivery?.displayStatus === 'delivered') return;
 
     if (isBagCode(scannedBagId)) {
+      if (!deliveryPhoto) {
+        navigation.navigate('Camera', { deliveryId, source: 'complete-delivery' });
+        return;
+      }
       submitDeliveryCompletion(scannedBagId);
       return;
     }
 
     Alert.alert('Invalid Bag', 'Please scan a valid bag QR code starting with BAG_');
-  }, [navigation, route.params?.scannedBagId]);
+  }, [navigation, route.params?.scannedBagId, checkingPhoto, photoScope, recovery?.failed, pendingCompletion, awaitingRemotePhoto]);
 
   const getNextStep = () => {
     if (delivery?.displayStatus === 'delivered') {
@@ -593,14 +648,16 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
 
     return {
       title: 'Complete Delivery',
-      description: deliveryPhoto
+      description: checkingPhoto ? 'Checking for a saved photo'
+        : photoScope && recovery?.failed ? 'Could not read the saved photo on this device'
+        : deliveryPhoto
         ? 'Continue to QR scan and submit delivery proof'
         : 'Take photo first, then QR scanner opens automatically',
-      buttonText: 'Complete Delivery',
+      buttonText: photoScope && recovery?.failed ? 'Retry photo recovery' : 'Complete Delivery',
       onPress: handleCompleteDeliveryFlow,
       icon: deliveryPhoto ? 'qr-code' : 'camera',
       color: colors.lime,
-      disabled: false
+      disabled: checkingPhoto
     };
   };
 
@@ -630,7 +687,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   }
 
   // ── STEP: FAIL — pick a reason, add a note, report the stop as failed ──
-  if (step === 'fail') {
+  if (step === 'fail' && !pendingCompletion) {
     const failReady = !!failReason;
     return (
       <View className="flex-1 bg-matterBg">
@@ -710,9 +767,9 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   }
 
   // ── STEP: DONE — confirmation after completing or failing a stop ──
-  if (step === 'done') {
-    const failedDone = doneMode === 'failed' || doneMode === 'failed-offline';
-    const offline = doneMode === 'delivered-offline' || doneMode === 'failed-offline';
+  if (step === 'done' || pendingCompletion) {
+    const failedDone = !pendingCompletion && (doneMode === 'failed' || doneMode === 'failed-offline');
+    const offline = pendingCompletion || doneMode === 'delivered-offline' || doneMode === 'failed-offline';
     return (
       <View className="flex-1 bg-matterBg items-center justify-center px-8">
         <View

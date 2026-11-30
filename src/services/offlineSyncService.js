@@ -1,26 +1,13 @@
 ﻿import AsyncStorage from '@react-native-async-storage/async-storage';
 import api from './api';
 import { deliveryService } from './deliveryService';
+import { completionRequestForServer } from './cameraProof';
+import { account, generation, configureAccount, keyForAccount, locked, readQueue } from './deliveryQueueStorage';
+import { releaseSyncedPhotos } from './photoStorage';
 import { toBagResourceId } from '../utils/bagId';
 
-let storageLock = Promise.resolve();
-let account = null;
-let generation = 0;
 const processors = new Map();
 let sequence = 0;
-const keyForAccount = () => account ? `delivery_sync_queue:${account}` : 'delivery_sync_queue';
-// Serialize every read/modify/write, including clearing and status updates.
-const locked = operation => {
-  const result = storageLock.then(operation);
-  storageLock = result.catch(() => {});
-  return result;
-};
-const readQueue = async key => {
-  const raw = await AsyncStorage.getItem(key);
-  const queue = raw ? JSON.parse(raw) : [];
-  if (!Array.isArray(queue)) throw new Error('Invalid offline queue. Saved actions have not been overwritten.');
-  return queue;
-};
 export const isRetryableError = error => {
   if (error?.retryable === false) return false;
   const status = error?.response?.status || error?.status;
@@ -32,15 +19,7 @@ export const offlineSyncService = {
   MAX_SYNC_RETRIES: 5,
   getSessionGeneration: () => generation,
   getAccountId: () => account,
-  // Keep unsent work for its owner. Retain the old unscoped queue without
-  // assigning it to an arbitrary login, since its owner cannot be determined.
-  async configureAccount(id) {
-    const nextAccount = id ? String(id) : null;
-    if (nextAccount === account) { await storageLock; return; }
-    account = nextAccount;
-    generation += 1;
-    await storageLock;
-  },
+  configureAccount,
   async addToSyncQueue(deliveryId, action, data, expectedGeneration = generation) {
     const key = keyForAccount();
     const normalized = action === 'returnBag' ? { ...data, bagId: toBagResourceId(data.bagId) } : data;
@@ -97,9 +76,13 @@ export const offlineSyncService = {
       }
       let response;
       switch (item.action) {
-        case 'completeDelivery': response = options ? await api.post(`/deliveries/${item.deliveryId}/complete`, item.data, options) : await api.post(`/deliveries/${item.deliveryId}/complete`, item.data); break;
+        case 'completeDelivery': {
+          const payload = completionRequestForServer(item.data);
+          response = options ? await api.post(`/deliveries/${item.deliveryId}/complete`, payload, options) : await api.post(`/deliveries/${item.deliveryId}/complete`, payload);
+          break;
+        }
         case 'completeDeliveryWithPhoto': {
-          const { photo, proof, bagId, location } = item.data;
+          const { photo, proof, bagId, location } = completionRequestForServer(item.data);
           const photoUrl = item.data.photoUrl || (photo ? await deliveryService.uploadPhoto(photo, token) : null);
           if (currentGeneration !== generation) return;
           if (photoUrl) await locked(async () => {
@@ -153,7 +136,12 @@ export const offlineSyncService = {
   },
   async clearSyncedItems() {
     const key = keyForAccount();
-    return locked(async () => AsyncStorage.setItem(key, JSON.stringify((await readQueue(key)).filter(item => item.status !== 'synced'))));
+    const owner = account;
+    return locked(async () => {
+      const queue = await readQueue(key);
+      if (owner) await releaseSyncedPhotos(queue, owner);
+      await AsyncStorage.setItem(key, JSON.stringify(queue.filter(item => item.status !== 'synced')));
+    });
   },
   async clearAll() {
     const key = keyForAccount();

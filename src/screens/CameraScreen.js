@@ -8,7 +8,7 @@ import * as Location from 'expo-location';
 import { Ionicons } from '@expo/vector-icons';
 import logger from '../utils/logger';
 import { useIsFocused } from '@react-navigation/native';
-import { persistProofPhoto, deletePhotoFile } from '../services/photoStorage';
+import { persistProofPhoto, acceptProofPhoto, deletePhotoFile } from '../services/photoStorage';
 import { offlineSyncService } from '../services/offlineSyncService';
 import { cameraEvidence, canBindCamera, foregroundPosition } from '../services/cameraProof';
 
@@ -19,12 +19,14 @@ const CameraScreen = ({ navigation, route }) => {
   const [photo, setPhoto] = useState(null);
   const [compressing, setCompressing] = useState(false);
   const [isCapturing, setIsCapturing] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [isCameraReady, setIsCameraReady] = useState(false);
   const cameraRef = useRef(null);
   const isFocused = useIsFocused();
   const captureLock = useRef(false);
   const generation = useRef(0);
   const ownedPhoto = useRef(null);
+  const acceptingPhoto = useRef(null);
   const locationPermission = useRef(null);
 
   useEffect(() => {
@@ -32,6 +34,7 @@ const CameraScreen = ({ navigation, route }) => {
     setPhoto(null);
     setCompressing(false);
     setIsCapturing(false);
+    setConfirming(false);
     return () => {
       generation.current += 1;
       const abandoned = ownedPhoto.current;
@@ -113,6 +116,7 @@ const CameraScreen = ({ navigation, route }) => {
   };
 
   const handleRetake = () => {
+    if (acceptingPhoto.current) return;
     const discarded = ownedPhoto.current;
     ownedPhoto.current = null;
     setIsCameraReady(false);
@@ -122,13 +126,37 @@ const CameraScreen = ({ navigation, route }) => {
 
   const toggleFlash = () => setIsFlashOn((prev) => !prev);
 
-  const handleConfirm = () => {
-    if (!photo) return;
-    if (photo.capture && (photo.capture.session !== offlineSyncService.getSessionGeneration() || photo.capture.orderId !== deliveryId)) {
+  const handleConfirm = async () => {
+    if (!photo || ownedPhoto.current !== photo || acceptingPhoto.current) return;
+    const capture = photo.capture;
+    const sameOwner = () => capture?.actorId === offlineSyncService.getAccountId() &&
+      capture?.session === offlineSyncService.getSessionGeneration();
+    if (capture && (!sameOwner() || capture.orderId !== deliveryId)) {
       handleRetake();
       return;
     }
-    ownedPhoto.current = null; // DeliveryDetails/offline queue now owns this file.
+    // While the metadata commit is pending, a blur must not unlink the JPEG.
+    ownedPhoto.current = null;
+    if (capture) {
+      const cameraGeneration = generation.current;
+      acceptingPhoto.current = photo;
+      setConfirming(true);
+      try {
+        await acceptProofPhoto(photo);
+      } catch {
+        if (generation.current === cameraGeneration && sameOwner()) {
+          ownedPhoto.current = photo;
+          Alert.alert('Photo not saved', 'Keep this photo open and tap Use Photo to try again.');
+        } else {
+          await deletePhotoFile(photo.uri);
+        }
+        return;
+      } finally {
+        acceptingPhoto.current = null;
+        if (generation.current === cameraGeneration) setConfirming(false);
+      }
+      if (generation.current !== cameraGeneration || !sameOwner()) return;
+    }
     navigation.navigate({
       name: 'DeliveryDetails',
       params: {
@@ -175,11 +203,11 @@ const CameraScreen = ({ navigation, route }) => {
         <Image source={{ uri: previewUri }} style={styles.flex} resizeMode="contain" />
         <View style={styles.reviewBar}>
           <View style={styles.reviewRow}>
-            <TouchableOpacity style={[styles.reviewBtn, { backgroundColor: '#4b5563' }]} onPress={handleRetake}>
+            <TouchableOpacity disabled={confirming} style={[styles.reviewBtn, { backgroundColor: '#4b5563' }]} onPress={handleRetake}>
               <Text style={styles.btnText}>Retake</Text>
             </TouchableOpacity>
-            <TouchableOpacity style={[styles.reviewBtn, { backgroundColor: '#2563eb' }]} onPress={handleConfirm}>
-              <Text style={styles.btnText}>Use Photo</Text>
+            <TouchableOpacity disabled={confirming} style={[styles.reviewBtn, { backgroundColor: '#2563eb' }]} onPress={handleConfirm}>
+              <Text style={styles.btnText}>{confirming ? 'Saving…' : 'Use Photo'}</Text>
             </TouchableOpacity>
           </View>
         </View>

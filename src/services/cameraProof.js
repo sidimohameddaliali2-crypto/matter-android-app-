@@ -6,6 +6,16 @@ const maxCameraDistance = 60000;
 
 export const canBindCamera = (orderId, actorId) => validId(orderId) && validId(actorId);
 
+// The completion endpoint binds a top-level point to any camera-source
+// receipt, including one without a handsetFix. Keep the local binding for
+// queue ownership, and send the camera clock alone alongside a later point.
+export function completionRequestForServer(data) {
+  const proof = data.proof;
+  if (!proof?.cameraBinding || proof.handsetFix || !data.location) return data;
+  const { cameraBinding, photoSource, ...clockOnlyProof } = proof;
+  return { ...data, proof: clockOnlyProof };
+}
+
 // The original JPEG carries a local camera clock. Resolve its zone against
 // the actual capture interval. An absent or inconsistent clock stays unknown.
 function originalCameraTime(exif, started, finished) {

@@ -1,6 +1,7 @@
 import { createSlice, createAsyncThunk } from '@reduxjs/toolkit';
 import { driverService } from '../services/driverService';
 import { deliveryService } from '../services/deliveryService';
+import { completionRequestForServer } from '../services/cameraProof';
 import { bagService } from '../services/bagService';
 import { offlineSyncService, isRetryableError } from '../services/offlineSyncService';
 import { parseDeliveryResponse, attachDisplayStatus } from '../services/deliveryParser';
@@ -83,7 +84,7 @@ export const completeDelivery = createAsyncThunk(
   async ({ deliveryId, proof, photoUrl, bagId, location }, { rejectWithValue }) => {
     const session = offlineSyncService.getSessionGeneration();
     try {
-      const response = await deliveryService.completeDelivery(deliveryId, {
+      const response = await deliveryService.completeDelivery(deliveryId, completionRequestForServer({
         status: 'delivered',
         proof,
         ...(photoUrl && { photoUrl }),
@@ -92,7 +93,7 @@ export const completeDelivery = createAsyncThunk(
         // reads location from the request body directly (routes/deliveries.js)
         // and would otherwise overwrite/ignore anything nested under proof.
         ...(location && { location })
-      });
+      }));
       return response;
     } catch (error) {
       return saveForRetry(error, deliveryId, 'completeDelivery', {

@@ -5,6 +5,8 @@ import { render, screen, fireEvent, waitFor, act } from '@testing-library/react-
 import { Alert } from 'react-native';
 import api from '../src/services/api';
 import * as Location from 'expo-location';
+import * as FileSystem from 'expo-file-system';
+import * as ImageManipulator from 'expo-image-manipulator';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import DeliveriesScreen from '../src/screens/DeliveriesScreen';
 import DeliveryDetailsScreen from '../src/screens/DeliveryDetailsScreen';
@@ -27,7 +29,17 @@ jest.mock('../src/services/deliveryService', () => ({ deliveryService: { getDeli
 jest.mock('../src/services/bagService', () => ({ bagService: { returnBag: jest.fn() } }));
 jest.mock('../src/services/notificationService', () => ({ notificationService: { requestPermissions: jest.fn(), notifyNewDeliveries: jest.fn() } }));
 jest.mock('../src/utils/logger', () => ({ __esModule: true, default: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
-jest.mock('expo-camera', () => ({ CameraView: 'CameraView', useCameraPermissions: () => [mockPermission, jest.fn()] }));
+jest.mock('expo-camera', () => ({
+  CameraView: require('react').forwardRef((props, ref) => {
+    require('react').useImperativeHandle(ref, () => ({ takePictureAsync: mockTakePicture }));
+    return require('react').createElement('CameraView', props);
+  }),
+  useCameraPermissions: () => [mockPermission, jest.fn()],
+}));
+jest.mock('expo-file-system', () => ({
+  documentDirectory: 'file://documents/', makeDirectoryAsync: jest.fn(), copyAsync: jest.fn(),
+  getInfoAsync: jest.fn(), deleteAsync: jest.fn().mockResolvedValue(),
+}));
 jest.mock('expo-location', () => ({ Accuracy: { Balanced: 3 }, getCurrentPositionAsync: jest.fn(), requestForegroundPermissionsAsync: jest.fn().mockResolvedValue({ status: 'denied' }) }));
 jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn() }));
 jest.mock('expo-media-library', () => ({ requestPermissionsAsync: jest.fn(), saveToLibraryAsync: jest.fn() }));
@@ -36,6 +48,7 @@ jest.mock('expo-image-manipulator', () => ({ manipulateAsync: jest.fn(), SaveFor
 let mockFocused = true;
 let mockPermission = { granted: true };
 const mockLogin = jest.fn();
+const mockTakePicture = jest.fn();
 const today = new Date().toISOString();
 const delivery = { _id: 'a', customer: { name: 'Test Customer', address: 'Test Street', phone: '12345' }, status: 'assigned', displayStatus: 'pending', scheduledTime: today };
 const nav = () => ({ navigate: jest.fn(), setParams: jest.fn(), goBack: jest.fn(), isFocused: () => true });
@@ -251,6 +264,116 @@ test('scanner releases camera and cancels pending navigation on blur', () => {
 
 const exampleActor = 'a'.repeat(24);
 const exampleOrder = 'b'.repeat(24);
+
+test.each([
+  ['completeDelivery', 'pending'], ['completeDeliveryWithPhoto', 'pending'],
+  ['completeDelivery', 'syncing'], ['completeDeliveryWithPhoto', 'failed'],
+])('a stale detail refresh and returned QR cannot replace %s in %s state', async (action, status) => {
+  await offlineSyncService.configureAccount(exampleActor);
+  const cached = { ...delivery, _id: exampleOrder, status: 'delivered', displayStatus: 'delivered' };
+  const item = await offlineSyncService.addToSyncQueue(exampleOrder, action, { photo: { uri: 'file://documents/saved.jpg' }, proof: {} });
+  await offlineSyncService.updateSyncItemStatus(item.id, status, null, { retryable: true });
+  deliveryService.getDelivery.mockResolvedValue({ ...cached, status: 'assigned', displayStatus: 'pending' });
+  const n = nav();
+  setup(<DeliveryDetailsScreen navigation={n} route={{ params: { deliveryId: exampleOrder, delivery: cached, scannedBagId: 'BAG_0042' } }} />);
+  await waitFor(() => expect(screen.getByText('Saved offline — will sync when back online')).toBeTruthy());
+  expect(screen.queryByText('Complete Delivery')).toBeNull();
+  expect(n.navigate).not.toHaveBeenCalled();
+  expect(deliveryService.completeDelivery).not.toHaveBeenCalled();
+});
+
+test('a permanently rejected completion leaves the assigned stop open for correction', async () => {
+  await offlineSyncService.configureAccount(exampleActor);
+  const cached = { ...delivery, _id: exampleOrder };
+  const item = await offlineSyncService.addToSyncQueue(exampleOrder, 'completeDelivery', { proof: {} });
+  await offlineSyncService.updateSyncItemStatus(item.id, 'failed', 'Invalid bag', { retryable: false });
+  deliveryService.getDelivery.mockResolvedValue(cached);
+  const n = nav();
+  setup(<DeliveryDetailsScreen navigation={n} route={{ params: { deliveryId: exampleOrder, delivery: cached } }} />);
+  await waitFor(() => expect(screen.getByText('Take photo first, then QR scanner opens automatically')).toBeTruthy());
+  fireEvent.press(screen.getAllByText('Complete Delivery').at(-1));
+  expect(n.navigate).toHaveBeenCalledWith('Camera', { deliveryId: exampleOrder, source: 'complete-delivery' });
+});
+
+test.each(['cached', 'fetched'])('a restored QR uses the %s server proof even when the detail refresh is slow', async source => {
+  await offlineSyncService.configureAccount(exampleActor);
+  const remote = 'https://example.invalid/earlier.jpg';
+  const proof = { photoUrl: remote, images: [remote] };
+  const cached = { ...delivery, _id: exampleOrder, ...(source === 'cached' && { proof }) };
+  let finish;
+  deliveryService.getDelivery.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+  const n = nav();
+  setup(<DeliveryDetailsScreen navigation={n} route={{ params: { deliveryId: exampleOrder, delivery: cached, scannedBagId: 'BAG_0042' } }} />);
+  await waitFor(() => expect(screen.queryByText('Checking for a saved photo')).toBeNull());
+  if (source === 'fetched') expect(n.setParams).not.toHaveBeenCalledWith({ scannedBagId: undefined });
+  await act(async () => finish({ ...cached, proof }));
+  await waitFor(() => expect(deliveryService.completeDelivery).toHaveBeenCalledWith(exampleOrder, expect.objectContaining({ photoUrl: remote })));
+  expect(n.navigate).not.toHaveBeenCalled();
+  expect(deliveryService.uploadPhoto).not.toHaveBeenCalled();
+});
+
+test('Use Photo survives leaving QR and restarting, and the original driver can finish with the same evidence', async () => {
+  const shutter = Date.parse('2026-11-29T08:30:22Z');
+  const wallClock = jest.spyOn(Date, 'now').mockReturnValue(shutter);
+  const files = new Set();
+  FileSystem.copyAsync.mockImplementation(async ({ to }) => { files.add(to); });
+  FileSystem.getInfoAsync.mockImplementation(async uri => ({ exists: files.has(uri), size: files.has(uri) ? 1000 : 0 }));
+  FileSystem.deleteAsync.mockImplementation(async uri => { files.delete(uri); });
+  mockTakePicture.mockResolvedValue({ uri: 'file://raw.jpg', width: 800, exif: {
+    DateTimeOriginal: '2026:11:29 08:30:22', OffsetTimeOriginal: '+00:00',
+  } });
+  ImageManipulator.manipulateAsync.mockResolvedValue({ uri: 'file://resized.jpg' });
+  Location.requestForegroundPermissionsAsync.mockResolvedValueOnce({ status: 'granted' });
+  Location.getCurrentPositionAsync.mockResolvedValueOnce({ timestamp: shutter, coords: { latitude: 10, longitude: -11, accuracy: 5 } });
+  await offlineSyncService.configureAccount(exampleActor);
+  const cameraNav = nav();
+  const camera = render(<CameraScreen navigation={cameraNav} route={{ params: { deliveryId: exampleOrder, source: 'complete-delivery' } }} />);
+  fireEvent(camera.UNSAFE_getByType('CameraView'), 'cameraReady');
+  fireEvent.press(camera.getByLabelText('Take delivery photo'));
+  await waitFor(() => expect(camera.getByText('Use Photo')).toBeTruthy());
+  await act(async () => fireEvent.press(camera.getByText('Use Photo')));
+  const accepted = cameraNav.navigate.mock.calls[0][0].params;
+  expect(files.has(accepted.capturedPhoto.uri)).toBe(true);
+  camera.unmount();
+  wallClock.mockRestore();
+
+  const order = { ...delivery, _id: exampleOrder };
+  deliveryService.getDelivery.mockResolvedValue(order);
+  const open = (navigation, extra = {}) => {
+    const store = configureStore({ reducer: { deliveries: deliveriesReducer } });
+    const detail = params => <Provider store={store}><DeliveryDetailsScreen navigation={navigation}
+      route={{ params: { deliveryId: exampleOrder, delivery: order, ...params } }} /></Provider>;
+    const view = render(detail(extra));
+    return { ...view, scan: () => view.rerender(detail({ scannedBagId: 'BAG_0042' })) };
+  };
+  const initialNav = nav();
+  const initial = open(initialNav, accepted);
+  await waitFor(() => expect(initialNav.navigate).toHaveBeenCalledWith('QRScanner', expect.anything()));
+  initial.unmount();
+  expect(deliveryService.uploadPhoto).not.toHaveBeenCalled();
+
+  // Restart with fresh navigation, component and Redux state. Only native storage survives.
+  await offlineSyncService.configureAccount('c'.repeat(24));
+  const otherNav = nav();
+  const other = open(otherNav);
+  await waitFor(() => expect(other.getByText('Take photo first, then QR scanner opens automatically')).toBeTruthy());
+  fireEvent.press(other.getAllByText('Complete Delivery').at(-1));
+  expect(otherNav.navigate).toHaveBeenCalledWith('Camera', expect.anything());
+  other.unmount();
+
+  await offlineSyncService.configureAccount(exampleActor);
+  const reopenedNav = nav();
+  const reopened = open(reopenedNav);
+  await waitFor(() => expect(reopened.getByText('Continue to QR scan and submit delivery proof')).toBeTruthy());
+  fireEvent.press(reopened.getAllByText('Complete Delivery').at(-1));
+  expect(reopenedNav.navigate).toHaveBeenCalledWith('QRScanner', { deliveryId: exampleOrder, mode: 'delivery' });
+  reopened.scan();
+  await waitFor(() => expect(reopened.getByText('Synced to ops')).toBeTruthy());
+  expect(deliveryService.uploadPhoto).toHaveBeenCalledWith({ uri: accepted.capturedPhoto.uri });
+  expect(deliveryService.completeDelivery.mock.calls[0][1].proof).toMatchObject(accepted.capturedPhoto.capture.evidence);
+  expect(Location.getCurrentPositionAsync).toHaveBeenCalledTimes(1);
+  expect(files.has(accepted.capturedPhoto.uri)).toBe(false);
+});
 async function confirmCameraPhoto(failure, includeFix = true) {
   await offlineSyncService.configureAccount(exampleActor);
   const capturedAt = new Date(Date.now() - 10000).toISOString();
@@ -314,16 +437,46 @@ test.each(['upload', 'post'])('offline %s retry preserves the durable proof, ori
   expect(Location.requestForegroundPermissionsAsync).not.toHaveBeenCalled();
 });
 
-test('a later completion fix stays legacy-only when the shutter fix failed', async () => {
+test.each(['online', 'upload', 'post'])('a later point and the original photo clock survive %s submission without a camera GPS receipt', async mode => {
   Location.requestForegroundPermissionsAsync.mockResolvedValueOnce({ status: 'granted' });
   Location.getCurrentPositionAsync.mockResolvedValueOnce({ coords: { latitude: 13, longitude: -14, accuracy: 6 }, timestamp: Date.now() });
-  await confirmCameraPhoto(undefined, false);
-  await waitFor(() => expect(deliveryService.completeDelivery).toHaveBeenCalled());
-  const payload = deliveryService.completeDelivery.mock.calls[0][1];
+  const { evidence } = await confirmCameraPhoto(mode, false);
+  let payload;
+  if (mode === 'online') {
+    await waitFor(() => expect(deliveryService.completeDelivery).toHaveBeenCalled());
+    payload = deliveryService.completeDelivery.mock.calls[0][1];
+  } else {
+    await waitFor(() => expect(screen.getByText('Saved offline — will sync when back online')).toBeTruthy());
+    const [queued] = await offlineSyncService.getSyncQueue();
+    expect(queued.data.proof.cameraBinding).toEqual(evidence.cameraBinding);
+    const post = jest.spyOn(api, 'post').mockResolvedValue({ data: {} });
+    await offlineSyncService.processSyncQueue();
+    expect((await offlineSyncService.getSyncQueue())[0].status).toBe('synced');
+    payload = post.mock.calls[0][1];
+    expect(payload.proof.timestamp).toBe(queued.data.proof.timestamp);
+  }
   expect(payload.location).toEqual({ lat: 13, lng: -14 });
-  for (const field of ['handsetFix', 'location', 'cameraBinding', 'photoCapturedAt', 'photoSource']) {
+  expect(payload.proof.photoCapturedAt).toBe(evidence.photoCapturedAt);
+  expect(payload.proof.notes).toContain('GPS was unavailable at capture.');
+  expect(payload.proof.notes).toContain('The location was recorded at delivery completion.');
+  for (const field of ['handsetFix', 'location', 'cameraBinding', 'photoSource']) {
     expect(payload.proof).not.toHaveProperty(field);
   }
+  expect(Location.getCurrentPositionAsync).toHaveBeenCalledTimes(1);
+});
+
+test.each(['actorId', 'orderId'])('clock-only replay checks the saved %s before sharing the proof', async mismatch => {
+  await offlineSyncService.configureAccount(exampleActor);
+  const capturedAt = new Date().toISOString();
+  const cameraBinding = { actorId: exampleActor, orderId: exampleOrder, capturedAt, [mismatch]: 'c'.repeat(24) };
+  await offlineSyncService.addToSyncQueue(exampleOrder, 'completeDelivery', {
+    proof: { cameraBinding, photoCapturedAt: capturedAt, photoSource: 'camera' },
+    location: { lat: 13, lng: -14 },
+  });
+  const post = jest.spyOn(api, 'post');
+  await offlineSyncService.processSyncQueue();
+  expect(post).not.toHaveBeenCalled();
+  expect((await offlineSyncService.getSyncQueue())[0]).toMatchObject({ status: 'failed', retryable: false });
 });
 
 test('a confirmed shutter without either location still completes with camera-only proof', async () => {
@@ -332,6 +485,7 @@ test('a confirmed shutter without either location still completes with camera-on
   const payload = deliveryService.completeDelivery.mock.calls[0][1];
   expect(payload).not.toHaveProperty('location');
   expect(payload.proof).toMatchObject(evidence);
+  expect(payload.proof.notes).toContain('GPS was unavailable at capture.');
   expect(payload.proof).not.toHaveProperty('handsetFix');
 });
 
@@ -358,4 +512,17 @@ test('switching orders while uploading leaves the new order untouched and ready'
   expect(deliveryService.completeDelivery).not.toHaveBeenCalled();
   fireEvent.press(screen.getByText('Complete Delivery', { exact: false }));
   expect(n.navigate).toHaveBeenLastCalledWith('Camera', { deliveryId: next._id, source: 'complete-delivery' });
+});
+
+test('returning to the first stop cannot submit an upload from its previous visit', async () => {
+  let finishUpload;
+  deliveryService.uploadPhoto.mockReturnValueOnce(new Promise(resolve => { finishUpload = resolve; }));
+  const { view, store, n, detail, asset } = await confirmCameraPhoto();
+  const other = { ...delivery, _id: 'd'.repeat(24) };
+  view.rerender(<Provider store={store}><DeliveryDetailsScreen navigation={n} route={{ params: { delivery: other } }} /></Provider>);
+  view.rerender(detail({ capturedPhoto: { ...asset, uri: 'file://replacement.jpg' }, photoSource: 'complete-delivery' }));
+  await act(async () => finishUpload('https://example.invalid/previous-visit.jpg'));
+  expect(deliveryService.completeDelivery).not.toHaveBeenCalled();
+  expect(await offlineSyncService.getSyncQueue()).toEqual([]);
+  expect(Alert.alert).not.toHaveBeenCalledWith('Delivery not saved', expect.anything());
 });
