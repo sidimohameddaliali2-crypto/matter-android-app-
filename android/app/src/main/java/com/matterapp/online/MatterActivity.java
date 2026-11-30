@@ -7,7 +7,10 @@ import android.os.Bundle;
 import android.os.Looper;
 import android.util.Log;
 
+import com.matterapp.online.bridge.CameraBridge;
+import com.matterapp.online.bridge.LocationBridge;
 import com.matterapp.online.bridge.NotifyBridge;
+import com.matterapp.online.bridge.QrBridge;
 
 import java.lang.ref.WeakReference;
 
@@ -39,6 +42,7 @@ public class MatterActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         instance = new WeakReference<>(this);
+        LocationBridge.bind(this);
         // Queue a cold-start notification tap before native android_main runs.
         NotifyBridge.captureIntent(getIntent());
         super.onCreate(savedInstanceState);
@@ -59,6 +63,11 @@ public class MatterActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        // Stop sensors while this activity is still the instance. A permission
+        // dialog pauses the activity, so this is onDestroy and not onPause.
+        QrBridge.stop();
+        CameraBridge.release();
+        LocationBridge.stopWatch();
         if (instance.get() == this) {
             instance = new WeakReference<>(null);
         }

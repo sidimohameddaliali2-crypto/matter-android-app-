@@ -142,25 +142,36 @@ mod imp {
     }
 
     fn with_env<T>(f: impl FnOnce(&mut JNIEnv, &JClass) -> Result<T, Error>) -> Option<T> {
-        let slot = STATE.lock().unwrap_or_else(|err| err.into_inner());
-        let state = slot.as_ref()?;
-        let _app = &state.app;
-        let mut env = match state.vm.attach_current_thread() {
+        // Copy the VM pointer and global refs out, then drop STATE. currentFix
+        // blocks for seconds; the UI thread also needs this mutex for pollFix.
+        let (vm_ptr, loader, class) = {
+            let slot = STATE.lock().unwrap_or_else(|err| err.into_inner());
+            let state = slot.as_ref()?;
+            (
+                state.vm.get_java_vm_pointer(),
+                state.loader.clone(),
+                state.class.clone(),
+            )
+        };
+        // Safety: the pointer is the process JVM owned by the AndroidApp kept in STATE.
+        // JavaVM has no Drop, so this copy does not destroy the VM.
+        let vm = unsafe { JavaVM::from_raw(vm_ptr) }.ok()?;
+        let mut env = match vm.attach_current_thread() {
             Ok(env) => env,
             Err(_) => return None,
         };
 
-        let result = if let Some(loader) = state.loader.as_ref() {
+        let result = if let Some(loader) = loader.as_ref() {
             // Pop the frame so loadClass locals do not accumulate on the UI thread.
             let framed: Result<T, Error> = env.with_local_frame(8, |env| {
-                let Some(class) = load_class(env, loader.as_ref()) else {
+                let Some(class) = load_class(env, loader) else {
                     return Err(Error::NullPtr("LocationBridge"));
                 };
                 clear_exn(env);
                 f(env, &class)
             });
             framed
-        } else if let Some(class) = state.class.as_ref() {
+        } else if let Some(class) = class.as_ref() {
             let class: &JClass = class.as_ref().into();
             f(&mut env, class)
         } else {

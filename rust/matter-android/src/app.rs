@@ -11,6 +11,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, 
 
 use matter_core::api::{ApiClient, UreqTransport, DEFAULT_API_BASE_URL};
 use matter_core::auth_session::AuthSession;
+use matter_core::bag_id::{is_bag_code, to_bag_resource_id, to_bag_scan_code};
 use matter_core::domain::{self, delivery_id, is_collection};
 use matter_core::offline_sync::OfflineSync;
 use matter_core::photo_storage::persist_proof_photo;
@@ -20,13 +21,12 @@ use matter_core::route_navigator::{
     INITIAL_FIX_TIMEOUT_MS,
 };
 use matter_core::route_progress::LatLng;
-use matter_core::services::{delivery, driver};
+use matter_core::services::{delivery, driver, new_delivery_notification};
 use matter_core::storage::{FileJsonStore, KeyValueStore};
 use matter_core::store::{AppStore, DeliveriesState, NotificationsState};
 use matter_core::uae_time::is_available_delivery_day;
 
 const HANDLED_NOTIFICATION: &str = "handledNotification";
-const PLACEHOLDER_BAG: &str = "BAG-0";
 
 slint::include_modules!();
 
@@ -71,6 +71,9 @@ struct Extra {
     login_busy: bool,
     route_location_error: String,
     off_route: bool,
+    /// Deliveries already announced. `None` is the first fetch, which does not notify.
+    seen_delivery_count: Option<usize>,
+    location_send_busy: bool,
 }
 
 struct KeptTimers {
@@ -194,6 +197,8 @@ impl Default for Extra {
             login_busy: false,
             route_location_error: String::new(),
             off_route: false,
+            seen_delivery_count: None,
+            location_send_busy: false,
         }
     }
 }
@@ -427,6 +432,7 @@ fn wire(ui: &AppWindow, ctx: &Arc<Ctx>) {
         move || {
             let id = lock(&ctx.extra).stops.first().map(|stop| stop.id.clone());
             if let Some(id) = id {
+                crate::platform::location::stop_watch();
                 open_delivery(&ctx, &id);
                 open_camera(&ctx);
             }
@@ -605,10 +611,9 @@ fn sign_out(ctx: &Ctx) {
         extra.stops.clear();
         extra.fix = None;
         extra.selected_id = None;
+        extra.seen_delivery_count = None;
     }
-    crate::platform::location::stop_watch();
-    crate::platform::qr::stop();
-    crate::platform::camera::release();
+    release_devices();
     publish(ctx);
     post(ctx, |ui| {
         ui.global::<AppState>().set_sign_out_confirm(false)
@@ -616,7 +621,8 @@ fn sign_out(ctx: &Ctx) {
 }
 
 fn refresh(ctx: &Ctx) {
-    let Some(driver) = driver_id(&ctx.auth.snapshot().user) else {
+    let session = ctx.auth.snapshot();
+    let Some(driver) = account_driver_id(&session.driver_profile, &session.user) else {
         lock(&ctx.store).deliveries.error = Some("Sign in again to load deliveries.".to_string());
         publish(ctx);
         return;
@@ -801,8 +807,7 @@ fn submit_manual_code(ctx: &Arc<Ctx>) {
 }
 
 fn accept_code(ctx: &Arc<Ctx>, raw: &str) {
-    let code = raw.trim();
-    if code.is_empty() || code == PLACEHOLDER_BAG {
+    if !is_bag_code(raw) {
         post(ctx, |ui| {
             let state = ui.global::<AppState>();
             state.set_qr_status(ss("Scan a code or type the bag id."));
@@ -810,13 +815,13 @@ fn accept_code(ctx: &Arc<Ctx>, raw: &str) {
         });
         return;
     }
-    let code = code.to_string();
     if lock(&ctx.extra).qr_mode == "bag" {
-        add_bag(ctx, &code);
+        add_bag(ctx, raw);
         crate::platform::qr::stop();
         show(ctx, "bag-return");
         return;
     }
+    let code = to_bag_scan_code(raw);
     if lock(&ctx.extra).qr_busy {
         return;
     }
@@ -1007,20 +1012,28 @@ fn completion_location() -> Option<Value> {
 fn return_bags(ctx: &Ctx) {
     let bags = lock(&ctx.extra).bags.clone();
     let was_in = ctx.auth.snapshot().user.is_some();
+    let mut failed = Vec::new();
     let mut error = None;
     for (bag, _) in &bags {
         if let Err(message) = lock(&ctx.store).return_bag(bag, None, None) {
+            failed.push(bag.clone());
             error = Some(message);
-            break;
         }
         if session_dropped(ctx, was_in) {
             return;
         }
     }
-    if error.is_none() {
-        lock(&ctx.extra).bags.clear();
+    {
+        let mut extra = lock(&ctx.extra);
+        if failed.is_empty() {
+            extra.bags.clear();
+        } else {
+            extra
+                .bags
+                .retain(|(id, _)| failed.iter().any(|failed_id| failed_id == id));
+        }
+        extra.bag_busy = false;
     }
-    lock(&ctx.extra).bag_busy = false;
     publish(ctx);
     if let Some(message) = error {
         post(ctx, move |ui| {
@@ -1059,7 +1072,13 @@ fn route_start(ctx: &Ctx) {
 fn retry_directions(ctx: &Ctx) {
     let (driver, fix, dest, gen) = {
         let mut extra = lock(&ctx.extra);
-        let driver = driver_id(&extra.user).unwrap_or_else(|| "undefined".to_string());
+        let Some(driver) = account_driver_id(&extra.profile, &extra.user) else {
+            extra.nav.directions_error = Some("Driver profile not loaded.".to_string());
+            extra.nav.directions_loading = false;
+            drop(extra);
+            repaint(ctx);
+            return;
+        };
         let Some(fix) = extra.fix else {
             return;
         };
@@ -1123,7 +1142,11 @@ fn handle_tap(ctx: &Ctx, payload: Value) {
 
 fn poll_qr(ctx: &Arc<Ctx>) {
     let on_qr = with_ui(ctx, |ui| ui.global::<AppState>().get_screen() == "qr").unwrap_or(false);
-    if !on_qr || lock(&ctx.extra).qr_busy {
+    if !on_qr {
+        crate::platform::qr::stop();
+        return;
+    }
+    if lock(&ctx.extra).qr_busy {
         return;
     }
     let Some(code) = crate::platform::qr::poll_code() else {
@@ -1136,32 +1159,29 @@ fn poll_location(ctx: &Arc<Ctx>) {
     let Some(fix) = crate::platform::location::poll_fix() else {
         return;
     };
-    let driving = {
+    let start_send = {
         let mut extra = lock(&ctx.extra);
         let position = to_latlng(fix);
         extra.fix = Some(position);
         extra.off_route = extra.nav.note_position(position);
-        extra.nav.phase == Phase::Driving
+        let start =
+            extra.nav.phase == Phase::Driving && extra.off_route && !extra.location_send_busy;
+        if start {
+            extra.location_send_busy = true;
+        }
+        start
     };
     repaint(ctx);
-    if driving {
+    if start_send {
         let ctx = Arc::clone(ctx);
-        std::thread::spawn(move || send_location(&ctx));
+        std::thread::spawn(move || {
+            send_location(&ctx);
+            lock(&ctx.extra).location_send_busy = false;
+        });
     }
 }
 
 fn send_location(ctx: &Ctx) {
-    let (driver, fix) = {
-        let extra = lock(&ctx.extra);
-        let Some(fix) = extra.fix else {
-            return;
-        };
-        (
-            driver_id(&extra.user).unwrap_or_else(|| "undefined".to_string()),
-            fix,
-        )
-    };
-    let _ = driver::update_driver_location(&ctx.api, &driver, fix.latitude, fix.longitude);
     let should_fetch = {
         let mut extra = lock(&ctx.extra);
         let Some(dest_id) = extra.stops.first().map(|stop| stop.id.clone()) else {
@@ -1185,20 +1205,39 @@ fn publish(ctx: &Ctx) {
         let store = lock(&ctx.store);
         (store.deliveries.clone(), store.notifications.clone())
     };
-    {
+    let (refetch, done, fresh) = {
         let mut extra = lock(&ctx.extra);
         extra.view = view;
         extra.notes = notes;
         extra.user = session.user;
         extra.profile = session.driver_profile;
         extra.auth_loading = session.loading;
+        let count = extra.view.deliveries.len();
+        let fresh = match extra.seen_delivery_count {
+            Some(previous) if count > previous => Some((count - previous) as u32),
+            _ => None,
+        };
+        extra.seen_delivery_count = Some(count);
         extra.stops =
             route_navigator::build_stops(&extra.view.deliveries, &extra.view.completed_deliveries);
         let active = extra.stops.first().map(|stop| stop.id.clone());
         let has_fix = extra.fix.is_some();
-        let _refetch = extra.nav.on_stops_changed(active.as_deref(), has_fix);
+        let refetch = extra.nav.on_stops_changed(active.as_deref(), has_fix);
+        let done = extra.nav.phase == Phase::Done;
+        (refetch, done, fresh)
+    };
+    if done {
+        crate::platform::location::stop_watch();
     }
     repaint(ctx);
+    if let Some(count) = fresh {
+        if let Some((title, body)) = new_delivery_notification(count) {
+            crate::platform::notify::show_local(&title, &body, "new_deliveries", count as i32);
+        }
+    }
+    if refetch {
+        retry_directions(ctx);
+    }
 }
 
 fn repaint(ctx: &Ctx) {
@@ -1529,7 +1568,7 @@ fn apply_profile(state: &AppState, snap: &Extra) {
     state.set_profile_name(ss(&name));
     state.set_profile_initials(ss(domain::initials(&name)));
     state.set_profile_driver_id(ss(
-        driver_id(&snap.user).unwrap_or_else(|| "N/A".to_string())
+        account_driver_id(&snap.profile, &snap.user).unwrap_or_else(|| "N/A".to_string())
     ));
     state.set_profile_phone(ss(field(snap, &["phone", "mobile", "phoneNumber"])));
     state.set_profile_zone(ss(field(snap, &["zone", "area"])));
@@ -1669,7 +1708,10 @@ fn grant_qr(ctx: &Ctx) {
         }
     });
     if granted {
-        crate::platform::qr::start();
+        // Camera2 open waits up to a few seconds. Keep that off the UI thread.
+        std::thread::spawn(|| {
+            crate::platform::qr::start();
+        });
     }
 }
 
@@ -1717,14 +1759,14 @@ fn add_manual_bag(ctx: &Ctx) {
 }
 
 fn add_bag(ctx: &Ctx, code: &str) {
-    if code.is_empty() || code == PLACEHOLDER_BAG {
+    if !is_bag_code(code) {
         post(ctx, |ui| {
             ui.global::<AppState>()
                 .set_bag_message(ss("Enter a bag id."))
         });
         return;
     }
-    let code = code.to_string();
+    let code = to_bag_resource_id(code);
     let mut extra = lock(&ctx.extra);
     if extra.bags.iter().any(|(id, _)| id == &code) {
         return;
@@ -1759,6 +1801,14 @@ fn set_tab(ctx: &Ctx, tab: &str) {
         "dashboard" | "deliveries" | "bag-return" | "route" | "profile" => tab,
         _ => "dashboard",
     };
+    if screen == "route" {
+        let phase = lock(&ctx.extra).nav.phase;
+        if phase == Phase::Driving || phase == Phase::Arrived {
+            crate::platform::location::start_watch(GPS_TIME_INTERVAL_MS, GPS_DISTANCE_INTERVAL_M);
+        }
+    } else {
+        crate::platform::location::stop_watch();
+    }
     show(ctx, screen);
     with_ui(ctx, move |ui| {
         ui.global::<AppState>().set_active_tab(ss(screen))
@@ -1787,12 +1837,26 @@ fn register_push(ctx: &Ctx) {
 
 fn session_dropped(ctx: &Ctx, was_in: bool) -> bool {
     if was_in && ctx.auth.snapshot().user.is_none() {
+        release_devices();
         lock(&ctx.store).reset_session();
+        {
+            let mut extra = lock(&ctx.extra);
+            extra.nav.end_route();
+            extra.stops.clear();
+            extra.fix = None;
+            extra.seen_delivery_count = None;
+        }
         publish(ctx);
         true
     } else {
         false
     }
+}
+
+fn release_devices() {
+    crate::platform::location::stop_watch();
+    crate::platform::qr::stop();
+    crate::platform::camera::release();
 }
 
 fn selected(snap: &Extra) -> Option<Value> {
@@ -2158,12 +2222,13 @@ fn field(snap: &Extra, keys: &[&str]) -> String {
     "N/A".to_string()
 }
 
-fn driver_id(user: &Option<Value>) -> Option<String> {
+/// `driverProfile.id || user.id || user._id`. A missing id is not sent as `"undefined"`.
+fn account_driver_id(profile: &Option<Value>, user: &Option<Value>) -> Option<String> {
+    if let Some(id) = json_text(profile.as_ref().and_then(|value| value.get("id"))) {
+        return Some(id);
+    }
     let user = user.as_ref()?;
-    ["_id", "id"]
-        .iter()
-        .find_map(|key| json_text(user.get(*key)))
-        .filter(|id| !id.is_empty())
+    json_text(user.get("id")).or_else(|| json_text(user.get("_id")))
 }
 
 fn json_text(value: Option<&Value>) -> Option<String> {

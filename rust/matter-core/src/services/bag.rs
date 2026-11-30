@@ -1,7 +1,14 @@
 use crate::api::{ApiClient, ApiError};
-use crate::bag_id::to_bag_resource_id;
+use crate::bag_id::{is_bag_code, to_bag_resource_id};
 use crate::services::unwrap_data;
 use serde_json::{json, Value};
+
+fn resource_id(bag_id: &str) -> Result<String, ApiError> {
+    if !is_bag_code(bag_id) {
+        return Err(ApiError::rejected("Invalid bag id"));
+    }
+    Ok(to_bag_resource_id(bag_id))
+}
 
 pub fn return_bag(
     api: &ApiClient,
@@ -9,7 +16,7 @@ pub fn return_bag(
     notes: &str,
     photo_url: Option<&str>,
 ) -> Result<Value, ApiError> {
-    let normalized = to_bag_resource_id(bag_id);
+    let normalized = resource_id(bag_id)?;
     let mut payload = json!({
         "bagId": normalized,
         "notes": notes,
@@ -25,7 +32,7 @@ pub fn collect_bag(
     bag_id: &str,
     qr_code: Option<&str>,
 ) -> Result<Value, ApiError> {
-    let normalized = to_bag_resource_id(bag_id);
+    let normalized = resource_id(bag_id)?;
     let mut payload = json!({ "bagId": normalized });
     if let Some(qr_code) = qr_code.filter(|code| !code.is_empty()) {
         payload["qrCode"] = Value::String(qr_code.to_string());
@@ -34,7 +41,7 @@ pub fn collect_bag(
 }
 
 pub fn get_bag_details(api: &ApiClient, bag_id: &str) -> Result<Value, ApiError> {
-    let normalized = to_bag_resource_id(bag_id);
+    let normalized = resource_id(bag_id)?;
     Ok(unwrap_data(
         api.get(&format!("/bags/{normalized}"), &Value::Null)?,
     ))
@@ -51,7 +58,7 @@ pub fn assign_bag(
     customer_name: &str,
     delivery_id: &str,
 ) -> Result<Value, ApiError> {
-    let normalized = to_bag_resource_id(bag_id);
+    let normalized = resource_id(bag_id)?;
     api.patch(
         "/bags/reassign",
         &json!({
@@ -64,7 +71,7 @@ pub fn assign_bag(
 }
 
 pub fn mark_bag_available(api: &ApiClient, bag_id: &str) -> Result<Value, ApiError> {
-    let normalized = to_bag_resource_id(bag_id);
+    let normalized = resource_id(bag_id)?;
     api.patch(
         &format!("/bags/{normalized}/return"),
         &json!({ "status": "available" }),

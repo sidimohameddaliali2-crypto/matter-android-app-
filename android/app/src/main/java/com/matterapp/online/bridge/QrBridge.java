@@ -69,6 +69,7 @@ public final class QrBridge {
     private static long lastDecodeMs;
     private static volatile boolean torchOn;
     private static volatile boolean run;
+    private static int openGeneration;
     private static boolean flashUnit;
 
     private static volatile CameraDevice device;
@@ -95,12 +96,13 @@ public final class QrBridge {
                 return false;
             }
             run = true;
+            final int generation = openGeneration;
             HandlerThread thread = new HandlerThread("matter-qr");
             thread.start();
             cameraThread = thread;
             cameraHandler = new Handler(thread.getLooper());
             try {
-                if (!openAndStream(activity, cameraHandler)) {
+                if (!openAndStream(activity, cameraHandler, generation)) {
                     releaseCamera();
                     return false;
                 }
@@ -141,7 +143,8 @@ public final class QrBridge {
         }
     }
 
-    private static boolean openAndStream(MatterActivity activity, Handler handler) throws Exception {
+    private static boolean openAndStream(MatterActivity activity, Handler handler, int generation)
+            throws Exception {
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager == null) {
             return false;
@@ -173,6 +176,11 @@ public final class QrBridge {
         openCamera(manager, cameraId, new CameraDevice.StateCallback() {
             @Override
             public void onOpened(CameraDevice camera) {
+                if (!run || generation != openGeneration) {
+                    camera.close();
+                    opened.countDown();
+                    return;
+                }
                 device = camera;
                 opened.countDown();
             }
@@ -346,6 +354,7 @@ public final class QrBridge {
 
     private static void releaseCamera() {
         run = false;
+        openGeneration++;
         CameraCaptureSession localSession = session;
         CameraDevice localDevice = device;
         ImageReader localReader = reader;
@@ -375,6 +384,11 @@ public final class QrBridge {
         }
         if (thread != null) {
             thread.quitSafely();
+            try {
+                thread.join(500);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

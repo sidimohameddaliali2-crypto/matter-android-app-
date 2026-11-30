@@ -1,6 +1,7 @@
 package com.matterapp.online.bridge;
 
 import android.Manifest;
+import android.content.Context;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -24,10 +25,12 @@ public final class LocationBridge {
     };
 
     private static final Object STATE = new Object();
+    private static Context appContext;
     private static HandlerThread watchThread;
     private static Handler watchHandler;
     private static Location latest;
     private static int generation;
+    private static int deliveredGeneration;
     private static boolean watching;
     private static long watchIntervalMs;
     private static float watchMinDistanceM;
@@ -62,6 +65,13 @@ public final class LocationBridge {
     };
 
     private LocationBridge() {
+    }
+
+    /** Keeps a context so stopWatch can unregister after the activity is gone. */
+    public static void bind(Context context) {
+        if (context != null) {
+            appContext = context.getApplicationContext();
+        }
     }
 
     /** Asks for fine (and coarse) location. Returns whether fine is already granted. */
@@ -170,13 +180,17 @@ public final class LocationBridge {
         HandlerThread thread;
         synchronized (STATE) {
             watching = false;
+            deliveredGeneration = generation;
             thread = watchThread;
             watchThread = null;
             watchHandler = null;
         }
-        MatterActivity activity = MatterActivity.getInstance();
-        if (activity != null) {
-            LocationManager manager = activity.getSystemService(LocationManager.class);
+        Context context = MatterActivity.getInstance();
+        if (context == null) {
+            context = appContext;
+        }
+        if (context != null) {
+            LocationManager manager = context.getSystemService(LocationManager.class);
             removeUpdates(manager);
         }
         if (thread != null) {
@@ -189,6 +203,10 @@ public final class LocationBridge {
         try {
             Location location;
             synchronized (STATE) {
+                if (latest == null || generation == deliveredGeneration) {
+                    return null;
+                }
+                deliveredGeneration = generation;
                 location = latest;
             }
             return toFix(location);

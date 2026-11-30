@@ -81,32 +81,47 @@ The route screen does not embed the Google Maps SDK. That SDK is a large native 
 
 ## Feature parity
 
+Statuses after the host build loop on 2026-11-30. "done" means the Rust path matches the JS behaviour that was ported and covered by `cargo test` or by the screen shell. It does not mean an APK was installed on a device.
+
 | Feature | Status |
 | --- | --- |
-| Login / session restore / offline auth snapshot | TODO |
-| 401 logout only if token unchanged | TODO |
-| Logout unregisters push token | TODO |
-| Delivery list, search, status tabs, today filter (UAE, next day after 14:00) | TODO |
-| Delivery details, address copy, maps + 2GIS links | TODO |
-| Complete delivery (photo, QR, location, proof payload) | TODO |
-| Offline queue, dedupe, retry, per-account key, generation guard | TODO |
-| Fail / retry delivery | TODO |
-| Acknowledge change banner | TODO |
-| Bag return (single and batch) and bag id normalization | TODO |
-| QR scan + manual bag code | TODO |
-| Proof photo capture, compress 1200/0.75, gallery save, retake | TODO |
-| Route navigator turn-by-turn, off-route reroute | TODO |
-| Embedded Google Map canvas | partial — replaced by instruction panel + maps intent |
-| Dashboard stats, next stop, notifications bell | TODO |
-| Profile and sign-out confirm | TODO |
-| Push deep link (`deliveryId`, skip navigate on `delivery_removed`) | TODO |
-| Expo push token registration | partial — bridge stores a token; Expo's token service is not available outside Expo. FCM is not linked (no `google-services.json` in the repo) |
-| Fused location provider | partial — `LocationManager` GPS/network, same timeouts (8s completion, 12s initial, watch 4s/15m) |
-| Sentry | TODO — org `matter-nutrition`, project `react-native` recorded; DSN is not copied into new files |
-| Local "new deliveries" notification | TODO |
-| Runtime permissions | TODO |
-| Clipboard, vibration bridge | TODO |
-| Record audio | declared to match the old manifest; the JS UI never records audio |
+| Login / session restore / offline auth snapshot | done |
+| 401 logout only if token unchanged | done — token removed before the handler; photo upload does not run it |
+| Logout unregisters push token | done — bearer is the token read before the three keys are removed |
+| Delivery list, search, status tabs, today filter (UAE, next day after 14:00) | done |
+| Delivery details, address copy, maps + 2GIS links | done |
+| Complete delivery (photo, QR, location, proof payload) | done — bag proof uses `is_bag_code` then `to_bag_scan_code` (`BAG_`) |
+| Offline queue, dedupe, retry, per-account key, generation guard | done — empty queue string is not overwritten; missing `driverId` is the path segment `undefined` |
+| Fail / retry delivery | done — failed status string is `cancelled` |
+| Acknowledge change banner | done |
+| Bag return (single and batch) and bag id normalization | done — invalid codes are rejected; a partial failure keeps only the failed ids |
+| QR scan + manual bag code | done |
+| Proof photo capture, compress 1200/0.75, gallery save, retake | partial — Java `BitmapFactory` compresses (max width 1200, JPEG 75). `PhotoBridge.saveToGallery` is not called, so the gallery copy does not happen |
+| Route navigator turn-by-turn, off-route reroute | done — a stop change while driving refetches directions. The live driver location is not uploaded; the JS app never called that PUT |
+| Embedded Google Map canvas | partial — instruction panel plus Google Maps and 2GIS intents. No Maps SDK |
+| Dashboard stats, next stop, notifications bell | done |
+| Profile and sign-out confirm | done — driver id is `driverProfile.id`, then `user.id`, then `user._id` |
+| Push deep link (`deliveryId`, skip navigate on `delivery_removed`) | done — dedupe key `handledNotification` |
+| Expo push token registration | partial — `POST`/`DELETE /auth/push-token` is implemented. The bridge stores a token; FCM is not linked |
+| Fused location provider | partial — `LocationManager` GPS/network, same timeouts (8s completion, 12s initial, watch 4s/15m). The watch stops when the driver leaves the route screen, the route finishes, or the activity is destroyed |
+| Sentry | TODO — org `matter-nutrition`, project `react-native` recorded; DSN is not copied and the SDK is not linked |
+| Local "new deliveries" notification | done — count increase after the first fetch calls `show_local` |
+| Runtime permissions | done — camera, location, and notifications are requested before use. `READ_MEDIA_IMAGES` is unused because the gallery is not read |
+| Clipboard, vibration bridge | done — address copy uses the clipboard bridge. The JS UI never vibrates; the vibrate bridge is present and unused |
+| Record audio | declared to match the old manifest; nothing records audio |
+
+## Build results (this machine)
+
+From `rust/` after `. "$HOME/.cargo/env"`. Profiles in `rust/Cargo.toml` are `debug = 0` for dev and size-first release (`opt-level = "z"`, `lto`, `panic = "abort"`, `strip`, `codegen-units = 1`).
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all` | ok |
+| `cargo test --workspace --offline` | ok. matter-android 2 passed, matter-core 131 passed, doc-tests 0 |
+| `cargo clippy --workspace --all-targets --offline -- -D warnings` | ok in 9.31s (`Finished dev profile`) |
+| `cargo ndk -t arm64-v8a build --release -p matter-android` | failed. `i-slint-backend-android-activity` build.rs panics: `No Android platforms found` (`android.jar`). `/usr/bin/java` is the macOS stub ("Unable to locate a Java Runtime"). No `d8`. The NDK target `aarch64-linux-android` is installed. JDK and Android SDK were not installed. No `libmatter_android.so` |
+
+Host `cargo build` of `matter-android` succeeded before the review fixes (`Finished dev profile` in 5.35s). The clippy run above compiles the same crates after those fixes. The release `.so` was not produced, so there is no size to report.
 
 ## Memory rationale
 
@@ -144,12 +159,18 @@ cd android && ./gradlew :app:assembleDebug
 
 ## Known gaps
 
-- No JDK/SDK/Gradle on the build machine, so the APK is not produced here.
+- No JDK, Android SDK, or Gradle on this machine, and they were not installed. `cargo ndk -t arm64-v8a build --release -p matter-android` stops in the Slint Android backend build script, which runs `javac` against `android.jar` and then `d8`. There is no `libmatter_android.so` and no APK.
+- Slint 1.19's `backend-android-activity-06` hard-depends on the Skia renderer. The UI code selects `renderer-software`. On Android the backend still links Skia. That is upstream, not a feature flag in this repo.
+- A worker holds the `AppStore` mutex for the whole HTTP call (15s timeout). The 401 handler does not take that lock, so it does not deadlock. Search and the today toggle take that same lock on the UI thread and wait until the request finishes.
+- `publish` still clones the delivery list to draw the screen. The list is the driver's assignment (the fallback request asks for up to 5000 rows).
 - Live map tiles are an external maps intent.
+- Proof photos are not copied into the gallery. Compression is implemented; `saveToGallery` is not called.
 - Push registration produces a real device token only after an FCM (or equivalent) sender is added. The HTTP contract (`POST/DELETE /auth/push-token`) is implemented.
 - Sentry native SDK is not linked, to avoid copying the DSN into new source and to keep the binary smaller.
 - `RECORD_AUDIO` remains in the manifest because the old app declared it; nothing records.
-- Host `cargo check` of `matter-android` uses the winit backend. The Android binary uses `backend-android-activity-06` only.
+- Host builds of `matter-android` use the winit backend. The Android binary uses `backend-android-activity-06` only.
+
+Captured from `app.json` so that Expo file can be removed: name Delivery Driver, package `com.matterapp.online`, version 1.0.5 / versionCode 2, API `https://matterapp.online/api`, EAS project `fececa62-79c5-41b4-9d2f-91a193da45e3`, Sentry org `matter-nutrition`, project `react-native`. The Google Maps key is not copied into this plan or into Rust. Put it in `android/local.properties` as `GOOGLE_MAPS_API_KEY` on a machine that builds the APK.
 
 ## Module ownership during the port
 

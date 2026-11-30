@@ -6,7 +6,7 @@
 //! Do not call `process_sync_queue` from item sync (same-thread reentry deadlocks).
 
 use crate::api::{ApiClient, ApiError};
-use crate::bag_id::to_bag_resource_id;
+use crate::bag_id::{is_bag_code, to_bag_resource_id};
 use crate::domain::{iso_now, unix_ms_now};
 use crate::services::delivery::{upload_photo, PhotoInput};
 use crate::storage::{KeyValueStore, StorageError};
@@ -331,8 +331,11 @@ impl OfflineSync {
                 Ok(Attempt::Synced)
             }
             "returnBag" => {
-                let bag_id =
-                    to_bag_resource_id(data.get("bagId").and_then(Value::as_str).unwrap_or(""));
+                let raw_bag = data.get("bagId").and_then(Value::as_str).unwrap_or("");
+                if !is_bag_code(raw_bag) {
+                    return Err(SyncError::Message("Invalid bag id".to_string()));
+                }
+                let bag_id = to_bag_resource_id(raw_bag);
                 let mut body = match data.as_object() {
                     Some(map) => map.clone(),
                     None => Map::new(),
@@ -346,8 +349,9 @@ impl OfflineSync {
                 Ok(Attempt::Synced)
             }
             "updateLocation" => {
-                // A missing driverId is still sent. Use the JSON string, otherwise an empty segment.
-                let driver_id = json_string_or_empty(data.get("driverId"));
+                // JS interpolates the path with a template string, so a missing
+                // driverId is the segment "undefined" and JSON null is "null".
+                let driver_id = js_path_segment(data.get("driverId"));
                 self.put(
                     &format!("/drivers/{driver_id}/location"),
                     data,
@@ -607,7 +611,8 @@ fn read_queue(storage: &dyn KeyValueStore, key: &str) -> Result<Vec<Value>, Sync
         return Ok(Vec::new());
     };
     if raw.is_empty() {
-        return Ok(Vec::new());
+        // JSON.parse('') throws, so the JS queue is left untouched.
+        return Err(SyncError::Message(INVALID_QUEUE.to_string()));
     }
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|err| SyncError::Message(err.to_string()))?;
@@ -631,10 +636,14 @@ fn json_str(value: &Value, key: &str) -> String {
         .to_string()
 }
 
-fn json_string_or_empty(value: Option<&Value>) -> String {
+fn js_path_segment(value: Option<&Value>) -> String {
     match value {
+        None => "undefined".to_string(),
+        Some(Value::Null) => "null".to_string(),
+        Some(Value::Bool(flag)) => flag.to_string(),
+        Some(Value::Number(number)) => number.to_string(),
         Some(Value::String(text)) => text.clone(),
-        _ => String::new(),
+        Some(Value::Array(_) | Value::Object(_)) => "[object Object]".to_string(),
     }
 }
 
@@ -695,7 +704,9 @@ fn completion_payload(data: &Value, photo_url: Option<&str>) -> Value {
 }
 
 fn is_non_retryable_message(message: &str) -> bool {
-    message == SESSION_CHANGED || message.starts_with("Unknown sync action:")
+    message == SESSION_CHANGED
+        || message == "Invalid bag id"
+        || message.starts_with("Unknown sync action:")
 }
 
 fn clone_result(result: &Result<Vec<Value>, SyncError>) -> Result<Vec<Value>, SyncError> {
@@ -1122,6 +1133,20 @@ mod tests {
         assert_eq!(second["data"]["notes"], "b");
         assert_eq!(second["status"], "pending");
         assert_eq!(sync.get_sync_queue().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn empty_queue_string_is_not_overwritten() {
+        let (sync, _, store) = setup();
+        store.set(SYNC_QUEUE_KEY, "").unwrap();
+        let err = sync
+            .add_to_sync_queue("a", "completeDelivery", &json!({}), None)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid offline queue. Saved actions have not been overwritten."
+        );
+        assert_eq!(store.get(SYNC_QUEUE_KEY).unwrap().as_deref(), Some(""));
     }
 
     #[test]
@@ -1643,7 +1668,7 @@ mod tests {
         assert_eq!(requests[1].method, "PUT");
         assert_eq!(requests[1].url, api_url("/drivers/driver-9/location"));
         assert_eq!(json_body(&requests[1])["driverId"], "driver-9");
-        assert_eq!(requests[2].url, api_url("/drivers//location"));
+        assert_eq!(requests[2].url, api_url("/drivers/undefined/location"));
         assert_eq!(json_body(&requests[2])["lat"], 2);
     }
 
