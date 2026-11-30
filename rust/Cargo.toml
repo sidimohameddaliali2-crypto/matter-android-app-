@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["matter-core", "matter-android"]
+
+[workspace.package]
+version = "1.0.5"
+edition = "2021"
+publish = false
+license = "UNLICENSED"

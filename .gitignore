@@ -1,13 +1,25 @@
 node_modules
 .expo/
-/android
 /ios
+
+# The Rust migration commits the plain Android shell. Ignore build outputs only.
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/**/jniLibs/
+**/.cxx/
+
+# Cargo output stays inside the worktree and is not committed.
+rust/target/
 
 # Local Sentry API credentials
 .sentryclirc
 .env.sentry*
 
 *.md
+!README.md
+!docs/**/*.md
 
 # Generated reports, local device captures, and build artifacts
 coverage/
