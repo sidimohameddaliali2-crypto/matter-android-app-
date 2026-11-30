@@ -13,14 +13,13 @@ import {
 import { useFocusEffect } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useDispatch, useSelector } from 'react-redux';
-import { fetchDriverDeliveries, markDeliveryCompleted, processSyncQueue } from '../store/deliveriesSlice';
+import { fetchDriverDeliveries, markDeliveryCompleted, processSyncQueue, recordQueuedAction } from '../store/deliveriesSlice';
+import { offlineSyncService } from '../services/offlineSyncService';
+import { isBagCollectionStop as isCollectionItem } from '../services/deliveryParser';
 import { useAuth } from '../contexts/AuthContext';
 import { notificationService } from '../services/notificationService';
 import { isAvailableDeliveryDay } from '../utils/uaeTime';
 import { colors } from '../theme/matterTheme';
-
-const isCollectionItem = (d) =>
-  d.type === 'Collection' || (d.type === 'Task' && d.taskType === 'Bag Collection');
 
 const STATUS_TABS = [
   { key: 'pending', label: 'Pending', color: colors.blue },
@@ -124,6 +123,22 @@ const DeliveriesScreen = ({ navigation, route }) => {
   const [refreshing, setRefreshing] = useState(false);
   const [statusTab, setStatusTab] = useState('pending');
   const [searchTerm, setSearchTerm] = useState('');
+  const openReviews = syncQueue.filter(item => item.status === 'needs_review');
+  const checkReview = async item => {
+    const session = offlineSyncService.getSessionGeneration();
+    try {
+      const closed = await offlineSyncService.checkCollectionReview(item.id);
+      if (session !== offlineSyncService.getSessionGeneration()) return;
+      if (closed) {
+        dispatch(recordQueuedAction(closed));
+        Alert.alert('Collection closed', 'The server confirmed this collection is complete. Its photo, scan and review receipt are saved.');
+      } else {
+        Alert.alert('Collection still open', 'Your photo and scan are saved. Contact operations or scan the corrected label at this stop.');
+      }
+    } catch {
+      if (session === offlineSyncService.getSessionGeneration()) Alert.alert('Status unavailable', 'Your saved evidence is still on this device.');
+    }
+  };
   // Track previous delivery count to detect newly assigned deliveries
   const prevDeliveryCountRef = React.useRef(null);
 
@@ -284,10 +299,10 @@ const DeliveriesScreen = ({ navigation, route }) => {
       <View style={[styles.fixedHeader, { paddingTop: insets.top + 16 }]}>
         <Text style={styles.screenTitle}>Deliveries</Text>
 
-        {syncQueue.some(item => item.bagUnderReview) && (
-          <Text style={{ color: colors.blue }}>Bag submissions sent for review.{syncQueue.some(item => item.collectionOpen) ? ' A collection is still open.' : ''}</Text>
+        {syncQueue.some(item => item.bagUnderReview && item.status === 'synced') && (
+          <Text style={{ color: colors.blue }}>Bag submissions sent for review.</Text>
         )}
-        {(syncError || syncQueue.some(item => item.status !== 'synced')) && (
+        {(syncError || syncQueue.some(item => ['pending', 'syncing', 'failed'].includes(item.status))) && (
           <View style={{ paddingVertical: 10 }}>
             <Text style={{ color: syncError ? colors.danger : colors.blue }}>
               {syncError || 'Saved offline. Pull to refresh to sync.'}
@@ -342,6 +357,18 @@ const DeliveriesScreen = ({ navigation, route }) => {
         keyExtractor={(item) => item._id || item.id}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={loadDeliveries} tintColor={colors.lime} />}
         ListEmptyComponent={renderEmptyState}
+        ListHeaderComponent={<>{openReviews.map(item => {
+          const stop = deliveries.find(delivery => (delivery._id || delivery.id) === item.deliveryId);
+          return (
+            <View key={item.id} style={{ paddingVertical: 8 }}>
+              <Text style={{ color: colors.text }}>Collection awaiting bag review · {stop?.customer?.name || item.deliveryId}</Text>
+              <Text style={{ color: colors.muted }}>{item.reviewReceipt?.bagExceptions?.[0]?.reason || 'Your submitted bag evidence is saved.'}</Text>
+              <TouchableOpacity accessibilityRole="button" onPress={() => checkReview(item)} style={{ paddingVertical: 8 }}>
+                <Text style={{ color: colors.blue }}>Check collection status</Text>
+              </TouchableOpacity>
+            </View>
+          );
+        })}</>}
         contentContainerStyle={styles.listContent}
         showsVerticalScrollIndicator={false}
         removeClippedSubviews

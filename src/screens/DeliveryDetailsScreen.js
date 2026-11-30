@@ -6,11 +6,11 @@ import { Ionicons } from '@expo/vector-icons';
 import Svg, { Path, Circle, Rect, Text as SvgText } from 'react-native-svg';
 import * as Clipboard from 'expo-clipboard';
 import * as Location from 'expo-location';
-import { useDispatch } from 'react-redux';
+import { useDispatch, useSelector } from 'react-redux';
 import { deliveryService } from '../services/deliveryService';
 import { offlineSyncService, isRetryableError } from '../services/offlineSyncService';
 import { completeDelivery, updateDeliveryStatus, recordQueuedAction } from '../store/deliveriesSlice';
-import { attachDisplayStatus } from '../services/deliveryParser';
+import { attachDisplayStatus, isBagCollectionStop } from '../services/deliveryParser';
 import { isBagCode, hasBagExceptions } from '../utils/bagId';
 import logger from '../utils/logger';
 import { colors } from '../theme/matterTheme';
@@ -118,7 +118,12 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   const initialDelivery = route?.params?.delivery || null;
   const deliveryId = route?.params?.deliveryId || initialDelivery?._id;
   const [delivery, setDelivery] = useState(initialDelivery);
-  const [deliveryPhoto, setDeliveryPhoto] = useState(initialDelivery?.deliveryPhoto || null);
+  const [cameraPhoto, setCameraPhoto] = useState(null);
+  const review = useSelector(state => state.deliveries.syncQueue.slice().reverse()
+    .find(item => item.deliveryId === deliveryId && item.status === 'needs_review'));
+  const displayedDelivery = (delivery?._id || delivery?.id) === deliveryId ? delivery : initialDelivery;
+  const deliveryPhoto = (cameraPhoto && cameraPhoto.deliveryId === deliveryId && cameraPhoto.photo) ||
+    review?.data.photoUrl || review?.data.photo || displayedDelivery?.proof?.images?.[0] || displayedDelivery?.deliveryPhoto || null;
   const [loading, setLoading] = useState(!initialDelivery);
   const [submitting, setSubmitting] = useState(false);
   const [step, setStep] = useState('details'); // details | fail | done
@@ -141,7 +146,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
     // then B's (once the fetch below resolves) on the "Delivered ✓" screen,
     // making a delivery that was never touched look already completed.
     setDelivery(initialDelivery);
-    setDeliveryPhoto(initialDelivery?.deliveryPhoto || null);
+    setCameraPhoto(null);
     setStep('details');
     setDoneMode('delivered');
     setFailReason(null);
@@ -182,13 +187,6 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
           // would silently reintroduce cross-delivery staleness the moment
           // this effect's closure runs after a rapid deliveryId change.
           setDelivery(attachDisplayStatus(mergeWithFallback(response, initialDelivery || {})));
-          setDeliveryPhoto((currentPhoto) => (
-            response?.proof?.images?.[0] ||
-            response?.deliveryPhoto ||
-            currentPhoto ||
-            initialDelivery?.deliveryPhoto ||
-            null
-          ));
         }
       } catch (error) {
         logger.error('Failed to load delivery details:', error);
@@ -227,13 +225,13 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
     return () => { isMounted = false; };
   }, [deliveryId, initialDelivery, navigation]);
 
-  const isCollectionStop = delivery?.type === 'Collection' || (delivery?.type === 'Task' && delivery?.taskType === 'Bag Collection');
+  const isCollectionStop = isBagCollectionStop(delivery);
 
   // Handle photo returned from camera
   useEffect(() => {
     if (route.params?.capturedPhoto) {
       const { capturedPhoto, photoSource } = route.params;
-      setDeliveryPhoto(capturedPhoto);
+      setCameraPhoto({ deliveryId, photo: capturedPhoto });
 
       // Clear the params
       navigation.setParams({ capturedPhoto: undefined, photoSource: undefined });
@@ -500,7 +498,13 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
       // directly) so that a failure here queues into offlineSyncService the
       // same way every other completion path in the app already does.
       if (session !== offlineSyncService.getSessionGeneration()) throw new Error('Session changed. Please try again.');
-      const result = await dispatch(completeDelivery({ deliveryId, proof: proofData, photoUrl, bagId, location })).unwrap();
+      const photo = isCollectionStop && deliveryPhoto?.uri ? deliveryPhoto : undefined;
+      const result = await dispatch(completeDelivery({ deliveryId, proof: proofData, photo, photoUrl, bagId, location })).unwrap();
+      if (result?.collectionOpen) {
+        Alert.alert('Collection still open', 'Bag submitted for review. Your photo and scan are saved.');
+        setSubmitting(false);
+        return;
+      }
 
       if (!(result?.queued && isCollectionStop)) setDelivery((d) => (d ? { ...d, displayStatus: 'delivered' } : d));
       setDoneMode(result?.queued ? (isCollectionStop ? 'collection-offline' : 'delivered-offline') : hasBagExceptions(result) ? 'delivered-review' : 'delivered');
@@ -588,10 +592,10 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
 
     return {
       title: 'Complete Delivery',
-      description: deliveryPhoto
+      description: review ? 'This collection is still open. Your original photo and scan are saved.' : deliveryPhoto
         ? 'Continue to QR scan and submit delivery proof'
         : 'Take photo first, then QR scanner opens automatically',
-      buttonText: 'Complete Delivery',
+      buttonText: review ? 'Scan corrected bag label' : 'Complete Delivery',
       onPress: handleCompleteDeliveryFlow,
       icon: deliveryPhoto ? 'qr-code' : 'camera',
       color: colors.lime,

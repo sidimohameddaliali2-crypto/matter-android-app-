@@ -82,29 +82,27 @@ export const fetchDeliveryHistory = createAsyncThunk(
 // COMPLETE DELIVERY - submit delivery completion
 export const completeDelivery = createAsyncThunk(
   'deliveries/complete',
-  async ({ deliveryId, proof, photoUrl, bagId, location }, { rejectWithValue }) => {
+  async ({ deliveryId, proof, photo, photoUrl, bagId, location }, { rejectWithValue }) => {
     const session = offlineSyncService.getSessionGeneration();
+    const payload = {
+      status: 'delivered', proof, ...(photoUrl && { photoUrl }),
+      ...(bagId && { bagId }), ...(location && { location }),
+    };
     try {
-      const response = await deliveryService.completeDelivery(deliveryId, {
-        status: 'delivered',
-        proof,
-        ...(photoUrl && { photoUrl }),
-        ...(bagId && { bagId }),
-        // Top-level, not nested in `proof` — the server's complete route
-        // reads location from the request body directly (routes/deliveries.js)
-        // and would otherwise overwrite/ignore anything nested under proof.
-        ...(location && { location })
-      });
-      return response;
+      return await deliveryService.completeDelivery(deliveryId, payload);
     } catch (error) {
-      if (bagReviewResponse(error)) return rejectWithValue('Bag submitted for review. The collection is still open.');
-      return saveForRetry(error, deliveryId, 'completeDelivery', {
-        status: 'delivered',
-        proof,
-        photoUrl,
-        ...(bagId && { bagId }),
-        ...(location && { location })
-      }, rejectWithValue, session);
+      const review = bagReviewResponse(error);
+      const action = photo ? 'completeDeliveryWithPhoto' : 'completeDelivery';
+      const saved = photo ? { ...payload, photo } : payload;
+      if (review) {
+        try {
+          const queueItem = await offlineSyncService.addToSyncQueue(deliveryId, action, saved, session, review);
+          return { collectionOpen: true, queueItem };
+        } catch (storageError) {
+          return rejectWithValue('Could not save the collection review on this device. ' + storageError.message);
+        }
+      }
+      return saveForRetry(error, deliveryId, action, saved, rejectWithValue, session);
     }
   }
 );
@@ -196,7 +194,11 @@ const deliveriesSlice = createSlice({
     },
     recordQueuedAction: (state, action) => {
       state.syncQueue = [...state.syncQueue.filter(i => i.id !== action.payload.id), action.payload];
-      applyQueue(state, [action.payload]);
+      if (action.payload.status === 'collection_closed') {
+        setLocalStatus(state, action.payload.deliveryId, action.payload.confirmedCollectionStatus);
+      } else {
+        applyQueue(state, [action.payload]);
+      }
     },
     clearSyncError: (state) => {
       state.syncError = null;
@@ -268,7 +270,7 @@ const deliveriesSlice = createSlice({
       .addCase(completeDelivery.fulfilled, (state, action) => {
         if (action.meta.requestId && !state.requests?.completeDelivery?.includes(action.meta.requestId)) return;
         state.requests.completeDelivery = (state.requests.completeDelivery || []).filter(id => id !== action.meta.requestId);
-        if (!(action.payload?.queued && action.meta.arg.proof?.type === 'bag_collection')) setLocalStatus(state, action.meta.arg.deliveryId, 'delivered');
+        if (!action.payload?.collectionOpen && !(action.payload?.queued && action.meta.arg.proof?.type === 'bag_collection')) setLocalStatus(state, action.meta.arg.deliveryId, 'delivered');
         if (action.payload?.queueItem) state.syncQueue = [...state.syncQueue.filter(i => i.id !== action.payload.queueItem.id), action.payload.queueItem];
         state.syncStatus = 'idle';
         state.syncError = null;

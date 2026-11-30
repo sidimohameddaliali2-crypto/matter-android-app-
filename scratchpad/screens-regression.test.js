@@ -307,10 +307,47 @@ test('collection job under review stays open and sends the scanned bag in the co
   deliveryService.getDelivery.mockResolvedValue(collection);
   deliveryService.completeDelivery.mockRejectedValue({ response: { status: 409, data: { bagExceptions: [{ subjectKey: 'collection:a' }] } } });
   const store = setup(<DeliveryDetailsScreen navigation={nav()} route={{ params: { deliveryId: 'a', delivery: collection, scannedBagId: 'BAG_0042', acquisition: { method: 'manual' } } }} />, [collection]);
-  await waitFor(() => expect(Alert.alert).toHaveBeenCalledWith('Delivery not saved', 'Bag submitted for review. The collection is still open.'));
+  await waitFor(() => expect(Alert.alert).toHaveBeenCalledWith('Collection still open', 'Bag submitted for review. Your photo and scan are saved.'));
   expect(deliveryService.completeDelivery.mock.calls[0][1].proof).toEqual(expect.objectContaining({ type: 'bag_collection', scannedBags: ['BAG_0042'], verified: false }));
   expect(store.getState().deliveries.deliveries[0].displayStatus).toBe('pending');
-  expect(await offlineSyncService.getSyncQueue()).toHaveLength(0);
+  const [review] = await offlineSyncService.getSyncQueue();
+  expect(review).toMatchObject({ status: 'needs_review', reviewReceipt: { bagExceptions: [{ subjectKey: 'collection:a' }] },
+    data: { photoUrl: collection.deliveryPhoto, proof: { bagAcquisitions: [{ orderId: 'a', bagId: 'BAG_0042', method: 'manual' }] } } });
+  screen.unmount();
+  driverService.getTodayDeliveries.mockResolvedValue([collection]);
+  const listStore = setup(<DeliveriesScreen navigation={nav()} route={{ params: {} }} />);
+  await waitFor(() => expect(screen.getByText('Collection awaiting bag review · Test Customer')).toBeTruthy());
+  expect(screen.queryByText('Saved offline. Pull to refresh to sync.')).toBeNull();
+  fireEvent.press(screen.getByText('Check collection status'));
+  await waitFor(() => expect(Alert.alert).toHaveBeenCalledWith('Collection still open', expect.stringContaining('corrected label')));
+  deliveryService.getDelivery.mockResolvedValue({ ...collection, status: 'collected' });
+  fireEvent.press(screen.getByText('Check collection status'));
+  await waitFor(() => expect(screen.queryByText('Check collection status')).toBeNull());
+  expect(listStore.getState().deliveries.deliveries[0].displayStatus).toBe('delivered');
+  expect((await offlineSyncService.getSyncQueue())[0]).toMatchObject({ ...review, status: 'collection_closed', collectionOpen: false });
+});
+
+test('the driver can rescan a corrected label using the disputed photo after reopening the collection', async () => {
+  const navigation = nav();
+  const collection = { ...delivery, type: 'Collection', deliveryPhoto: 'https://test.invalid/older.jpg' };
+  const params = { deliveryId: 'a', delivery: collection };
+  const photoUrl = 'https://test.invalid/review.jpg';
+  const first = await offlineSyncService.addToSyncQueue('a', 'completeDeliveryWithPhoto',
+    { photoUrl, photo: { uri: 'file:///first.jpg' }, proof: { type: 'bag_collection', scannedBags: ['BAG_0042'] } },
+    offlineSyncService.getSessionGeneration(), { bagExceptions: [{ subjectKey: 'first' }] });
+  deliveryService.getDelivery.mockResolvedValue(collection);
+  driverService.getTodayDeliveries.mockResolvedValue([collection]);
+  const store = setup(<DeliveryDetailsScreen navigation={navigation} route={{ params }} />, [collection]);
+  await act(async () => { await store.dispatch(fetchDriverDeliveries('driver')).unwrap(); });
+  fireEvent.press(screen.getByText('Scan corrected bag label'));
+  expect(navigation.navigate).toHaveBeenCalledWith('QRScanner', { deliveryId: 'a', mode: 'collection' });
+  const corrected = { ...params, scannedBagId: 'BAG_0043', acquisition: { method: 'qr', scannedAt: today } };
+  screen.rerender(<Provider store={store}><DeliveryDetailsScreen navigation={navigation} route={{ params: corrected }} /></Provider>);
+  await waitFor(() => expect(deliveryService.completeDelivery).toHaveBeenCalledWith('a', expect.objectContaining({
+    photoUrl, proof: expect.objectContaining({ scannedBags: ['BAG_0043'], bagAcquisitions: [{ orderId: 'a', bagId: 'BAG_0043', ...corrected.acquisition }] }),
+  })));
+  expect(deliveryService.uploadPhoto).not.toHaveBeenCalled();
+  expect(await offlineSyncService.getSyncQueue()).toEqual([first]);
 });
 
 test('standalone review receipt is reported once and removed from return list', async () => {
