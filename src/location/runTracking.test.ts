@@ -3,6 +3,8 @@ import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
 import { setRepositoryForTests, MemoryOfflineRepository } from '../offline/db';
 import { driverOwnerKey, readDriverSession } from '../offline/driverSession';
+import { restoreOfflineState } from '../offline/installOffline';
+import { offlineSyncService } from '../services/offlineSyncService';
 import { ACTIVE_RUN_META, endRun, isRunActive, reconcileTrackingSession, resumeRunIfNeeded, startRun } from './runTracking';
 
 let mockNativeActive = false;
@@ -72,6 +74,22 @@ test('unattributed old run registrations are stopped instead of adopted', async 
   expect(await repo.getMeta(ACTIVE_RUN_META)).toBeNull();
   expect(mockNativeActive).toBe(false);
   await endRun(repo);
+});
+
+test('restart restores the active driver’s run even when an action queue needs recovery', async () => {
+  const queue = 'delivery_sync_queue:a';
+  await AsyncStorage.setItem('offline_queue_migrated:' + queue, 'done');
+  await AsyncStorage.setItem(queue, '{');
+  await repo.setMeta(ACTIVE_RUN_META, JSON.stringify({ runId: 'run', ownerKey: owner('a'), startedAt: 1 }));
+  try {
+    await restoreOfflineState();
+    expect(await isRunActive(repo)).toBe(true);
+    expect(await AsyncStorage.getItem(queue)).toBe('{');
+    await expect(offlineSyncService.getSyncQueue()).rejects.toThrow('Offline queue migration aborted');
+  } finally {
+    await offlineSyncService.adoptStorageAdapter(null);
+    await AsyncStorage.multiRemove([queue, 'offline_queue_migrated:' + queue]);
+  }
 });
 
 test('logout cancels a pending native start even if the same driver signs back in', async () => {

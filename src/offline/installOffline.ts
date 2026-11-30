@@ -37,7 +37,7 @@ export function installOfflineFirst(): void {
       .then(active => { if (active) return safeFlush(); return undefined; })
       .catch(error => logger.warn('Run check failed:', (error as { message?: string })?.message || error));
   }, FLUSH_INTERVAL_MS);
-  void bootstrap();
+  void restoreOfflineState();
 }
 
 export function initializeActionQueue(enabled = OFFLINE_SQLITE, open = getRepository) {
@@ -51,13 +51,10 @@ export function initializeActionQueue(enabled = OFFLINE_SQLITE, open = getReposi
   });
 }
 
-async function bootstrap(): Promise<void> {
-  try {
-    await initializeActionQueue();
-    const repo = await getRepository();
-    await resumeRunIfNeeded(repo);
-    await safeFlush();
-  } catch (error) {
-    logger.warn('Offline-first startup failed:', (error as { message?: string })?.message || error);
-  }
+export async function restoreOfflineState(): Promise<void> {
+  await Promise.all([
+    initializeActionQueue().catch(error => logger.warn('Could not restore the offline action queue:', error?.message)),
+    resumeRunIfNeeded().catch(error => logger.warn('Could not restore route tracking:', error?.message)),
+  ]);
+  await safeFlush();
 }
