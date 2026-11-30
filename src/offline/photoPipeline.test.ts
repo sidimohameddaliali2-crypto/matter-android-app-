@@ -1,3 +1,5 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as FileSystem from 'expo-file-system';
 import { MemoryOfflineRepository } from './memoryRepository';
 import {
   compressToTarget,
@@ -10,9 +12,30 @@ import {
 } from './photoPipeline';
 import type { PhotoRecord } from './types';
 
+jest.mock('expo-file-system', () => ({
+  documentDirectory: 'file://documents/',
+  makeDirectoryAsync: jest.fn().mockResolvedValue(undefined),
+  copyAsync: jest.fn().mockResolvedValue(undefined),
+  deleteAsync: jest.fn().mockResolvedValue(undefined),
+}));
+
+const ownerKey = (id: string) => JSON.stringify([id, 'driver-' + id]);
+async function signIn(id: string) {
+  const session = {token: 'token-' + id, user: {id}, driverProfile: {id: 'driver-' + id}};
+  await AsyncStorage.multiSet([['token', session.token], ['authSession', JSON.stringify(session)]]);
+}
+
+beforeEach(async () => {
+  jest.clearAllMocks();
+  await AsyncStorage.clear();
+  await signIn('A');
+});
+afterEach(() => setPhotoEnqueuedHook(() => {}));
+
 function photo(clientId: string, createdAt: string, status = 'synced', bytes = 1000): PhotoRecord {
   return {
     clientId,
+    ownerAccount: ownerKey('A'),
     deliveryId: 'del',
     localUri: `file://${clientId}.jpg`,
     bytes,
@@ -110,7 +133,87 @@ test('saving a photo records it and notifies the sync hook', async () => {
   });
   expect(saved.deliveryId).toBe('del-1');
   expect(saved.bytes).toBe(220 * 1024);
+  expect(saved.ownerAccount).toBe(ownerKey('A'));
+  expect(saved.localUri).toMatch(/^file:\/\/documents\/delivery-photos\/.+\.jpg$/);
+  expect(FileSystem.copyAsync).toHaveBeenCalledWith({ from: 'file://compressed.jpg', to: saved.localUri });
+  expect(FileSystem.deleteAsync).toHaveBeenCalledWith('file://compressed.jpg', {idempotent: true});
+  expect(FileSystem.deleteAsync).not.toHaveBeenCalledWith('file://raw.jpg', expect.anything());
   expect(notified).toBe(1);
   expect(await repo.listPhotos()).toHaveLength(1);
   setPhotoEnqueuedHook(() => {});
+});
+
+test('a truncated durable copy is rejected before acceptance and the camera original survives', async () => {
+  const repo = new MemoryOfflineRepository();
+  const notify = jest.fn();
+  setPhotoEnqueuedHook(notify);
+  await expect(saveCompressedPhoto('del', 'file://camera.jpg', {
+    repo,
+    manipulateAsync: async () => ({uri: 'file://cache.jpg'}),
+    getInfoAsync: async uri => ({exists: true, size: uri === 'file://cache.jpg' ? 500 : 100}),
+  })).rejects.toThrow('incomplete');
+  expect(await repo.listPhotos()).toHaveLength(0);
+  expect(notify).not.toHaveBeenCalled();
+  const destination = (FileSystem.copyAsync as jest.Mock).mock.calls[0][0].to;
+  expect(FileSystem.deleteAsync).toHaveBeenCalledWith(destination, {idempotent: true});
+  expect(FileSystem.deleteAsync).not.toHaveBeenCalledWith('file://camera.jpg', expect.anything());
+});
+
+test('an interrupted row is retried with the same identity and only one concurrent upload', async () => {
+  const repo = new MemoryOfflineRepository();
+  const interrupted = photo('original-id', '2026-06-01T10:00:00Z', 'syncing');
+  await repo.insertPhoto(interrupted);
+  const upload = jest.fn(async () => 'https://cdn/accepted.jpg');
+  const deps = {repo, upload};
+  await expect(Promise.all([uploadNextPendingPhoto(deps), uploadNextPendingPhoto(deps)])).resolves.toEqual(['uploaded', 'empty']);
+  expect(upload.mock.calls).toEqual([[interrupted.localUri, interrupted.clientId, 'token-A']]);
+  expect((await repo.listPhotos())[0]).toMatchObject({clientId: interrupted.clientId, status: 'synced', serverUrl: 'https://cdn/accepted.jpg'});
+});
+
+test('switching accounts preserves orphaned and foreign photos, including interrupted uploads', async () => {
+  const repo = new MemoryOfflineRepository();
+  const pending = photo('pending-A', '2026-06-01T10:00:00Z', 'pending');
+  await repo.insertPhoto(pending);
+  await repo.insertPhoto({...photo('unowned', pending.createdAt, 'pending'), ownerAccount: null});
+  const foreign = {...photo('pending-B', pending.createdAt, 'pending'), ownerAccount: ownerKey('B')};
+  await repo.insertPhoto(foreign);
+  const update = repo.updatePhoto.bind(repo);
+  jest.spyOn(repo, 'updatePhoto').mockImplementationOnce(async (id, patch) => {
+    await signIn('B');
+    await update(id, patch);
+  });
+  const upload = jest.fn(async () => 'https://cdn/accepted.jpg');
+  await expect(uploadNextPendingPhoto({repo, upload})).resolves.toBe('empty');
+  expect(upload).not.toHaveBeenCalled();
+  await expect(uploadNextPendingPhoto({repo, upload})).resolves.toBe('uploaded');
+  expect(upload).toHaveBeenLastCalledWith(foreign.localUri, 'pending-B', 'token-B');
+  await signIn('A');
+  await expect(uploadNextPendingPhoto({repo, upload})).resolves.toBe('uploaded');
+  expect(upload).toHaveBeenLastCalledWith(pending.localUri, 'pending-A', 'token-A');
+  await expect(uploadNextPendingPhoto({repo, upload})).resolves.toBe('empty');
+  expect((await repo.listPhotos()).find(row => row.clientId === 'unowned')?.status).toBe('pending');
+});
+
+test('the real upload request carries the persisted proof ID and owner credential on every retry', async () => {
+  const repo = new MemoryOfflineRepository();
+  const interrupted = photo('proof-id', '2026-06-01T10:00:00Z', 'syncing');
+  await repo.insertPhoto(interrupted);
+  const fetch = jest.spyOn(global, 'fetch');
+  const append = jest.spyOn(FormData.prototype, 'append');
+  try {
+    fetch.mockRejectedValueOnce(new Error('connection interrupted'));
+    fetch.mockResolvedValueOnce({ok: true, text: async () => '{"url":"https://cdn/ack.jpg"}'} as Response);
+    await expect(uploadNextPendingPhoto({repo, now: 0})).resolves.toBe('failed');
+    expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
+    await expect(uploadNextPendingPhoto({repo, now: 60_000})).resolves.toBe('uploaded');
+    expect(append.mock.calls.filter(call => call[0] === 'clientId')).toEqual([
+      ['clientId', 'proof-id'], ['clientId', 'proof-id'],
+    ]);
+    for (const [, request] of fetch.mock.calls) {
+      expect(request.headers.Authorization).toBe('Bearer token-A');
+    }
+  } finally {
+    append.mockRestore();
+    fetch.mockRestore();
+  }
 });

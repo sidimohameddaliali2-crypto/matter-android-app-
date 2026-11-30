@@ -5,6 +5,7 @@ import { offlineSyncService } from '../services/offlineSyncService';
 import { isRunActive, resumeRunIfNeeded } from '../location/runTracking';
 import { getRepository } from './db';
 import { createOutboxQueueStorage } from './queueStorage';
+import { hasMigratedActionQueue } from './migrateAsyncQueue';
 import { setPhotoEnqueuedHook } from './photoPipeline';
 import { flush, scheduleFlush } from './syncEngine';
 
@@ -39,12 +40,21 @@ export function installOfflineFirst(): void {
   void bootstrap();
 }
 
+export function initializeActionQueue(enabled = OFFLINE_SQLITE, open = getRepository) {
+  // Register selection before the UI can read or write pending actions.
+  return offlineSyncService.initializeStorage(async () => {
+    const repo = await open();
+    if (enabled || await hasMigratedActionQueue() || await repo.hasAccountOutbox()) {
+      return createOutboxQueueStorage(repo);
+    }
+    return null;
+  });
+}
+
 async function bootstrap(): Promise<void> {
   try {
+    await initializeActionQueue();
     const repo = await getRepository();
-    if (OFFLINE_SQLITE) {
-      await offlineSyncService.adoptStorageAdapter(createOutboxQueueStorage(repo));
-    }
     await resumeRunIfNeeded(repo);
     await safeFlush();
   } catch (error) {

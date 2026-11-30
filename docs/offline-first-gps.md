@@ -13,14 +13,14 @@ Cheap Android phones were crashing, losing GPS, and dying before the end of a sh
 ## What changed
 
 - `src/offline/db.ts` opens `matter-offline.db` with `expo-sqlite` (WAL, `user_version` migrations). Tables: `gps_points`, `outbox`, `run_stops`, `photos`, plus `app_meta` for the active run id and sync backoff. Tests use `MemoryOfflineRepository`.
-- Background location is `src/location/runTracking.ts`. The task is registered at import from `App.js`. It runs only between `startRun(runId)` and `endRun()`, and the run id survives a restart. Fixes worse than 100 m, or stationary fixes under 10 m and 60 s, are dropped. Points are written to SQLite inside the task. Nothing is kept on a JS trail.
+- Background location is registered from `App.js`. Starting a route binds the run to the signed-in account and driver. A run becomes active after native tracking starts. Restart restores a matching run, and logout or switching drivers stops it. The task writes eligible fixes directly to SQLite and filters out fixes worse than 100 m or stationary fixes under 10 m and 60 s.
 - The navigator's own watch is map-only now: 5 seconds / 25 meters, and only while that screen is focused and the phase is driving.
 - `src/offline/syncEngine.ts` is single-flight. It sends outbox rows in batches of 20, sequentially, with exponential backoff and jitter (base 5 seconds, cap 15 minutes). HTTP 408, 429, and 5xx retry. Other 4xx are marked `failed`, matching `isRetryableError`. A response with no status stops the batch so an offline radio is not hammered.
-- There is no batch location API. Each flush sends only the newest unsynced point to `PUT /drivers/:id/location` and includes `clientId` (and `accuracy`) as extra JSON. Older points are marked synced-locally (`synced = 2`) and kept for the trail. Synced points older than 7 days are deleted.
+- Each flush can send the signed-in driver's newest position to `PUT /drivers/:id/location`. The app records that live update separately from the historical trail. Unacknowledged points stay on the phone, including older points that previous builds skipped. GPS and photos saved by an older build without an owner stay local.
 - Sync runs when the app becomes active, every 60 seconds while a run is active, and after a new outbox or photo enqueue. `@react-native-community/netinfo` is not installed; the timer plus backoff is the offline check.
-- `OFFLINE_SQLITE` (`src/config/featureFlags.ts`) moves the existing AsyncStorage queue into the outbox once. The copy is removed only after every id is read back. A failed copy leaves AsyncStorage in place and does not switch the adapter. Dev defaults on. Release defaults off unless `EXPO_PUBLIC_OFFLINE_SQLITE=true`.
+- `EXPO_PUBLIC_OFFLINE_SQLITE` controls initial migration of the action queue. Development defaults on and release defaults off. Once migrated, the app continues reading SQLite after a flag-off update. Startup also checks for SQLite-only actions left by an earlier build. Migration verifies copied actions before removing the AsyncStorage copy.
 - Start route prefetches `GET /deliveries/driver/today` through `driverService.getTodayDeliveries` into `run_stops`. `loadCachedStops(runId)` reads them back offline.
-- `src/offline/photoPipeline.ts` compresses toward 200–400 KB (start width 1024, quality 0.6, up to 3 passes), uploads one photo at a time, deletes the file only after a URL comes back, and caps the cache at 150 MB or 300 files, oldest synced first. `CameraScreen` still uses the previous 1200px / 0.75 path so the open camera PR and its tests stay intact. Call `saveCompressedPhoto` from that screen when that PR lands.
+- The offline photo pipeline compresses toward 200–400 KB, copies the image into private document storage, verifies the copy, then queues it for its owner. An interrupted upload retries with the same photo ID. The file is eligible for deletion after the server URL is saved. `CameraScreen` continues to use its existing photo flow.
 
 ## Config
 
@@ -38,9 +38,9 @@ Background location needs a dev-client build. Expo Go will not deliver the foreg
 1. Build a dev client with the location plugin flags in `app.json` (background location, foreground service, iOS `UIBackgroundModes: location`).
 2. Start a route. Confirm the “Run in progress” notification. Lock the phone for several minutes and confirm new `gps_points` rows still appear.
 3. Turn on airplane mode mid-run. Complete or fail a stop. Confirm the action is still in the queue and the map can read `loadCachedStops`.
-4. Turn the network back on. Confirm one location PUT (the newest point), then the queued delivery actions. Repeat airplane mode and confirm the same `clientId` is not inserted twice.
+4. Turn the network back on. Check the newest live position, the retained offline trail and the queued delivery actions. Switch accounts and confirm each account sees and sends its own work. Restore the original account and repeat after a process restart.
 5. Leave a route running for a shift. Target under 15–20% battery for 8 hours. If it is higher, capture a profiler trace before changing intervals.
-6. Roll out to 2–3 drivers first: set `EXPO_PUBLIC_OFFLINE_SQLITE=true` and a Sentry DSN only on that build. Watch crashes and the outbox `failed` count before turning the flag on for everyone.
+6. Test the flag-off update on the same device with an action still queued. Verify the original driver can finish it after restarting. Coordinate any driver pilot after integrating with the version 7 staging build.
 
 ## Server changes needed
 

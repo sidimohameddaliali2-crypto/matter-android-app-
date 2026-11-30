@@ -22,13 +22,14 @@ const item = (clientId: string, kind = 'note'): OutboxItem => ({
 test('prune removes synced points older than the cutoff and keeps the unsynced trail', async () => {
   const repo = new MemoryOfflineRepository();
   const old = '2026-01-01T00:00:00.000Z';
-  await repo.insertGpsPoint({ clientId: 'old-synced', runId: 'r', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: old, synced: 1 });
-  await repo.insertGpsPoint({ clientId: 'old-local', runId: 'r', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: old, synced: 2 });
-  await repo.insertGpsPoint({ clientId: 'old-unsynced', runId: 'r', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: old, synced: 0 });
-  await repo.insertGpsPoint({ clientId: 'fresh', runId: 'r', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: '2026-06-01T00:00:00.000Z', synced: 1 });
-  expect(await repo.pruneSyncedGps('2026-05-01T00:00:00.000Z')).toBe(2);
-  expect((await repo.listUnsyncedGps()).map(row => row.clientId)).toEqual(['old-unsynced']);
-  expect((await repo.getLatestGpsPoint('r'))?.clientId).toBe('fresh');
+  await repo.insertGpsPoint({ clientId: 'old-synced', ownerKey: 'a', runId: 'r', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: old, synced: 1 });
+  await repo.insertGpsPoint({ clientId: 'old-local', ownerKey: 'a', runId: 'old-run', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: old, synced: 2 });
+  await repo.insertGpsPoint({ clientId: 'old-unsynced', ownerKey: 'a', runId: 'offline-run', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: old, synced: 0 });
+  await repo.insertGpsPoint({ clientId: 'fresh', ownerKey: 'a', runId: 'r', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: '2026-06-01T00:00:00.000Z', synced: 1 });
+  expect(await repo.pruneSyncedGps('2026-05-01T00:00:00.000Z')).toBe(1);
+  expect((await repo.getLatestGpsPoint('a', 'old-run'))?.clientId).toBe('old-local');
+  expect((await repo.getLatestGpsPoint('a', 'offline-run'))?.clientId).toBe('old-unsynced');
+  expect((await repo.getLatestGpsPoint('a', 'r'))?.clientId).toBe('fresh');
 });
 
 test('memory repository dedupes outbox rows by client id', async () => {
@@ -118,5 +119,5 @@ test('sqlite migration enables wal and creates the offline tables once', async (
   expect(MIGRATION_V1).toContain('CREATE TABLE IF NOT EXISTS outbox');
   expect(MIGRATION_V1).toContain('CREATE TABLE IF NOT EXISTS run_stops');
   expect(MIGRATION_V1).toContain('CREATE TABLE IF NOT EXISTS photos');
-  expect(version).toBe(1);
+  expect(version).toBe(2);
 });

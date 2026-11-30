@@ -68,6 +68,7 @@ export interface SqlDatabase {
 }
 
 type GpsRow = {
+  owner_key: string | null;
   client_id: string;
   run_id: string;
   lat: number;
@@ -94,6 +95,7 @@ type OutboxRow = {
 type StopRow = { run_id: string; delivery_id: string; payload: string; fetched_at: string };
 type PhotoRow = {
   client_id: string;
+  owner_account: string | null;
   delivery_id: string;
   local_uri: string;
   bytes: number;
@@ -114,7 +116,15 @@ export async function migrateDatabase(db: SqlDatabase): Promise<void> {
     await db.execAsync('PRAGMA user_version = 1');
     version = 1;
   }
-  void version;
+  if (version < 2) {
+    await db.withTransactionAsync(async () => {
+      // Existing fixes have no attributable driver. Keep them local.
+      await db.execAsync('ALTER TABLE gps_points ADD COLUMN owner_key TEXT');
+      await db.execAsync('ALTER TABLE photos ADD COLUMN owner_account TEXT');
+      await db.execAsync('CREATE INDEX idx_gps_owner_latest ON gps_points (owner_key, recorded_at, client_id)');
+      await db.execAsync('PRAGMA user_version = 2');
+    });
+  }
 }
 
 function asStatus(status: string): OutboxStatus {
@@ -125,6 +135,7 @@ function asStatus(status: string): OutboxStatus {
 function mapGps(row: GpsRow): GpsPoint {
   return {
     clientId: row.client_id,
+    ownerKey: row.owner_key,
     runId: row.run_id,
     lat: row.lat,
     lng: row.lng,
@@ -166,6 +177,7 @@ function mapStop(row: StopRow): RunStop {
 function mapPhoto(row: PhotoRow): PhotoRecord {
   return {
     clientId: row.client_id,
+    ownerAccount: row.owner_account,
     deliveryId: row.delivery_id,
     localUri: row.local_uri,
     bytes: row.bytes,
@@ -184,40 +196,25 @@ export class SqliteOfflineRepository implements OfflineRepository {
 
   async insertGpsPoint(point: GpsPoint): Promise<void> {
     await this.db.runAsync(
-      `INSERT INTO gps_points (client_id, run_id, lat, lng, accuracy, speed, heading, recorded_at, synced)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO gps_points (client_id, owner_key, run_id, lat, lng, accuracy, speed, heading, recorded_at, synced)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(client_id) DO NOTHING`,
-      point.clientId, point.runId, point.lat, point.lng, point.accuracy, point.speed, point.heading, point.recordedAt, point.synced
+      point.clientId, point.ownerKey, point.runId, point.lat, point.lng, point.accuracy, point.speed, point.heading, point.recordedAt, point.synced
     );
   }
 
-  async getLatestGpsPoint(runId: string): Promise<GpsPoint | null> {
+  async getLatestGpsPoint(ownerKey: string, runId?: string): Promise<GpsPoint | null> {
+    const filter = runId === undefined ? '' : ' AND run_id = ?';
     const row = await this.db.getFirstAsync<GpsRow>(
-      'SELECT * FROM gps_points WHERE run_id = ? ORDER BY recorded_at DESC, client_id DESC LIMIT 1',
-      runId
+      'SELECT * FROM gps_points WHERE owner_key = ?' + filter + ' ORDER BY recorded_at DESC, client_id DESC LIMIT 1',
+      ownerKey, ...(runId === undefined ? [] : [runId])
     );
     return row ? mapGps(row) : null;
   }
 
-  async listUnsyncedGps(): Promise<GpsPoint[]> {
-    const rows = await this.db.getAllAsync<GpsRow>(
-      'SELECT * FROM gps_points WHERE synced = 0 ORDER BY recorded_at ASC, client_id ASC'
-    );
-    return rows.map(mapGps);
-  }
-
-  async markGpsSynced(clientIds: string[], synced: number): Promise<void> {
-    if (!clientIds.length) return;
-    await this.db.withTransactionAsync(async () => {
-      for (const clientId of clientIds) {
-        await this.db.runAsync('UPDATE gps_points SET synced = ? WHERE client_id = ?', synced, clientId);
-      }
-    });
-  }
-
   async pruneSyncedGps(olderThanIso: string): Promise<number> {
     const result = await this.db.runAsync(
-      'DELETE FROM gps_points WHERE synced != 0 AND recorded_at < ?',
+      'DELETE FROM gps_points WHERE synced = 1 AND recorded_at < ?',
       olderThanIso
     );
     return result.changes ?? 0;
@@ -264,8 +261,18 @@ export class SqliteOfflineRepository implements OfflineRepository {
            AND kind IN (${LEGACY_KIND_SQL})`,
         accountKey
       );
-      for (const row of rows) await this.insertOutbox(row);
+      // All previous rows for this account were deleted inside this transaction.
+      // A remaining client ID belongs to another queue and must not be replaced.
+      for (const row of rows) await this.insertOutbox(row, false);
     });
+  }
+
+  async hasAccountOutbox(): Promise<boolean> {
+    const row = await this.db.getFirstAsync(
+      `SELECT 1 FROM outbox WHERE kind IN (${LEGACY_KIND_SQL})
+       AND json_type(payload, '$.accountKey') = 'text' LIMIT 1`
+    );
+    return row != null;
   }
 
   async listAccountOutbox(accountKey: string): Promise<OutboxItem[]> {
@@ -310,10 +317,10 @@ export class SqliteOfflineRepository implements OfflineRepository {
 
   async insertPhoto(photo: PhotoRecord): Promise<void> {
     await this.db.runAsync(
-      `INSERT INTO photos (client_id, delivery_id, local_uri, bytes, status, server_url, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO photos (client_id, owner_account, delivery_id, local_uri, bytes, status, server_url, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(client_id) DO NOTHING`,
-      photo.clientId, photo.deliveryId, photo.localUri, photo.bytes, photo.status, photo.serverUrl, photo.createdAt
+      photo.clientId, photo.ownerAccount, photo.deliveryId, photo.localUri, photo.bytes, photo.status, photo.serverUrl, photo.createdAt
     );
   }
 
@@ -322,16 +329,9 @@ export class SqliteOfflineRepository implements OfflineRepository {
     if (!current) return;
     const next = { ...current, ...patch, clientId };
     await this.db.runAsync(
-      `INSERT INTO photos (client_id, delivery_id, local_uri, bytes, status, server_url, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(client_id) DO UPDATE SET
-         delivery_id = excluded.delivery_id,
-         local_uri = excluded.local_uri,
-         bytes = excluded.bytes,
-         status = excluded.status,
-         server_url = excluded.server_url,
-         created_at = excluded.created_at`,
-      next.clientId, next.deliveryId, next.localUri, next.bytes, next.status, next.serverUrl, next.createdAt
+      `UPDATE photos SET delivery_id = ?, local_uri = ?, bytes = ?, status = ?, server_url = ?, created_at = ?
+       WHERE client_id = ?`,
+      next.deliveryId, next.localUri, next.bytes, next.status, next.serverUrl, next.createdAt, clientId
     );
   }
 
@@ -361,11 +361,11 @@ export class SqliteOfflineRepository implements OfflineRepository {
     );
   }
 
-  private async insertOutbox(item: OutboxItem): Promise<void> {
+  private async insertOutbox(item: OutboxItem, updateExisting = true): Promise<void> {
     await this.db.runAsync(
       `INSERT INTO outbox (client_id, kind, resource_id, payload, status, attempts, next_attempt_at, last_error, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(client_id) DO UPDATE SET
+       ${updateExisting ? `ON CONFLICT(client_id) DO UPDATE SET
          kind = excluded.kind,
          resource_id = excluded.resource_id,
          payload = excluded.payload,
@@ -373,7 +373,7 @@ export class SqliteOfflineRepository implements OfflineRepository {
          attempts = excluded.attempts,
          next_attempt_at = excluded.next_attempt_at,
          last_error = excluded.last_error,
-         created_at = excluded.created_at`,
+         created_at = excluded.created_at` : ''}`,
       item.clientId,
       item.kind,
       item.resourceId,

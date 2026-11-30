@@ -20,28 +20,17 @@ export class MemoryOfflineRepository implements OfflineRepository {
     this.gps.set(point.clientId, clone(point));
   }
 
-  async getLatestGpsPoint(runId: string): Promise<GpsPoint | null> {
-    const points = [...this.gps.values()].filter(point => point.runId === runId);
+  async getLatestGpsPoint(ownerKey: string, runId?: string): Promise<GpsPoint | null> {
+    const points = [...this.gps.values()].filter(point => point.ownerKey === ownerKey && (runId === undefined || point.runId === runId));
     points.sort(compareRecorded);
     const latest = points[points.length - 1];
     return latest ? clone(latest) : null;
   }
 
-  async listUnsyncedGps(): Promise<GpsPoint[]> {
-    return [...this.gps.values()].filter(point => point.synced === 0).sort(compareRecorded).map(clone);
-  }
-
-  async markGpsSynced(clientIds: string[], synced: number): Promise<void> {
-    for (const clientId of clientIds) {
-      const point = this.gps.get(clientId);
-      if (point) point.synced = synced;
-    }
-  }
-
   async pruneSyncedGps(olderThanIso: string): Promise<number> {
     let removed = 0;
     for (const [clientId, point] of this.gps) {
-      if (point.synced !== 0 && point.recordedAt < olderThanIso) {
+      if (point.synced === 1 && point.recordedAt < olderThanIso) {
         this.gps.delete(clientId);
         removed += 1;
       }
@@ -82,8 +71,15 @@ export class MemoryOfflineRepository implements OfflineRepository {
     for (const [clientId, row] of next) {
       if (isLegacyQueueKind(row.kind) && row.payload.accountKey === accountKey) next.delete(clientId);
     }
-    for (const row of rows) next.set(row.clientId, clone(row));
+    for (const row of rows) {
+      if (next.has(row.clientId)) throw new Error('Duplicate outbox client ID');
+      next.set(row.clientId, clone(row));
+    }
     this.outbox = next;
+  }
+
+  async hasAccountOutbox(): Promise<boolean> {
+    return [...this.outbox.values()].some(row => isLegacyQueueKind(row.kind) && typeof row.payload.accountKey === 'string');
   }
 
   async listAccountOutbox(accountKey: string): Promise<OutboxItem[]> {

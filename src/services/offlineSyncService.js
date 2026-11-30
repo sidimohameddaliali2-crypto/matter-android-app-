@@ -16,17 +16,42 @@ const locked = operation => {
   return result;
 };
 let queueStorage = null;
+let initialStorage = null;
+
+// All callers run under storageLock. Retry failed startup selection before any
+// action reaches either store, including actions queued during a cold start.
+async function selectStorage() {
+  if (initialStorage) {
+    await adopt(await initialStorage());
+    initialStorage = null;
+  }
+  return queueStorage;
+}
+
+async function adopt(adapter) {
+  const { migrateAsyncQueuesInto } = require('../offline/migrateAsyncQueue');
+  const result = adapter ? await migrateAsyncQueuesInto({ adapter, asyncStorage: AsyncStorage }) : { migratedKeys: [] };
+  queueStorage = adapter;
+  return result;
+}
 const readAsyncQueue = async key => {
   const raw = await AsyncStorage.getItem(key);
   return raw ? JSON.parse(raw) : [];
 };
 const readQueue = async key => {
-  const queue = queueStorage ? await queueStorage.read(key) : await readAsyncQueue(key);
+  const storage = await selectStorage();
+  const queue = storage ? await storage.read(key) : await readAsyncQueue(key);
   if (!Array.isArray(queue)) throw new Error('Invalid offline queue. Saved actions have not been overwritten.');
   return queue;
 };
-const writeQueue = (key, queue) => queueStorage ? queueStorage.write(key, queue) : AsyncStorage.setItem(key, JSON.stringify(queue));
-const removeQueue = key => queueStorage ? queueStorage.remove(key) : AsyncStorage.removeItem(key);
+const writeQueue = async (key, queue) => {
+  const storage = await selectStorage();
+  return storage ? storage.write(key, queue) : AsyncStorage.setItem(key, JSON.stringify(queue));
+};
+const removeQueue = async key => {
+  const storage = await selectStorage();
+  return storage ? storage.remove(key) : AsyncStorage.removeItem(key);
+};
 export const isRetryableError = error => {
   if (error?.retryable === false) return false;
   const status = error?.response?.status || error?.status;
@@ -160,15 +185,14 @@ export const offlineSyncService = {
     return locked(() => removeQueue(key));
   },
   getAccount: () => account,
-  // Optional SQLite outbox. Copies each AsyncStorage queue once, then switches.
-  // A failed copy leaves the AsyncStorage queue in place and keeps this adapter off.
-  async adoptStorageAdapter(adapter) {
-    if (!adapter) return locked(async () => { queueStorage = null; return { migratedKeys: [] }; });
+  initializeStorage(resolveAdapter) {
+    initialStorage = resolveAdapter;
+    return locked(selectStorage);
+  },
+  adoptStorageAdapter(adapter) {
     return locked(async () => {
-      const { migrateAsyncQueuesInto } = require('../offline/migrateAsyncQueue');
-      const result = await migrateAsyncQueuesInto({ adapter, asyncStorage: AsyncStorage });
-      queueStorage = adapter;
-      return result;
+      initialStorage = null;
+      return adopt(adapter);
     });
   },
 };

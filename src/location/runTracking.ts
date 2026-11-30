@@ -1,6 +1,7 @@
 import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
 import { getRepository } from '../offline/db';
+import { readDriverSession } from '../offline/driverSession';
 import type { OfflineRepository } from '../offline/repository';
 import { ingestLocations, type LocationSample } from './gpsIngest';
 
@@ -23,66 +24,121 @@ export const RUN_LOCATION_OPTIONS: Location.LocationTaskOptions = {
   },
 };
 
-TaskManager.defineTask<{ locations?: LocationSample[] }>(RUN_LOCATION_TASK, async ({ data, error }) => {
-  if (error) return;
-  const locations = data?.locations ?? [];
-  if (!locations.length) return;
+type ActiveRun = { runId: string; ownerKey: string; startedAt: number };
+
+function readRun(raw: string | null): ActiveRun | null {
   try {
-    const repo = await getRepository();
-    const runId = await repo.getMeta(ACTIVE_RUN_META);
-    if (!runId) return;
-    await ingestLocations(locations, runId, repo);
+    const run = JSON.parse(raw ?? 'null');
+    if (typeof run?.runId === 'string' && typeof run.ownerKey === 'string' && Number.isFinite(run.startedAt)) return run;
   } catch {
-    // The next location batch retries. A throw here can crash the headless task.
+    // Older builds stored only the run ID and cannot identify its owner.
+  }
+  return null;
+}
+
+// Permission prompts, late native callbacks and auth changes may overlap.
+let runGeneration = 0;
+let transition: Promise<void> = Promise.resolve();
+function inOrder<T>(action: () => Promise<T>): Promise<T> {
+  const result = transition.then(action);
+  transition = result.then(() => {}, () => {});
+  return result;
+}
+
+TaskManager.defineTask<{ locations?: LocationSample[] }>(RUN_LOCATION_TASK, async ({ data, error }) => {
+  if (error || !data?.locations?.length) return;
+  const locations = data.locations;
+  try {
+    await inOrder(async () => {
+      const repo = await getRepository();
+      const run = readRun(await repo.getMeta(ACTIVE_RUN_META));
+      if (run && run.ownerKey === (await readDriverSession())?.ownerKey) {
+        await ingestLocations(locations, run, repo);
+      }
+    });
+  } catch {
+    // Isolate native task failures from the foreground app.
   }
 });
 
-export async function startRun(runId: string, repo?: OfflineRepository): Promise<void> {
-  if (!runId) throw new Error('A run id is required to start route tracking.');
-  const foreground = await Location.requestForegroundPermissionsAsync();
-  if (foreground.status !== 'granted') {
-    throw new Error('Location permission is required to record your route. Enable location access for Matter in system settings.');
+async function stopTracking(store: OfflineRepository): Promise<void> {
+  await store.setMeta(ACTIVE_RUN_META, null);
+  if (typeof Location.hasStartedLocationUpdatesAsync === 'function' &&
+      await Location.hasStartedLocationUpdatesAsync(RUN_LOCATION_TASK)) {
+    await Location.stopLocationUpdatesAsync(RUN_LOCATION_TASK);
   }
-  if (typeof Location.requestBackgroundPermissionsAsync !== 'function') {
-    throw new Error('Background location is not available in this build. Update the app to record routes while the screen is off.');
-  }
-  const background = await Location.requestBackgroundPermissionsAsync();
-  if (background.status !== 'granted') {
-    throw new Error('Background location permission is required so the route keeps recording when the phone is locked. Set Matter location access to Allow all the time.');
-  }
-  const store = repo ?? await getRepository();
-  await store.setMeta(ACTIVE_RUN_META, runId);
-  const started = typeof Location.hasStartedLocationUpdatesAsync === 'function'
-    ? await Location.hasStartedLocationUpdatesAsync(RUN_LOCATION_TASK)
-    : false;
-  if (!started) await Location.startLocationUpdatesAsync(RUN_LOCATION_TASK, RUN_LOCATION_OPTIONS);
 }
 
-export async function endRun(repo?: OfflineRepository): Promise<void> {
-  try {
-    if (typeof Location.hasStartedLocationUpdatesAsync === 'function') {
-      const started = await Location.hasStartedLocationUpdatesAsync(RUN_LOCATION_TASK);
-      if (started && typeof Location.stopLocationUpdatesAsync === 'function') {
-        await Location.stopLocationUpdatesAsync(RUN_LOCATION_TASK);
+export function startRun(runId: string, ownerKey: string, repo?: OfflineRepository): Promise<void> {
+  const generation = runGeneration;
+  return inOrder(async () => {
+    const session = await readDriverSession();
+    if (!runId || !ownerKey || session?.ownerKey !== ownerKey) {
+      throw new Error('Sign in to start route tracking.');
+    }
+    async function checkSession() {
+      const current = await readDriverSession();
+      if (generation !== runGeneration || current?.ownerKey !== ownerKey || current.token !== session!.token) {
+        throw new Error('Route tracking was interrupted. Start the route again.');
       }
     }
-  } finally {
+    const foreground = await Location.requestForegroundPermissionsAsync();
+    if (foreground.status !== 'granted') {
+      throw new Error('Location permission is required to record your route. Enable location access for Matter in system settings.');
+    }
+    if (typeof Location.requestBackgroundPermissionsAsync !== 'function') {
+      throw new Error('Background location is not available in this build. Update the app to record routes while the screen is off.');
+    }
+    const background = await Location.requestBackgroundPermissionsAsync();
+    if (background.status !== 'granted') {
+      throw new Error('Background location permission is required so the route keeps recording when the phone is locked. Set Matter location access to Allow all the time.');
+    }
+    await checkSession();
     const store = repo ?? await getRepository();
-    await store.setMeta(ACTIVE_RUN_META, null);
-  }
+    await stopTracking(store);
+    const startedAt = Date.now();
+    try {
+      await Location.startLocationUpdatesAsync(RUN_LOCATION_TASK, RUN_LOCATION_OPTIONS);
+      await checkSession();
+      await store.setMeta(ACTIVE_RUN_META, JSON.stringify({ runId, ownerKey, startedAt }));
+    } catch (error) {
+      await stopTracking(store);
+      throw error;
+    }
+  });
 }
 
-export async function isRunActive(repo?: OfflineRepository): Promise<boolean> {
-  const store = repo ?? await getRepository();
-  const runId = await store.getMeta(ACTIVE_RUN_META);
-  return Boolean(runId);
+export function endRun(repo?: OfflineRepository): Promise<void> {
+  runGeneration += 1;
+  return inOrder(async () => stopTracking(repo ?? await getRepository()));
 }
 
-export async function resumeRunIfNeeded(repo?: OfflineRepository): Promise<void> {
-  const store = repo ?? await getRepository();
-  const runId = await store.getMeta(ACTIVE_RUN_META);
-  if (!runId) return;
-  if (typeof Location.hasStartedLocationUpdatesAsync !== 'function' || typeof Location.startLocationUpdatesAsync !== 'function') return;
-  const started = await Location.hasStartedLocationUpdatesAsync(RUN_LOCATION_TASK);
-  if (!started) await Location.startLocationUpdatesAsync(RUN_LOCATION_TASK, RUN_LOCATION_OPTIONS);
+export function isRunActive(repo?: OfflineRepository): Promise<boolean> {
+  return inOrder(async () => {
+    const run = readRun(await (repo ?? await getRepository()).getMeta(ACTIVE_RUN_META));
+    return !!run && (await readDriverSession())?.ownerKey === run.ownerKey &&
+      await Location.hasStartedLocationUpdatesAsync(RUN_LOCATION_TASK);
+  });
+}
+
+export function reconcileTrackingSession(resume = false, repo?: OfflineRepository): Promise<void> {
+  return inOrder(async () => {
+    const store = repo ?? await getRepository();
+    const run = readRun(await store.getMeta(ACTIVE_RUN_META));
+    if (!run || run.ownerKey !== (await readDriverSession())?.ownerKey) {
+      // Also stop a registration left without a persisted owner by an interruption.
+      await stopTracking(store);
+    } else if (resume && !await Location.hasStartedLocationUpdatesAsync(RUN_LOCATION_TASK)) {
+      try {
+        await Location.startLocationUpdatesAsync(RUN_LOCATION_TASK, RUN_LOCATION_OPTIONS);
+      } catch (error) {
+        await stopTracking(store);
+        throw error;
+      }
+    }
+  });
+}
+
+export function resumeRunIfNeeded(repo?: OfflineRepository): Promise<void> {
+  return reconcileTrackingSession(true, repo);
 }

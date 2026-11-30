@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { offlineSyncService } from '../services/offlineSyncService';
+import { initializeActionQueue } from './installOffline';
 import { MemoryOfflineRepository } from './memoryRepository';
 import { createOutboxQueueStorage } from './queueStorage';
 
@@ -50,4 +51,88 @@ test('invalid queue json is not overwritten', async () => {
   await expect(offlineSyncService.adoptStorageAdapter(createOutboxQueueStorage(repo))).rejects.toThrow(/left in AsyncStorage/);
   expect(await AsyncStorage.getItem('delivery_sync_queue')).toBe('{');
   expect(await repo.listAccountOutbox('delivery_sync_queue')).toHaveLength(0);
+});
+
+test('a flag-off cold start uses previously migrated storage before the first UI action', async () => {
+  const repo = new MemoryOfflineRepository();
+  const open = async () => repo;
+  await offlineSyncService.configureAccount('driver-9');
+  const first = await offlineSyncService.addToSyncQueue('del-1', 'updateStatus', { status: 'delivered' });
+  await initializeActionQueue(true, open);
+  await offlineSyncService.adoptStorageAdapter(null); // Fresh process, same persisted stores.
+  const startup = initializeActionQueue(false, open);
+  const readOnLaunch = offlineSyncService.getSyncQueue();
+  const writeOnLaunch = offlineSyncService.addToSyncQueue('del-2', 'returnBag', { bagId: 'bag-1' });
+  await startup;
+  expect(await readOnLaunch).toEqual([first]);
+  const added = await writeOnLaunch;
+  expect((await repo.listAccountOutbox('delivery_sync_queue:driver-9')).map(row => row.clientId)).toEqual([first.id, added.id]);
+  expect(await AsyncStorage.getItem('delivery_sync_queue:driver-9')).toBeNull();
+});
+
+test('a flag-off upgrade discovers SQLite-only work from a build without migration markers', async () => {
+  const repo = new MemoryOfflineRepository();
+  const storage = createOutboxQueueStorage(repo);
+  await offlineSyncService.configureAccount('owner');
+  const fromLegacy = await offlineSyncService.addToSyncQueue('legacy', 'completeDelivery', {});
+  const fromSqlite = { ...fromLegacy, id: 'sqlite-id', deliveryId: 'other' };
+  await storage.write('delivery_sync_queue:owner', [fromSqlite]);
+  await initializeActionQueue(false, async () => repo);
+  expect((await offlineSyncService.getSyncQueue()).map(item => item.id)).toEqual([fromSqlite.id, fromLegacy.id]);
+  expect(await AsyncStorage.getItem('delivery_sync_queue:owner')).toBeNull();
+  await offlineSyncService.configureAccount('another-owner');
+  expect(await offlineSyncService.getSyncQueue()).toEqual([]);
+});
+
+test('a flag-off first install keeps new actions in AsyncStorage', async () => {
+  const repo = new MemoryOfflineRepository();
+  await initializeActionQueue(false, async () => repo);
+  await offlineSyncService.configureAccount('owner');
+  const item = await offlineSyncService.addToSyncQueue('del-1', 'updateStatus', {});
+  expect(JSON.parse((await AsyncStorage.getItem('delivery_sync_queue:owner'))!)).toEqual([item]);
+  expect(await repo.hasAccountOutbox()).toBe(false);
+});
+
+test('retry after interrupted cleanup preserves both accounts and their exact queue items', async () => {
+  const repo = new MemoryOfflineRepository();
+  await offlineSyncService.configureAccount('first');
+  const first = await offlineSyncService.addToSyncQueue('del-1', 'updateStatus', {});
+  await offlineSyncService.configureAccount('second');
+  const second = await offlineSyncService.addToSyncQueue('del-2', 'completeDelivery', {});
+  jest.mocked(AsyncStorage.removeItem)
+    .mockImplementationOnce(key => AsyncStorage.multiRemove([key]))
+    .mockRejectedValueOnce(new Error('interrupted'));
+  await expect(initializeActionQueue(true, async () => repo)).rejects.toThrow('interrupted');
+  await initializeActionQueue(false, async () => repo);
+  expect(await offlineSyncService.getSyncQueue()).toEqual([second]);
+  await offlineSyncService.configureAccount('first');
+  expect(await offlineSyncService.getSyncQueue()).toEqual([first]);
+  expect(await AsyncStorage.getItem('delivery_sync_queue:second')).toBeNull();
+});
+
+test('a conflicting client ID cannot overwrite another account during migration', async () => {
+  const repo = new MemoryOfflineRepository();
+  const key = 'delivery_sync_queue:first';
+  await offlineSyncService.configureAccount('first');
+  const item = await offlineSyncService.addToSyncQueue('del-1', 'updateStatus', {});
+  const other = { ...item, deliveryId: 'other' };
+  const storage = createOutboxQueueStorage(repo);
+  await storage.write('delivery_sync_queue:second', [other]);
+  await expect(initializeActionQueue(true, async () => repo)).rejects.toThrow();
+  expect(await storage.read('delivery_sync_queue:second')).toEqual([other]);
+  expect(JSON.parse((await AsyncStorage.getItem(key))!)).toEqual([item]);
+  expect(await storage.read(key)).toEqual([]);
+});
+
+test('an old migration marker and a stale pending copy cannot undo an acknowledged action', async () => {
+  const repo = new MemoryOfflineRepository();
+  const key = 'delivery_sync_queue:owner';
+  await offlineSyncService.configureAccount('owner');
+  const pending = await offlineSyncService.addToSyncQueue('del-1', 'updateStatus', {});
+  const accepted = { ...pending, status: 'synced', lastAttempt: new Date().toISOString() };
+  await createOutboxQueueStorage(repo).write(key, [accepted]);
+  await AsyncStorage.setItem('offline_queue_migrated:' + key, 'done');
+  await initializeActionQueue(false, async () => repo);
+  expect(await offlineSyncService.getSyncQueue()).toEqual([accepted]);
+  expect(await AsyncStorage.getItem(key)).toBeNull();
 });

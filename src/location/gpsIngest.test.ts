@@ -20,9 +20,9 @@ test('ingest writes kept points straight to the repository', async () => {
     { coords: { latitude: 25, longitude: 55, accuracy: 200 }, timestamp: Date.parse('2026-06-01T11:00:00.000Z') },
     { coords: { latitude: 25, longitude: 55, accuracy: 8, speed: 3, heading: 10 }, timestamp: Date.parse('2026-06-01T11:00:10.000Z') },
     { coords: { latitude: 25.00001, longitude: 55, accuracy: 8 }, timestamp: Date.parse('2026-06-01T11:00:20.000Z') },
-  ], 'run-9', repo, () => ids.shift() || 'x');
+  ], {runId: 'run-9', ownerKey: 'a', startedAt: Date.parse('2026-06-01T10:00:00Z')}, repo, () => ids.shift() || 'x');
   expect(stored).toBe(1);
-  const latest = await repo.getLatestGpsPoint('run-9');
+  const latest = await repo.getLatestGpsPoint('a', 'run-9');
   expect(latest?.clientId).toBe('b');
   expect(latest?.accuracy).toBe(8);
 });

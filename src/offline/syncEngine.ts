@@ -1,4 +1,4 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { readDriverSession, type DriverSession } from './driverSession';
 import api from '../services/api';
 import { backoffDelayMs, isRetryableSyncError } from './backoff';
 import { getRepository } from './db';
@@ -7,16 +7,14 @@ import type { GpsPoint, OutboxItem } from './types';
 import { uploadNextPendingPhoto, type PhotoUploadOutcome } from './photoPipeline';
 
 export const GPS_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const GPS_NEXT_KEY = 'gps_next_attempt_at';
-const GPS_ATTEMPTS_KEY = 'gps_attempts';
 const OUTBOX_BATCH = 20;
 
 export type FlushOverrides = {
   repo?: OfflineRepository;
   now?: number;
   random?: () => number;
-  getDriverId?: () => Promise<string | null>;
-  putLocation?: (driverId: string, point: GpsPoint) => Promise<void>;
+  getSession?: () => Promise<DriverSession | null>;
+  putLocation?: (session: DriverSession, point: GpsPoint) => Promise<void>;
   send?: (item: OutboxItem) => Promise<void>;
   uploadNextPhoto?: () => Promise<PhotoUploadOutcome>;
 };
@@ -111,35 +109,38 @@ async function deliver(item: OutboxItem, send: FlushOverrides['send']): Promise<
 }
 
 async function syncLatestGps(repo: OfflineRepository, now: number, random: () => number, overrides: FlushOverrides): Promise<boolean> {
-  const nextAt = await repo.getMeta(GPS_NEXT_KEY);
-  if (nextAt && Date.parse(nextAt) > now) return false;
-  const unsynced = await repo.listUnsyncedGps();
-  if (!unsynced.length) return false;
-  const getDriverId = overrides.getDriverId ?? resolveDriverId;
-  const driverId = await getDriverId();
-  if (!driverId) return false;
-  const latest = unsynced[unsynced.length - 1];
-  const older = unsynced.slice(0, -1);
-  const putLocation = overrides.putLocation ?? defaultPutLocation;
+  const getSession = overrides.getSession ?? readDriverSession;
+  const session = await getSession();
+  if (!session) return false;
+  const latest = await repo.getLatestGpsPoint(session.ownerKey);
+  if (!latest) return false;
+
+  const stateKey = 'gps_position:' + session.ownerKey;
+  const state = JSON.parse(await repo.getMeta(stateKey) ?? '{}') as {
+    finishedId?: string; attempts?: number; nextAttemptAt?: number;
+  };
+  if (state.finishedId === latest.clientId || (state.nextAttemptAt ?? 0) > now) return false;
+
+  // A logout while the DB was being read must not dispatch queued work.
+  const current = await getSession();
+  if (current?.ownerKey !== session.ownerKey || current.token !== session.token) return false;
   try {
-    await putLocation(driverId, latest);
-    if (older.length) await repo.markGpsSynced(older.map(point => point.clientId), 2);
-    await repo.markGpsSynced([latest.clientId], 1);
-    await repo.setMeta(GPS_ATTEMPTS_KEY, '0');
-    await repo.setMeta(GPS_NEXT_KEY, null);
-    return true;
+    await (overrides.putLocation ?? defaultPutLocation)(session, latest);
   } catch (error) {
-    const retryable = isRetryableSyncError(error as { retryable?: boolean; response?: { status?: number }; status?: number });
-    if (!retryable) {
-      await repo.markGpsSynced(unsynced.map(point => point.clientId), 2);
-      await repo.setMeta('gps_last_error', error instanceof Error ? error.message : 'Location update was rejected');
-      return false;
+    const failure = error as { retryable?: boolean; response?: { status?: number }; status?: number };
+    const status = failure?.response?.status ?? failure?.status;
+    if (status === 401 || status === 403 || isRetryableSyncError(failure)) {
+      const attempts = (state.attempts ?? 0) + 1;
+      await repo.setMeta(stateKey, JSON.stringify({ attempts, nextAttemptAt: now + backoffDelayMs(attempts, random()) }));
+    } else {
+      await repo.setMeta(stateKey, JSON.stringify({ finishedId: latest.clientId }));
     }
-    const attempts = Number(await repo.getMeta(GPS_ATTEMPTS_KEY) || '0') + 1;
-    await repo.setMeta(GPS_ATTEMPTS_KEY, String(attempts));
-    await repo.setMeta(GPS_NEXT_KEY, new Date(now + backoffDelayMs(attempts, random())).toISOString());
     return false;
   }
+  // The live-position endpoint has no history acknowledgement. Remember this
+  // dispatch across restarts, leaving every unacknowledged fix in the trail.
+  await repo.setMeta(stateKey, JSON.stringify({ finishedId: latest.clientId }));
+  return true;
 }
 
 async function drainPhotos(uploadNextPhoto: FlushOverrides['uploadNextPhoto']): Promise<number> {
@@ -153,26 +154,14 @@ async function drainPhotos(uploadNextPhoto: FlushOverrides['uploadNextPhoto']): 
   return uploaded;
 }
 
-export async function resolveDriverId(): Promise<string | null> {
-  try {
-    const raw = await AsyncStorage.getItem('authSession');
-    if (!raw) return null;
-    const session = JSON.parse(raw) as { driverProfile?: { id?: string }; user?: { id?: string; _id?: string } };
-    const id = session.driverProfile?.id || session.user?.id || session.user?._id;
-    return id ? String(id) : null;
-  } catch {
-    return null;
-  }
-}
-
-export async function defaultPutLocation(driverId: string, point: GpsPoint): Promise<void> {
-  await api.put(`/drivers/${driverId}/location`, {
+export async function defaultPutLocation(session: DriverSession, point: GpsPoint): Promise<void> {
+  await api.put(`/drivers/${session.driverId}/location`, {
     latitude: point.lat,
     longitude: point.lng,
     timestamp: point.recordedAt,
     clientId: point.clientId,
     ...(point.accuracy != null ? { accuracy: point.accuracy } : {}),
-  });
+  }, { headers: { Authorization: `Bearer ${session.token}` } });
 }
 
 export async function enqueueWork(item: OutboxItem, repo?: OfflineRepository): Promise<{ item: OutboxItem; created: boolean }> {

@@ -112,6 +112,7 @@ export const deliveryService = {
 
     const formData = new FormData();
     formData.append('image', photoAsset);
+    if (photoInput?.clientId) formData.append('clientId', photoInput.clientId);
 
     const token = sessionToken === undefined ? await AsyncStorage.getItem('token') : sessionToken;
     const uploadUrl = `${api.defaults.baseURL}/upload/delivery-photo`;

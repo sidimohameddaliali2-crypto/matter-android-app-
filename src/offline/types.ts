@@ -2,6 +2,7 @@ export type OutboxStatus = 'pending' | 'syncing' | 'synced' | 'failed';
 
 export type GpsPoint = {
   clientId: string;
+  ownerKey: string | null;
   runId: string;
   lat: number;
   lng: number;
@@ -9,7 +10,7 @@ export type GpsPoint = {
   speed: number | null;
   heading: number | null;
   recordedAt: string;
-  /** 0 unsynced, 1 accepted by the server, 2 kept locally without its own upload. */
+  /** Historical evidence: only 1 is acknowledged. Legacy 2 is unacknowledged. */
   synced: number;
 };
 
@@ -34,6 +35,7 @@ export type RunStop = {
 
 export type PhotoRecord = {
   clientId: string;
+  ownerAccount: string | null;
   deliveryId: string;
   localUri: string;
   bytes: number;

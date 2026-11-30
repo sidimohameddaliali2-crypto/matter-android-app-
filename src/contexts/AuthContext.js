@@ -8,6 +8,13 @@ import { pushTokenService } from '../services/pushTokenService';
 import logger from '../utils/logger';
 import { ReactReduxContext } from 'react-redux';
 import { offlineSyncService } from '../services/offlineSyncService';
+import { endRun, reconcileTrackingSession } from '../location/runTracking';
+
+function reconcileDriverTracking(reset = false) {
+  // A native stop error must never prevent logout. Task ingestion also checks
+  // the persisted owner and live session on every callback.
+  return (reset ? endRun() : reconcileTrackingSession()).catch(error => logger.warn('Could not reconcile route tracking:', error?.message));
+}
 
 // Registers this device's Expo push token with the server. Fire-and-forget
 // by design — a failure here (permission denied, simulator, network) must
@@ -63,6 +70,7 @@ export const AuthProvider = ({ children }) => {
         if (!userData.user) throw new Error('Session response is missing the user');
         await offlineSyncService.configureAccount(userData.user.id || userData.user._id);
         await AsyncStorage.setItem('authSession', JSON.stringify({ token, ...userData }));
+        void reconcileDriverTracking();
         logger.log('✅ Auth check - userData:', JSON.stringify(userData, null, 2));
         setUser(userData.user);
         setDriverProfile(userData.driverProfile);
@@ -75,6 +83,7 @@ export const AuthProvider = ({ children }) => {
       if (error.response?.status === 401) {
         logger.log('No valid session found, showing login.');
         await AsyncStorage.multiRemove(['token', 'authSession']);
+        void reconcileDriverTracking(true);
         await offlineSyncService.configureAccount(null);
         resetSession();
         setUser(null);
@@ -113,6 +122,7 @@ export const AuthProvider = ({ children }) => {
 
       await AsyncStorage.setItem('token', token);
       await AsyncStorage.setItem('authSession', JSON.stringify({ token, user, driverProfile }));
+      void reconcileDriverTracking(true);
       await offlineSyncService.configureAccount(user.id || user._id);
       resetSession();
       setUser(user);
@@ -134,6 +144,7 @@ export const AuthProvider = ({ children }) => {
     if (version !== sessionVersion.current) return;
     await offlineSyncService.configureAccount(null);
     await AsyncStorage.multiRemove(['token', 'authSession', 'pushToken']);
+    void reconcileDriverTracking(true);
     resetSession();
     setUser(null);
     setDriverProfile(null);

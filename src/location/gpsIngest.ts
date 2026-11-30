@@ -20,25 +20,29 @@ function finiteOrNull(value: number | null | undefined): number | null {
 
 export async function ingestLocations(
   locations: LocationSample[],
-  runId: string,
+  run: { runId: string; ownerKey: string; startedAt: number },
   repo: OfflineRepository,
   createId: () => string = () => createClientId()
 ): Promise<number> {
-  let previous = await repo.getLatestGpsPoint(runId);
+  let previous = await repo.getLatestGpsPoint(run.ownerKey, run.runId);
   let stored = 0;
   for (const location of locations) {
     const lat = location.coords?.latitude;
     const lng = location.coords?.longitude;
     if (typeof lat !== 'number' || typeof lng !== 'number') continue;
+    const recorded = location.timestamp;
+    // Native batches can arrive after another driver starts a route.
+    if (typeof recorded !== 'number' || !Number.isFinite(recorded) || recorded <= run.startedAt) continue;
     const point: GpsPoint = {
       clientId: createId(),
-      runId,
+      runId: run.runId,
+      ownerKey: run.ownerKey,
       lat,
       lng,
       accuracy: finiteOrNull(location.coords.accuracy),
       speed: finiteOrNull(location.coords.speed),
       heading: finiteOrNull(location.coords.heading),
-      recordedAt: new Date(location.timestamp || Date.now()).toISOString(),
+      recordedAt: new Date(recorded).toISOString(),
       synced: 0,
     };
     if (!shouldStoreGpsPoint(point, previous)) continue;

@@ -19,6 +19,7 @@ import {
   formatMinutes
 } from '../utils/routeProgress';
 import { startRun, endRun } from '../location/runTracking';
+import { driverOwnerKey } from '../offline/driverSession';
 import { prefetchTodayStops } from '../offline/prefetch';
 import { createClientId } from '../offline/uuid';
 
@@ -138,7 +139,8 @@ export default function RouteNavigatorScreen({ navigation }) {
   const insets = useSafeAreaInsets();
   const dispatch = useDispatch();
   const { user, driverProfile } = useAuth();
-  const driverId = driverProfile?.id || user?.id || user?._id;
+  const accountId = user?.id || user?._id;
+  const driverId = driverProfile?.id || driverProfile?._id || accountId;
   const { deliveries, completedDeliveries } = useSelector((state) => state.deliveries);
 
   const mapRef = useRef(null);
@@ -358,7 +360,8 @@ export default function RouteNavigatorScreen({ navigation }) {
     );
     const runId = createClientId();
     try {
-      await startRun(runId);
+      if (!accountId || !driverId) throw new Error('Sign in to start route tracking.');
+      await startRun(runId, driverOwnerKey(String(accountId), String(driverId)));
     } catch (error) {
       logger.warn('Route tracking did not start:', error?.message || error);
       setLocationError(error?.message || 'Background route tracking did not start.');
@@ -367,7 +370,7 @@ export default function RouteNavigatorScreen({ navigation }) {
       prefetchTodayStops(String(driverId), runId).catch(error => logger.warn('Stop prefetch failed:', error?.message || error));
     }
     await fetchDirections(driverPosition, [activeStop]);
-  }, [driverPosition, heading, activeStop, driverId, fetchDirections]);
+  }, [driverPosition, heading, activeStop, accountId, driverId, fetchDirections]);
 
   const endRoute = useCallback(() => {
     directionsRequestRef.current += 1;
