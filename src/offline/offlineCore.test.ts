@@ -1,0 +1,122 @@
+import { MemoryOfflineRepository } from './memoryRepository';
+import { backoffDelayMs, BACKOFF_BASE_MS, BACKOFF_CAP_MS, isRetryableSyncError } from './backoff';
+import { isRetryableError } from '../services/offlineSyncService';
+import { resolveFlag } from '../config/featureFlags';
+import { readSentryDsn } from '../config/sentry';
+import { createClientId, rfc4122v4 } from './uuid';
+import { migrateDatabase, MIGRATION_V1, type SqlDatabase } from './db';
+import type { OutboxItem } from './types';
+
+const item = (clientId: string, kind = 'note'): OutboxItem => ({
+  clientId,
+  kind,
+  resourceId: 'res',
+  payload: { hello: true },
+  status: 'pending',
+  attempts: 0,
+  nextAttemptAt: null,
+  lastError: null,
+  createdAt: '2026-01-01T00:00:00.000Z',
+});
+
+test('prune removes synced points older than the cutoff and keeps the unsynced trail', async () => {
+  const repo = new MemoryOfflineRepository();
+  const old = '2026-01-01T00:00:00.000Z';
+  await repo.insertGpsPoint({ clientId: 'old-synced', runId: 'r', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: old, synced: 1 });
+  await repo.insertGpsPoint({ clientId: 'old-local', runId: 'r', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: old, synced: 2 });
+  await repo.insertGpsPoint({ clientId: 'old-unsynced', runId: 'r', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: old, synced: 0 });
+  await repo.insertGpsPoint({ clientId: 'fresh', runId: 'r', lat: 1, lng: 1, accuracy: 5, speed: null, heading: null, recordedAt: '2026-06-01T00:00:00.000Z', synced: 1 });
+  expect(await repo.pruneSyncedGps('2026-05-01T00:00:00.000Z')).toBe(2);
+  expect((await repo.listUnsyncedGps()).map(row => row.clientId)).toEqual(['old-unsynced']);
+  expect((await repo.getLatestGpsPoint('r'))?.clientId).toBe('fresh');
+});
+
+test('memory repository dedupes outbox rows by client id', async () => {
+  const repo = new MemoryOfflineRepository();
+  const first = await repo.enqueueOutbox(item('same'));
+  const second = await repo.enqueueOutbox({ ...item('same'), payload: { hello: false } });
+  expect(first.created).toBe(true);
+  expect(second.created).toBe(false);
+  expect(second.item.payload).toEqual({ hello: true });
+  expect(await repo.listReadyOutbox('2026-01-02T00:00:00.000Z', 10)).toHaveLength(1);
+});
+
+test('legacy queue kinds stay out of the new sync batch', async () => {
+  const repo = new MemoryOfflineRepository();
+  await repo.enqueueOutbox(item('legacy', 'completeDelivery'));
+  await repo.enqueueOutbox(item('fresh', 'note'));
+  const ready = await repo.listReadyOutbox('2026-01-02T00:00:00.000Z', 10);
+  expect(ready.map(row => row.clientId)).toEqual(['fresh']);
+});
+
+test('backoff doubles from 5s and never passes 15 minutes', () => {
+  expect(backoffDelayMs(1, 1)).toBe(BACKOFF_BASE_MS);
+  expect(backoffDelayMs(1, 0)).toBe(BACKOFF_BASE_MS / 2);
+  expect(backoffDelayMs(2, 1)).toBe(BACKOFF_BASE_MS * 2);
+  expect(backoffDelayMs(3, 1)).toBe(BACKOFF_BASE_MS * 4);
+  expect(backoffDelayMs(20, 1)).toBe(BACKOFF_CAP_MS);
+  expect(backoffDelayMs(20, 0)).toBe(BACKOFF_CAP_MS / 2);
+  expect(backoffDelayMs(8, 0.25)).toBeLessThanOrEqual(BACKOFF_CAP_MS);
+});
+
+test('retry classification matches the existing offline queue', () => {
+  const samples = [
+    undefined,
+    {},
+    { status: 408 },
+    { status: 429 },
+    { response: { status: 500 } },
+    { response: { status: 422 } },
+    { status: 401 },
+    { retryable: false, status: 503 },
+  ];
+  for (const sample of samples) {
+    expect(isRetryableSyncError(sample)).toBe(isRetryableError(sample));
+  }
+});
+
+test('feature flag defaults on in dev and off in release unless set', () => {
+  expect(resolveFlag(undefined, true, true)).toBe(true);
+  expect(resolveFlag(undefined, false, true)).toBe(false);
+  expect(resolveFlag('false', true, true)).toBe(false);
+  expect(resolveFlag('true', false, true)).toBe(true);
+});
+
+test('sentry dsn comes from env or extra and trims empty values', () => {
+  expect(readSentryDsn({})).toBe('');
+  expect(readSentryDsn({ EXPO_PUBLIC_SENTRY_DSN: '  https://example.ingest.sentry.io/1  ' })).toBe('https://example.ingest.sentry.io/1');
+});
+
+test('client ids are uuid v4 from expo-crypto or the fallback helper', () => {
+  expect(createClientId(() => 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')).toBe('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee');
+  const fallback = rfc4122v4(new Uint8Array(16).fill(7));
+  expect(fallback).toBe('07070707-0707-4707-8707-070707070707');
+  expect(createClientId()).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+});
+
+test('sqlite migration enables wal and creates the offline tables once', async () => {
+  const execs: string[] = [];
+  let version = 0;
+  const db: SqlDatabase = {
+    async execAsync(sql) {
+      execs.push(sql);
+      const match = /PRAGMA user_version = (\d+)/.exec(sql);
+      if (match) version = Number(match[1]);
+    },
+    async runAsync() { return { changes: 0 }; },
+    async getAllAsync() { return []; },
+    async getFirstAsync(sql) {
+      return sql.includes('user_version') ? { user_version: version } as never : null;
+    },
+    async withTransactionAsync(task) { await task(); },
+  };
+  await migrateDatabase(db);
+  await migrateDatabase(db);
+  expect(execs.some(sql => sql.includes('journal_mode = WAL'))).toBe(true);
+  expect(execs.filter(sql => sql === MIGRATION_V1)).toHaveLength(1);
+  expect(MIGRATION_V1).toContain('CREATE TABLE IF NOT EXISTS gps_points');
+  expect(MIGRATION_V1).toContain('CREATE TABLE IF NOT EXISTS outbox');
+  expect(MIGRATION_V1).toContain('CREATE TABLE IF NOT EXISTS run_stops');
+  expect(MIGRATION_V1).toContain('CREATE TABLE IF NOT EXISTS photos');
+  expect(version).toBe(1);
+});

@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { View, Text, Modal, TouchableOpacity, FlatList } from 'react-native';
+import { View, Text, Modal, TouchableOpacity, FlatList, Platform } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useDispatch, useSelector } from 'react-redux';
 import { Ionicons } from '@expo/vector-icons';
@@ -62,6 +62,10 @@ const NotificationsModal = ({ visible, onClose }) => {
         <FlatList
           data={items}
           keyExtractor={(item) => item.id}
+          initialNumToRender={8}
+          maxToRenderPerBatch={8}
+          windowSize={5}
+          removeClippedSubviews={Platform.OS === 'android'}
           contentContainerStyle={{ padding: 20, paddingTop: 8, flexGrow: 1 }}
           ListEmptyComponent={
             <View className="flex-1 items-center justify-center py-24">

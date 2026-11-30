@@ -15,12 +15,18 @@ const locked = operation => {
   storageLock = result.catch(() => {});
   return result;
 };
-const readQueue = async key => {
+let queueStorage = null;
+const readAsyncQueue = async key => {
   const raw = await AsyncStorage.getItem(key);
-  const queue = raw ? JSON.parse(raw) : [];
+  return raw ? JSON.parse(raw) : [];
+};
+const readQueue = async key => {
+  const queue = queueStorage ? await queueStorage.read(key) : await readAsyncQueue(key);
   if (!Array.isArray(queue)) throw new Error('Invalid offline queue. Saved actions have not been overwritten.');
   return queue;
 };
+const writeQueue = (key, queue) => queueStorage ? queueStorage.write(key, queue) : AsyncStorage.setItem(key, JSON.stringify(queue));
+const removeQueue = key => queueStorage ? queueStorage.remove(key) : AsyncStorage.removeItem(key);
 export const isRetryableError = error => {
   if (error?.retryable === false) return false;
   const status = error?.response?.status || error?.status;
@@ -51,12 +57,12 @@ export const offlineSyncService = {
       if (existing?.status === 'syncing' && JSON.stringify(existing.data) === JSON.stringify(normalized)) return existing;
       if (existing && existing.status !== 'syncing') {
         Object.assign(existing, { data: normalized, status: 'pending', error: null, retryable: true });
-        await AsyncStorage.setItem(key, JSON.stringify(queue));
+        await writeQueue(key, queue);
         return existing;
       }
       const item = { id: `${resourceId}_${action}_${Date.now()}_${++sequence}`, deliveryId: resourceId, action, data: normalized, timestamp: new Date().toISOString(), status: 'pending', retries: 0 };
       queue.push(item);
-      await AsyncStorage.setItem(key, JSON.stringify(queue));
+      await writeQueue(key, queue);
       return item;
     });
   },
@@ -101,7 +107,7 @@ export const offlineSyncService = {
             const queue = await readQueue(key);
             const saved = queue.find(i => i.id === item.id);
             if (saved) saved.data.photoUrl = photoUrl;
-            await AsyncStorage.setItem(key, JSON.stringify(queue));
+            await writeQueue(key, queue);
           });
           const payload = {
             status: 'delivered',
@@ -137,7 +143,7 @@ export const offlineSyncService = {
       if (incrementRetry) item.retries = (item.retries || 0) + 1;
       if (retryable !== undefined) item.retryable = retryable;
       item.lastAttempt = new Date().toISOString();
-      await AsyncStorage.setItem(key, JSON.stringify(queue));
+      await writeQueue(key, queue);
     });
   },
   async getSyncStatus(deliveryId) {
@@ -147,10 +153,22 @@ export const offlineSyncService = {
   },
   async clearSyncedItems() {
     const key = keyForAccount();
-    return locked(async () => AsyncStorage.setItem(key, JSON.stringify((await readQueue(key)).filter(item => item.status !== 'synced'))));
+    return locked(async () => writeQueue(key, (await readQueue(key)).filter(item => item.status !== 'synced')));
   },
   async clearAll() {
     const key = keyForAccount();
-    return locked(() => AsyncStorage.removeItem(key));
+    return locked(() => removeQueue(key));
+  },
+  getAccount: () => account,
+  // Optional SQLite outbox. Copies each AsyncStorage queue once, then switches.
+  // A failed copy leaves the AsyncStorage queue in place and keeps this adapter off.
+  async adoptStorageAdapter(adapter) {
+    if (!adapter) return locked(async () => { queueStorage = null; return { migratedKeys: [] }; });
+    return locked(async () => {
+      const { migrateAsyncQueuesInto } = require('../offline/migrateAsyncQueue');
+      const result = await migrateAsyncQueuesInto({ adapter, asyncStorage: AsyncStorage });
+      queueStorage = adapter;
+      return result;
+    });
   },
 };

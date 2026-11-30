@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { View, Text, TouchableOpacity, FlatList, ActivityIndicator, StyleSheet } from 'react-native';
+import { View, Text, TouchableOpacity, FlatList, ActivityIndicator, StyleSheet, Platform } from 'react-native';
 import MapView, { Marker, Polyline, PROVIDER_GOOGLE } from 'react-native-maps';
 import * as Location from 'expo-location';
 import { useFocusEffect, useIsFocused } from '@react-navigation/native';
@@ -18,8 +18,11 @@ import {
   formatDistance,
   formatMinutes
 } from '../utils/routeProgress';
+import { startRun, endRun } from '../location/runTracking';
+import { prefetchTodayStops } from '../offline/prefetch';
+import { createClientId } from '../offline/uuid';
 
-const GPS_WATCH_OPTIONS = { accuracy: Location.Accuracy.Balanced, timeInterval: 4000, distanceInterval: 15 };
+const GPS_WATCH_OPTIONS = { accuracy: Location.Accuracy.Balanced, timeInterval: 5000, distanceInterval: 25 };
 
 const isCollectionItem = (d) =>
   d.type === 'Collection' || (d.type === 'Task' && d.taskType === 'Bag Collection');
@@ -353,8 +356,18 @@ export default function RouteNavigatorScreen({ navigation }) {
       { center: driverPosition, heading, pitch: 60, zoom: 17 },
       { duration: 450 }
     );
+    const runId = createClientId();
+    try {
+      await startRun(runId);
+    } catch (error) {
+      logger.warn('Route tracking did not start:', error?.message || error);
+      setLocationError(error?.message || 'Background route tracking did not start.');
+    }
+    if (driverId) {
+      prefetchTodayStops(String(driverId), runId).catch(error => logger.warn('Stop prefetch failed:', error?.message || error));
+    }
     await fetchDirections(driverPosition, [activeStop]);
-  }, [driverPosition, heading, activeStop, fetchDirections]);
+  }, [driverPosition, heading, activeStop, driverId, fetchDirections]);
 
   const endRoute = useCallback(() => {
     directionsRequestRef.current += 1;
@@ -362,6 +375,7 @@ export default function RouteNavigatorScreen({ navigation }) {
     setPhase('idle');
     setDirections(null);
     setDirectionsError(null);
+    endRun().catch(error => logger.warn('Route tracking did not stop:', error?.message || error));
   }, []);
 
   const handleArrive = useCallback(() => {
@@ -403,6 +417,7 @@ export default function RouteNavigatorScreen({ navigation }) {
       setDirectionsLoading(false);
       setPhase('done');
       setDirections(null);
+      endRun().catch(error => logger.warn('Route tracking did not stop:', error?.message || error));
       return;
     }
 
@@ -652,6 +667,7 @@ export default function RouteNavigatorScreen({ navigation }) {
             <FlatList horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 12 }}
               data={stops} keyExtractor={(s) => String(s.delivery._id)}
               initialNumToRender={4} maxToRenderPerBatch={4} windowSize={3}
+              removeClippedSubviews={Platform.OS === 'android'}
               renderItem={({ item: s }) => (
                 <View key={s.delivery._id} style={styles.mini}>
                   <Text style={styles.miniTitle} numberOfLines={1}>
@@ -684,6 +700,7 @@ export default function RouteNavigatorScreen({ navigation }) {
             <Text style={styles.kicker}>
               NEXT STOP · {activeStop.stopNumber} OF {stops.length}
             </Text>
+            {!!locationError && <Text style={styles.locationErrorText}>{locationError}</Text>}
             <View style={styles.stopRow}>
               <View style={styles.stopNum}>
                 <Text style={styles.stopNumText}>{activeStop.stopNumber}</Text>
