@@ -144,6 +144,25 @@ test('return bags: manual entry deduplicates and calls return API', async () => 
   fireEvent.press(screen.getByText('Done - Return 1 Bag'));
   await waitFor(() => expect(bagService.returnBag).toHaveBeenCalledWith('BAG-0042', '', null, { eventId: expect.any(String), acquisition: { method: 'manual' } }));
 });
+test('return bags: a QR held in view adds one bag silently and scanning can continue', () => {
+  jest.useFakeTimers().setSystemTime(new Date(today));
+  setup(<BagReturnScreen />);
+  fireEvent.press(screen.getByText('Scan Bag QR Code'));
+  const scan = data => fireEvent(screen.UNSAFE_getByType('CameraView'), 'barcodeScanned', { type: 'qr', data });
+
+  scan('BAG_0042');
+  for (const read of ['BAG_0042', 'BAG-0042', 'BAG_0042']) {
+    act(() => jest.advanceTimersByTime(1000));
+    scan(read);
+  }
+  expect(Alert.alert).not.toHaveBeenCalled();
+  act(() => jest.advanceTimersByTime(1000));
+  scan('BAG_0043');
+  fireEvent.press(screen.getByText('Done Scanning'));
+  expect(screen.getByText('Bags to collect (2)')).toBeTruthy();
+  expect(screen.getAllByText('BAG-0042')).toHaveLength(1);
+  expect(screen.getAllByText('BAG-0043')).toHaveLength(1);
+});
 test('scanner confirms scan without claiming completion', () => {
   jest.useFakeTimers();
   const n = nav();
