@@ -164,6 +164,7 @@ describe('API services and offline operations', () => {
     expect(api.get).toHaveBeenLastCalledWith('/deliveries', { params: { driverId: 'driver', dateFrom: '2026-10-12T20:00:00.000Z', dateTo: '2026-10-14T19:59:59.999Z', limit: 5000 } });
   });
   test('fetch normalizes delivery state into Redux', async () => {
+      await sync.configureAccount('driver');
     api.get.mockResolvedValue({ data: { data: { deliveries: [{ _id: 'a', status: 'assigned' }] } } });
     const s = store();
     await s.dispatch(fetchDriverDeliveries('driver')).unwrap();

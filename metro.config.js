@@ -5,6 +5,6 @@ const { getSentryExpoConfig } = require('@sentry/react-native/metro');
 // back to real source lines.
 const config = getSentryExpoConfig(__dirname);
 // Keep local staging builds within the memory available on the test workstation.
-if (process.env.APP_ENV === 'staging') config.maxWorkers = 2;
+if (process.env.APP_ENV === 'staging') config.maxWorkers = 1;
 
 module.exports = config;

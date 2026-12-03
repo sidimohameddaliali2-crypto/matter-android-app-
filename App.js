@@ -14,6 +14,7 @@ import { useFonts } from 'expo-font';
 import { Ionicons } from '@expo/vector-icons';
 import store from './src/store';
 import { IS_STAGING_BUILD } from './src/services/buildEnvironment';
+import useOfflineRecovery from './src/hooks/useOfflineRecovery';
 
 // Live crash/error reporting for real driver devices — lets us see JS
 // errors and native crashes from the field (stack trace, screen, device,
@@ -29,6 +30,7 @@ if (!IS_STAGING_BUILD) Sentry.init({
 // which the root App component itself is not (App returns the Provider
 // element, it isn't rendered inside one).
 const AppContent = () => {
+  useOfflineRecovery();
   const checkColdStartNotification = usePushNotificationDeepLink();
 
   return (

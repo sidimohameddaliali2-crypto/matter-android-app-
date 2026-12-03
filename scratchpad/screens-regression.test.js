@@ -24,7 +24,10 @@ import { offlineSyncService } from '../src/services/offlineSyncService';
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Ionicons' }));
 jest.mock('@react-navigation/native', () => ({ useIsFocused: () => mockFocused, useFocusEffect: callback => require('react').useEffect(callback, []) }));
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }));
-jest.mock('../src/contexts/AuthContext', () => ({ useAuth: () => ({ user: { id: 'driver' }, driverProfile: { id: 'driver' }, login: mockLogin }) }));
+jest.mock('../src/contexts/AuthContext', () => ({ useAuth: () => {
+  const id = require('../src/services/offlineSyncService').offlineSyncService.getAccountId() || 'driver';
+  return { user: { id }, driverProfile: { id }, login: mockLogin };
+} }));
 jest.mock('../src/services/driverService', () => ({ driverService: { getTodayDeliveries: jest.fn() } }));
 jest.mock('../src/services/deliveryService', () => ({ deliveryService: { getDelivery: jest.fn(), uploadPhoto: jest.fn(), completeDelivery: jest.fn(), updateDeliveryStatus: jest.fn() } }));
 jest.mock('../src/services/bagService', () => ({ bagService: { returnBag: jest.fn(), pendingHandovers: jest.fn(), acceptHandover: jest.fn() } }));
@@ -62,7 +65,7 @@ function setup(component, data = [delivery]) {
 beforeEach(async () => {
   mockFocused = true;
   jest.clearAllMocks();
-  await offlineSyncService.configureAccount(null);
+  await offlineSyncService.configureAccount('driver');
   await AsyncStorage.clear();
   driverService.getTodayDeliveries.mockResolvedValue([delivery]);
   deliveryService.getDelivery.mockResolvedValue(delivery);
@@ -250,7 +253,7 @@ test('failed list fetch still attempts saved delivery replay', async () => {
 test('rejected failed-stop report does not show a success confirmation', async () => {
   deliveryService.updateDeliveryStatus.mockRejectedValue({ response: { status: 400, data: { message: 'Report rejected' } } });
   setup(<DeliveryDetailsScreen navigation={nav()} route={{ params: { deliveryId: 'a', delivery } }} />);
-  fireEvent.press(screen.getByText("Can't deliver? Report an issue"));
+  fireEvent.press(await screen.findByText("Can't deliver? Report an issue"));
   fireEvent.press(screen.getByText('Wrong location'));
   fireEvent.press(screen.getByText('Report failed stop'));
   await waitFor(() => expect(Alert.alert).toHaveBeenCalledWith('Report not saved', 'Report rejected'));

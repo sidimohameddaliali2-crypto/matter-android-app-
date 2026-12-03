@@ -8,6 +8,7 @@ import { fetchDriverDeliveries } from '../store/deliveriesSlice';
 import { isAvailableDeliveryDay } from '../utils/uaeTime';
 import logger from '../utils/logger';
 import PendingHandovers from '../components/PendingHandovers';
+import DeliveryDataNotice from '../components/DeliveryDataNotice';
 import MatterLogo from '../components/MatterLogo';
 import NotificationsModal from '../components/NotificationsModal';
 import { colors } from '../theme/matterTheme';
@@ -129,6 +130,7 @@ const DashboardScreen = ({ navigation }) => {
       contentContainerStyle={[styles.screenContent, { paddingTop: insets.top + 16 }]}
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.lime} />}
     >
+      <DeliveryDataNotice />
       <View style={styles.header}>
         <MatterLogo size={20} />
         <TouchableOpacity

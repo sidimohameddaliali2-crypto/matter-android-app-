@@ -20,6 +20,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { notificationService } from '../services/notificationService';
 import { isAvailableDeliveryDay } from '../utils/uaeTime';
 import { colors } from '../theme/matterTheme';
+import DeliveryDataNotice from '../components/DeliveryDataNotice';
 
 const STATUS_TABS = [
   { key: 'pending', label: 'Pending', color: colors.blue },
@@ -325,6 +326,7 @@ const DeliveriesScreen = ({ navigation, route }) => {
           />
         </View>
 
+        <DeliveryDataNotice />
         {/* Filter pills */}
         <View style={styles.tabBar}>
           {STATUS_TABS.map((tab) => {

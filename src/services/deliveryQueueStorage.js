@@ -7,6 +7,9 @@ export const keyForAccount = () => account ? `delivery_sync_queue:${account}` : 
 // Accepted JPEGs can transfer from a draft to this queue. Keep changes to
 // their ownership under the same lock as queue writes and account cleanup.
 let storageLock = Promise.resolve();
+const additions = new Set();
+export const onQueueAdded = listener => { additions.add(listener); return () => additions.delete(listener); };
+export const notifyQueueAdded = () => { for (const listener of additions) { try { listener(); } catch { /* Queue already committed. */ } } };
 export function locked(operation) {
   const result = storageLock.then(operation);
   storageLock = result.catch(() => {});

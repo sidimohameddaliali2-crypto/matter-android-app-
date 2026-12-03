@@ -7,6 +7,8 @@ import RouteNavigatorScreen from '../src/screens/RouteNavigatorScreen';
 import deliveriesReducer, { fetchDriverDeliveries } from '../src/store/deliveriesSlice';
 import { driverService } from '../src/services/driverService';
 import realRoute from '../src/screens/__fixtures__/realRouteDirections.json';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { offlineSyncService } from '../src/services/offlineSyncService';
 
 let mockFocused = true;
 let mockWatchRemove;
@@ -36,8 +38,10 @@ function setup(data = [delivery]) {
   const tree = () => <Provider store={store}><RouteNavigatorScreen navigation={navigation} /></Provider>;
   return { ...render(tree()), tree, store };
 }
-beforeEach(() => {
+beforeEach(async () => {
   jest.clearAllMocks();
+  await AsyncStorage.clear();
+  await offlineSyncService.configureAccount('driver');
   mockFocused = true;
   mockWatchRemove = jest.fn();
   driverService.getTodayDeliveries.mockResolvedValue([delivery]);

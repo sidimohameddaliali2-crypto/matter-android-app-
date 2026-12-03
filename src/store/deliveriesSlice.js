@@ -6,6 +6,8 @@ import { bagReviewResponse } from '../utils/bagId';
 import { bagService } from '../services/bagService';
 import { offlineSyncService, isRetryableError } from '../services/offlineSyncService';
 import { parseDeliveryResponse, attachDisplayStatus } from '../services/deliveryParser';
+import { readDeliverySnapshot, saveDeliverySnapshot } from '../services/deliverySnapshotStorage';
+import { isDefinitelyOffline } from '../services/networkStatus';
 
 const saveForRetry = async (error, deliveryId, action, data, rejectWithValue, session) => {
   if (session !== offlineSyncService.getSessionGeneration()) return rejectWithValue('Session changed. Please try again.');
@@ -25,6 +27,10 @@ const setLocalStatus = (state, id, status) => {
 };
 const applyQueue = (state, queue) => {
   for (const item of queue) {
+    if (item.status === 'collection_closed' && item.confirmedCollectionStatus) {
+      setLocalStatus(state, item.deliveryId, item.confirmedCollectionStatus);
+      continue;
+    }
     if (item.data?.proof?.type === 'bag_collection' && item.status !== 'synced') continue;
     if (item.collectionOpen || (item.retryable === false && item.status !== 'synced')) continue;
     if (item.action === 'completeDelivery' || item.action === 'completeDeliveryWithPhoto') setLocalStatus(state, item.deliveryId, 'delivered');
@@ -34,16 +40,42 @@ const applyQueue = (state, queue) => {
 // Async thunks
 export const fetchDriverDeliveries = createAsyncThunk(
   'deliveries/fetchDriverDeliveries',
-  async (driverId, { rejectWithValue }) => {
+  async (driverId, { rejectWithValue, dispatch, requestId, getState }) => {
+    const session = offlineSyncService.getSessionGeneration();
+    const current = () => session === offlineSyncService.getSessionGeneration() &&
+      String(driverId) === offlineSyncService.getAccountId();
+    if (!current()) return rejectWithValue('Session changed. Please refresh.');
+    let cached, cacheWarning = null;
+    const viewOf = async (snapshot, dataSource, warning = null) => {
+      const queue = await offlineSyncService.getSyncQueue();
+      if (!current()) throw new Error('Session changed. Please refresh.');
+      const view = { deliveries: snapshot.deliveries.map(attachDisplayStatus), allDeliveries: [], history: [] };
+      applyQueue(view, dataSource === 'saved' ? queue : queue.filter(item => item.status !== 'synced'));
+      return { deliveries: view.deliveries, meta: snapshot.meta, queue, dataSource, savedAt: snapshot.savedAt, cacheWarning: warning };
+    };
     try {
-      const response = await driverService.getTodayDeliveries(driverId);
+      try {
+        cached = await readDeliverySnapshot(driverId, session);
+        if (cached) dispatch({ type: 'deliveries/snapshotHydrated', payload: { ...await viewOf(cached, 'saved'), requestId } });
+      } catch { cacheWarning = 'Could not read the saved route. Connect to reload it.'; }
+      if (!current()) throw new Error('Session changed. Please refresh.');
+      let response;
+      try {
+        if (isDefinitelyOffline()) throw new Error('Offline');
+        response = await driverService.getTodayDeliveries(driverId);
+      } catch (error) {
+        if (current() && cached && isRetryableError(error)) return await viewOf(cached, 'saved', cacheWarning);
+        throw error;
+      }
+      if (!current()) throw new Error('Session changed. Please refresh.');
       const { deliveries: rawDeliveries, meta } = parseDeliveryResponse(response);
       const deliveriesArray = Array.isArray(rawDeliveries) ? rawDeliveries : [];
       const deliveries = deliveriesArray.map(attachDisplayStatus);
-      const queue = await offlineSyncService.getSyncQueue();
-      const view = { deliveries, allDeliveries: [], history: [] };
-      applyQueue(view, queue.filter(item => item.status !== 'synced'));
-      return { deliveries: view.deliveries, meta, queue };
+      let snapshot = { deliveries, meta, savedAt: null };
+      if (getState().deliveries.requests?.fetchDriverDeliveries !== requestId) throw new Error('A newer route request superseded this response.');
+      try { snapshot = await saveDeliverySnapshot(driverId, deliveries, meta, session, cached ? cached.revision || 0 : undefined); cacheWarning = null; }
+      catch { cacheWarning = 'Latest stops could not be saved on this phone. Offline access may be incomplete.'; }
+      return await viewOf(snapshot, snapshot.superseded ? 'saved' : 'live', cacheWarning);
     } catch (error) {
       return rejectWithValue(error.response?.data?.message || 'Failed to load deliveries');
     }
@@ -165,6 +197,9 @@ const deliveriesSlice = createSlice({
     meta: null,
     loading: false,
     error: null,
+    dataSource: 'none',
+    savedAt: null,
+    cacheWarning: null,
     showTodayOnly: true,
     completedDeliveries: [],
     syncQueue: [],
@@ -173,6 +208,11 @@ const deliveriesSlice = createSlice({
     requests: {},
   },
   reducers: {
+    snapshotHydrated: (state, action) => {
+      if (state.requests?.fetchDriverDeliveries !== action.payload.requestId) return;
+      Object.assign(state, { deliveries: action.payload.deliveries, meta: action.payload.meta,
+        syncQueue: action.payload.queue, dataSource: 'saved', savedAt: action.payload.savedAt, cacheWarning: action.payload.cacheWarning });
+    },
     toggleShowTodayOnly: (state) => {
       state.showTodayOnly = !state.showTodayOnly;
     },
@@ -221,11 +261,15 @@ const deliveriesSlice = createSlice({
         state.deliveries = action.payload.deliveries;
         state.meta = action.payload.meta;
         if (action.payload.queue) state.syncQueue = action.payload.queue;
+        state.dataSource = action.payload.dataSource || 'live';
+        state.savedAt = action.payload.savedAt || null;
+        state.cacheWarning = action.payload.cacheWarning || null;
       })
       .addCase(fetchDriverDeliveries.rejected, (state, action) => {
         if (action.meta.requestId && state.requests?.fetchDriverDeliveries !== action.meta.requestId) return;
         state.loading = false;
         state.error = action.payload;
+        if (!state.deliveries.length) state.dataSource = 'unavailable';
       })
       // Fetch all deliveries
       .addCase(fetchAllDeliveries.pending, (state, action) => {

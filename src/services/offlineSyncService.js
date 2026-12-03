@@ -2,8 +2,9 @@
 import api from './api';
 import { deliveryService } from './deliveryService';
 import { completionRequestForServer } from './cameraProof';
-import { account, generation, configureAccount, keyForAccount, locked, readQueue } from './deliveryQueueStorage';
+import { account, generation, configureAccount, keyForAccount, locked, readQueue, notifyQueueAdded } from './deliveryQueueStorage';
 import { releaseSyncedPhotos } from './photoStorage';
+import { persistSyncedDeliveryStatuses } from './deliverySnapshotStorage';
 import { isBagCollectionStop } from './deliveryParser';
 import { toBagResourceId, bagReviewResponse, hasBagExceptions } from '../utils/bagId';
 
@@ -51,12 +52,14 @@ export const offlineSyncService = {
       if (existing && existing.status !== 'syncing') {
         Object.assign(existing, { data: normalized, status: 'pending', error: null, retryable: true });
         await AsyncStorage.setItem(key, JSON.stringify(queue));
+        notifyQueueAdded();
         return existing;
       }
       const item = { id: `${resourceId}_${action}_${Date.now()}_${++sequence}`, deliveryId: resourceId, action, data: normalized, timestamp: new Date().toISOString(), status: 'pending', retries: 0,
         ...(reviewReceipt && collectionReview(reviewReceipt)) };
       queue.push(item);
       await AsyncStorage.setItem(key, JSON.stringify(queue));
+      notifyQueueAdded();
       return item;
     });
   },
@@ -191,6 +194,7 @@ export const offlineSyncService = {
     const owner = account;
     return locked(async () => {
       const queue = await readQueue(key);
+      if (owner) await persistSyncedDeliveryStatuses(queue, owner);
       if (owner) await releaseSyncedPhotos(queue, owner);
       await AsyncStorage.setItem(key, JSON.stringify(queue.filter(item => item.status !== 'synced')));
     });
