@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import api from './api';
 import logger from '../utils/logger';
+import { IS_STAGING_BUILD, STAGING_API } from './buildEnvironment';
 
 const getPhotoAsset = (photoInput) => {
   if (!photoInput) {
@@ -109,9 +110,10 @@ export const deliveryService = {
     formData.append('image', photoAsset);
 
     const token = sessionToken === undefined ? await AsyncStorage.getItem('token') : sessionToken;
-    const uploadUrl = `${api.defaults.baseURL}/upload/delivery-photo`;
+    const uploadUrl = `${IS_STAGING_BUILD ? STAGING_API : api.defaults.baseURL}/upload/delivery-photo`;
     const response = await fetch(uploadUrl, {
       method: 'POST',
+      ...(IS_STAGING_BUILD ? { redirect: 'error' } : {}),
       headers: {
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         Accept: 'application/json',
@@ -135,6 +137,9 @@ export const deliveryService = {
     const photoUrl = payload?.url || payload?.data?.url || payload?.data?.photoUrl;
     if (typeof photoUrl !== 'string' || !photoUrl.trim()) {
       throw Object.assign(new Error('Photo upload returned no image URL. Please try again.'), { retryable: false });
+    }
+    if (IS_STAGING_BUILD && !photoUrl.startsWith('https://staging.matterapp.online/uploads/')) {
+      throw Object.assign(new Error('Staging upload returned an unexpected photo host.'), { retryable: false });
     }
     return photoUrl;
   },

@@ -4,6 +4,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useAuth } from '../contexts/AuthContext';
 import MatterLogo from '../components/MatterLogo';
 import { colors } from '../theme/matterTheme';
+import { IS_STAGING_BUILD, BUILD_LABEL } from '../services/buildEnvironment';
 
 const LoginScreen = () => {
   const [email, setEmail] = useState('');
@@ -39,6 +40,11 @@ const LoginScreen = () => {
         <View className="items-center mb-9">
           <MatterLogo size={46} />
           <Text className="mt-2 text-sm text-matterMuted tracking-[2px] uppercase">Driver Portal</Text>
+          {IS_STAGING_BUILD && <>
+            <Text style={{ color: '#d6ff5b', marginTop: 12, fontWeight: '700' }}>STAGING TEST BUILD</Text>
+            <Text style={{ color: '#a8ccf5', marginTop: 4, fontSize: 11 }}>{BUILD_LABEL}</Text>
+            <Text style={{ color: '#a8ccf5', marginTop: 4, fontSize: 11 }}>staging.matterapp.online</Text>
+          </>}
         </View>
 
         <View className="w-full">

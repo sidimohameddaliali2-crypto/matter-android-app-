@@ -11,6 +11,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { driverService } from '../services/driverService';
 import { colors } from '../theme/matterTheme';
 import logger from '../utils/logger';
+import { IS_STAGING_BUILD } from '../services/buildEnvironment';
 import {
   distanceMeters,
   bearing,
@@ -569,7 +570,9 @@ export default function RouteNavigatorScreen({ navigation }) {
       <View style={styles.mapWrap}>
         {/* Reuse the SDK view: repeated recreation retained memory in the
             Android device stress test. Remove overlays and location on blur. */}
-        <MapView
+        {IS_STAGING_BUILD ? <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+          <Text style={{ color: colors.muted, textAlign: 'center' }}>Maps are disabled in this staging test build. Use the delivery list to test the assigned stops.</Text>
+        </View> : <MapView
           ref={mapRef}
           style={StyleSheet.absoluteFill}
           provider={PROVIDER_GOOGLE}
@@ -596,7 +599,7 @@ export default function RouteNavigatorScreen({ navigation }) {
           {isFocused && directions?.polyline?.length > 0 && (
             <Polyline coordinates={directions.polyline} strokeColor={colors.blue} strokeWidth={5} />
           )}
-        </MapView>
+        </MapView>}
 
         {phase === 'driving' && progress?.step && (
           <View style={styles.banner}>

@@ -4,6 +4,16 @@
     "appVersionSource": "remote"
   },
   "build": {
+    "staging": {
+      "distribution": "internal",
+      "android": { "buildType": "apk" },
+      "env": {
+        "APP_ENV": "staging",
+        "EXPO_PUBLIC_APP_ENV": "staging",
+        "EXPO_PUBLIC_API_URL": "https://staging.matterapp.online/api",
+        "SENTRY_DISABLE_AUTO_UPLOAD": "true"
+      }
+    },
     "development": {
       "developmentClient": true,
       "distribution": "internal"

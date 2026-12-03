@@ -3,6 +3,7 @@ import * as Device from 'expo-device';
 import Constants from 'expo-constants';
 import { Platform } from 'react-native';
 import logger from '../utils/logger';
+import { IS_STAGING_BUILD } from './buildEnvironment';
 
 // Configure how notifications are presented while the app is in the foreground
 Notifications.setNotificationHandler({
@@ -46,6 +47,7 @@ export const notificationService = {
    * push registration failure must not block authentication.
    */
   async getExpoPushTokenAsync() {
+    if (IS_STAGING_BUILD) return null;
     try {
       if (!Device.isDevice) {
         logger.log('📵 notificationService: skipping push token — not a physical device');

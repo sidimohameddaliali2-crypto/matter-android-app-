@@ -2,9 +2,10 @@ import axios from 'axios';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Constants from 'expo-constants';
 import logger from '../utils/logger';
+import { IS_STAGING_BUILD, STAGING_API, assertStagingRequest } from './buildEnvironment';
 
 const DEFAULT_API_BASE_URL = 'https://matterapp.online/api';
-const API_BASE_URL =
+const API_BASE_URL = IS_STAGING_BUILD ? STAGING_API :
   process.env.EXPO_PUBLIC_API_URL ||
   Constants?.expoConfig?.extra?.apiUrl ||
   DEFAULT_API_BASE_URL;
@@ -24,6 +25,7 @@ export const registerUnauthorizedHandler = (handler) => {
 // Request interceptor to add auth token
 api.interceptors.request.use(
   async (config) => {
+    if (IS_STAGING_BUILD) assertStagingRequest(config);
     try {
       const token = await AsyncStorage.getItem('token');
       config.sessionToken = config.headers.Authorization?.replace(/^Bearer /, '') || token;

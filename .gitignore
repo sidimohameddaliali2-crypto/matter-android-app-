@@ -6,6 +6,9 @@ node_modules
 # Local Sentry API credentials
 .sentryclirc
 .env.sentry*
+*.log
+*.apk
+/artifacts/
 
 *.md
 
