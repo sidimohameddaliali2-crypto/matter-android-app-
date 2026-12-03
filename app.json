@@ -2,6 +2,7 @@
   "expo": {
     "name": "Delivery Driver",
     "slug": "delivery-driver",
+    "owner": "sidi2828248",
     "version": "1.0.5",
     "newArchEnabled": false,
     "orientation": "portrait",
