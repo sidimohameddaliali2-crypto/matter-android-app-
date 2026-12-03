@@ -2,6 +2,15 @@ node_modules/
 .expo/
 /android/
 /ios/
+/artifacts/
+*.log
+*.apk
+*.aab
+.env*
+credentials.json
+*.jks
+*.keystore
+*.p12
 
 # Local Sentry API credentials
 .sentryclirc
