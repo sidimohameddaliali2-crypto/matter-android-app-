@@ -6,12 +6,12 @@ import { Ionicons } from '@expo/vector-icons';
 import Svg, { Path, Circle, Rect, Text as SvgText } from 'react-native-svg';
 import * as Clipboard from 'expo-clipboard';
 import * as Location from 'expo-location';
-import { useDispatch } from 'react-redux';
+import { useDispatch, useSelector } from 'react-redux';
 import { deliveryService } from '../services/deliveryService';
 import { offlineSyncService, isRetryableError } from '../services/offlineSyncService';
 import { completeDelivery, updateDeliveryStatus, recordQueuedAction } from '../store/deliveriesSlice';
-import { attachDisplayStatus } from '../services/deliveryParser';
-import { isBagCode } from '../utils/bagId';
+import { attachDisplayStatus, isBagCollectionStop } from '../services/deliveryParser';
+import { isBagCode, hasBagExceptions } from '../utils/bagId';
 import logger from '../utils/logger';
 import { colors } from '../theme/matterTheme';
 
@@ -118,7 +118,12 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   const initialDelivery = route?.params?.delivery || null;
   const deliveryId = route?.params?.deliveryId || initialDelivery?._id;
   const [delivery, setDelivery] = useState(initialDelivery);
-  const [deliveryPhoto, setDeliveryPhoto] = useState(initialDelivery?.deliveryPhoto || null);
+  const [cameraPhoto, setCameraPhoto] = useState(null);
+  const review = useSelector(state => state.deliveries.syncQueue.slice().reverse()
+    .find(item => item.deliveryId === deliveryId && item.status === 'needs_review'));
+  const displayedDelivery = (delivery?._id || delivery?.id) === deliveryId ? delivery : initialDelivery;
+  const deliveryPhoto = (cameraPhoto && cameraPhoto.deliveryId === deliveryId && cameraPhoto.photo) ||
+    review?.data.photoUrl || review?.data.photo || displayedDelivery?.proof?.images?.[0] || displayedDelivery?.deliveryPhoto || null;
   const [loading, setLoading] = useState(!initialDelivery);
   const [submitting, setSubmitting] = useState(false);
   const [step, setStep] = useState('details'); // details | fail | done
@@ -141,7 +146,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
     // then B's (once the fetch below resolves) on the "Delivered ✓" screen,
     // making a delivery that was never touched look already completed.
     setDelivery(initialDelivery);
-    setDeliveryPhoto(initialDelivery?.deliveryPhoto || null);
+    setCameraPhoto(null);
     setStep('details');
     setDoneMode('delivered');
     setFailReason(null);
@@ -182,13 +187,6 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
           // would silently reintroduce cross-delivery staleness the moment
           // this effect's closure runs after a rapid deliveryId change.
           setDelivery(attachDisplayStatus(mergeWithFallback(response, initialDelivery || {})));
-          setDeliveryPhoto((currentPhoto) => (
-            response?.proof?.images?.[0] ||
-            response?.deliveryPhoto ||
-            currentPhoto ||
-            initialDelivery?.deliveryPhoto ||
-            null
-          ));
         }
       } catch (error) {
         logger.error('Failed to load delivery details:', error);
@@ -227,11 +225,13 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
     return () => { isMounted = false; };
   }, [deliveryId, initialDelivery, navigation]);
 
+  const isCollectionStop = isBagCollectionStop(delivery);
+
   // Handle photo returned from camera
   useEffect(() => {
     if (route.params?.capturedPhoto) {
       const { capturedPhoto, photoSource } = route.params;
-      setDeliveryPhoto(capturedPhoto);
+      setCameraPhoto({ deliveryId, photo: capturedPhoto });
 
       // Clear the params
       navigation.setParams({ capturedPhoto: undefined, photoSource: undefined });
@@ -240,7 +240,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
       if (photoSource === 'complete-delivery' || photoSource === 'start-delivery' || photoSource === 'take-photo') {
         navigation.navigate('QRScanner', {
           deliveryId,
-          mode: 'delivery'
+          mode: isCollectionStop ? 'collection' : 'delivery'
         });
       }
     }
@@ -255,7 +255,6 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   const customerPhone = customer.phone || delivery?.phone || delivery?.customerPhone || 'N/A';
   const bagsAssigned = delivery?.bagsAssigned ?? delivery?.items ?? 0;
   const stopNumber = delivery?.stop ?? delivery?.sequence ?? delivery?.order ?? null;
-  const isCollectionStop = delivery?.type === 'Collection' || (delivery?.type === 'Task' && delivery?.taskType === 'Bag Collection');
   const statusMeta = isCollectionStop
     ? { label: 'Collection', color: colors.purple }
     : delivery?.displayStatus === 'delivered' ? { label: 'Delivered', color: colors.lime }
@@ -418,11 +417,11 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
 
     navigation.navigate('QRScanner', {
       deliveryId,
-      mode: 'delivery'
+      mode: isCollectionStop ? 'collection' : 'delivery'
     });
   };
 
-  const submitDeliveryCompletion = async (bagId) => {
+  const submitDeliveryCompletion = async (bagId, acquisition) => {
     if (submitting) return;
     const session = offlineSyncService.getSessionGeneration();
     setSubmitting(true);
@@ -431,6 +430,19 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
       const location = await captureCompletionLocation();
       if (session !== offlineSyncService.getSessionGeneration()) throw new Error('Session changed. Please try again.');
       let photoUrl = null;
+
+      const cameraRead = !!bagId && acquisition?.method === 'qr';
+      const proofData = {
+        timestamp: new Date().toISOString(),
+        type: isCollectionStop ? 'bag_collection' : cameraRead ? 'qr_and_photo' : 'photo_only',
+        verified: cameraRead,
+        bagId: bagId || null,
+        ...(isCollectionStop && bagId && { scannedBags: [bagId] }),
+        ...(bagId && acquisition && { bagAcquisitions: [{ orderId: deliveryId, bagId, ...acquisition }] }),
+        deliveryMethod: cameraRead ? 'qr_verified' : 'photo_only',
+        qrSkipped: !bagId,
+        notes: cameraRead ? 'Bag label read by camera' : bagId ? 'Bag ID submitted without camera verification' : 'Driver completed delivery without a bag ID',
+      };
 
       // deliveryPhoto is already a remote URL (not a fresh local capture)
       // when this delivery carries a photo from an earlier attempt — e.g.
@@ -460,39 +472,21 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
           logger.error('❌ Photo upload failed, queuing offline:', uploadError);
           const queueItem = await offlineSyncService.addToSyncQueue(deliveryId, 'completeDeliveryWithPhoto', {
             photo: deliveryPhoto,
-            proof: {
-              timestamp: new Date().toISOString(),
-              type: bagId ? 'qr_and_photo' : 'photo_only',
-              verified: !!bagId,
-              bagId: bagId || null,
-              deliveryMethod: bagId ? 'qr_verified' : 'photo_only',
-              qrSkipped: !bagId,
-              notes: bagId ? 'Delivery verified with QR code' : 'Driver completed delivery without QR code',
-            },
+            proof: proofData,
             bagId,
             location,
           }, session);
           dispatch(recordQueuedAction(queueItem));
-          setDelivery((d) => (d ? { ...d, displayStatus: 'delivered' } : d));
-          setDoneMode('delivered-offline');
+          if (!isCollectionStop) setDelivery((d) => (d ? { ...d, displayStatus: 'delivered' } : d));
+          setDoneMode(isCollectionStop ? 'collection-offline' : 'delivered-offline');
           setStep('done');
           setSubmitting(false);
           return;
         }
       }
 
-      // Prepare proof data matching web app structure
-      const proofData = {
-        timestamp: new Date().toISOString(),
-        type: bagId ? 'qr_and_photo' : 'photo_only',
-        verified: !!bagId,
-        bagId: bagId || null,
-        images: photoUrl ? [photoUrl] : [],
-        deliveryMethod: bagId ? 'qr_verified' : 'photo_only',
-        photoUrl: photoUrl,
-        qrSkipped: !bagId,
-        notes: bagId ? 'Delivery verified with QR code' : 'Driver completed delivery without QR code'
-      };
+      proofData.images = photoUrl ? [photoUrl] : [];
+      proofData.photoUrl = photoUrl;
 
       logger.log('📦 Submitting delivery with proof data:', {
         deliveryId: deliveryId,
@@ -504,10 +498,16 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
       // directly) so that a failure here queues into offlineSyncService the
       // same way every other completion path in the app already does.
       if (session !== offlineSyncService.getSessionGeneration()) throw new Error('Session changed. Please try again.');
-      const result = await dispatch(completeDelivery({ deliveryId, proof: proofData, photoUrl, bagId, location })).unwrap();
+      const photo = isCollectionStop && deliveryPhoto?.uri ? deliveryPhoto : undefined;
+      const result = await dispatch(completeDelivery({ deliveryId, proof: proofData, photo, photoUrl, bagId, location })).unwrap();
+      if (result?.collectionOpen) {
+        Alert.alert('Collection still open', 'Bag submitted for review. Your photo and scan are saved.');
+        setSubmitting(false);
+        return;
+      }
 
-      setDelivery((d) => (d ? { ...d, displayStatus: 'delivered' } : d));
-      setDoneMode(result?.queued ? 'delivered-offline' : 'delivered');
+      if (!(result?.queued && isCollectionStop)) setDelivery((d) => (d ? { ...d, displayStatus: 'delivered' } : d));
+      setDoneMode(result?.queued ? (isCollectionStop ? 'collection-offline' : 'delivered-offline') : hasBagExceptions(result) ? 'delivered-review' : 'delivered');
       setStep('done');
       setSubmitting(false);
     } catch (error) {
@@ -556,19 +556,26 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   useEffect(() => {
     const scannedBagId = route.params?.scannedBagId;
 
-    if (!scannedBagId) {
+    const skip = route.params?.qrSkipped === true;
+    if (!scannedBagId && !skip) {
       return;
     }
 
-    navigation.setParams({ scannedBagId: undefined });
+    const acquisition = route.params?.acquisition;
+    navigation.setParams({ scannedBagId: undefined, acquisition: undefined, qrSkipped: undefined });
+
+    if (skip && !isCollectionStop && deliveryPhoto) {
+      submitDeliveryCompletion(null);
+      return;
+    }
 
     if (isBagCode(scannedBagId)) {
-      submitDeliveryCompletion(scannedBagId);
+      submitDeliveryCompletion(scannedBagId, acquisition);
       return;
     }
 
     Alert.alert('Invalid Bag', 'Please scan a valid bag QR code starting with BAG_');
-  }, [navigation, route.params?.scannedBagId]);
+  }, [navigation, route.params?.scannedBagId, route.params?.qrSkipped]);
 
   const getNextStep = () => {
     if (delivery?.displayStatus === 'delivered') {
@@ -585,10 +592,10 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
 
     return {
       title: 'Complete Delivery',
-      description: deliveryPhoto
+      description: review ? 'This collection is still open. Your original photo and scan are saved.' : deliveryPhoto
         ? 'Continue to QR scan and submit delivery proof'
         : 'Take photo first, then QR scanner opens automatically',
-      buttonText: 'Complete Delivery',
+      buttonText: review ? 'Scan corrected bag label' : 'Complete Delivery',
       onPress: handleCompleteDeliveryFlow,
       icon: deliveryPhoto ? 'qr-code' : 'camera',
       color: colors.lime,
@@ -704,7 +711,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   // ── STEP: DONE — confirmation after completing or failing a stop ──
   if (step === 'done') {
     const failedDone = doneMode === 'failed' || doneMode === 'failed-offline';
-    const offline = doneMode === 'delivered-offline' || doneMode === 'failed-offline';
+    const offline = doneMode.endsWith('-offline');
     return (
       <View className="flex-1 bg-matterBg items-center justify-center px-8">
         <View
@@ -716,13 +723,13 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
           </Text>
         </View>
         <Text className="text-2xl font-black text-matterText text-center">
-          {failedDone ? 'Reported failed' : 'Delivered'}
+          {failedDone ? 'Reported failed' : doneMode === 'collection-offline' ? 'Collection pending sync' : 'Delivered'}
         </Text>
         <Text className="text-sm text-matterMuted text-center mt-2">
-          {customerName} · {failedDone ? 'ops notified, stop moved to Failed' : 'proof submitted'}
+          {customerName} · {failedDone ? 'ops notified, stop moved to Failed' : offline ? 'proof saved on this device' : 'proof submitted'}
         </Text>
         <Text className="text-xs font-bold mt-2" style={{ color: offline ? colors.blue : colors.lime }}>
-          {offline ? "Saved offline — will sync when back online" : 'Synced to ops'}
+          {offline ? "Saved offline — will sync when back online" : doneMode === 'delivered-review' ? 'Food delivery saved. Bag submitted for review.' : 'Synced to ops'}
         </Text>
         <TouchableOpacity
           className="rounded-full px-10 py-4 mt-7 bg-matterBlue"
