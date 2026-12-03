@@ -38,7 +38,9 @@ const BagReturnScreen = () => {
     const bagId = toBagResourceId(raw);
 
     if (scannedBags.some((bag) => bag.id === bagId)) {
-      Alert.alert('Already Scanned', `Bag ${bagId} is already in the list.`);
+      if (method === 'manual') {
+        Alert.alert('Already Scanned', `Bag ${bagId} is already in the list.`);
+      }
       return;
     }
 
