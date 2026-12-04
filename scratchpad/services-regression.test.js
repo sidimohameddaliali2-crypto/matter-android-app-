@@ -6,6 +6,8 @@ import { deliveryService } from '../src/services/deliveryService';
 import { bagService } from '../src/services/bagService';
 import { driverService } from '../src/services/driverService';
 import { offlineSyncService as sync } from '../src/services/offlineSyncService';
+import { MemoryOfflineRepository } from '../src/offline/memoryRepository';
+import { createOutboxQueueStorage } from '../src/offline/queueStorage';
 import { parseDeliveryResponse, attachDisplayStatus } from '../src/services/deliveryParser';
 import deliveriesReducer, { completeDelivery, returnBag, processSyncQueue, fetchDriverDeliveries, updateDeliveryStatus } from '../src/store/deliveriesSlice';
 import notificationsReducer, { addNotification, markAllRead } from '../src/store/notificationsSlice';
@@ -26,7 +28,10 @@ beforeEach(async () => {
   await sync.configureAccount(null);
   await AsyncStorage.clear();
 });
-afterEach(() => jest.useRealTimers());
+afterEach(async () => {
+  jest.useRealTimers();
+  await sync.adoptStorageAdapter(null);
+});
 
 describe('Delivery parsing and bag helpers', () => {
   test.each([
@@ -149,6 +154,23 @@ describe('API services and offline operations', () => {
     global.fetch = jest.fn().mockResolvedValue({ ok: true, text: async () => '{"success":true}' });
     try { await expect(deliveryService.uploadPhoto({ uri: 'file://a.jpg' })).rejects.toThrow('no image URL'); }
     finally { global.fetch = previousFetch; }
+  });
+
+  test('a stalled photo upload aborts and remains retryable', async () => {
+    jest.useFakeTimers();
+    const previousFetch = global.fetch;
+    global.fetch = jest.fn((_url, { signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('Aborted')));
+    }));
+    try {
+      const upload = deliveryService.uploadPhoto({ uri: 'file://a.jpg' }, 'test-token');
+      const outcome = expect(upload).rejects.toThrow('Photo upload timed out');
+      await jest.advanceTimersByTimeAsync(30_000);
+      await outcome;
+      expect(global.fetch.mock.calls[0][1].signal.aborted).toBe(true);
+    } finally {
+      global.fetch = previousFetch;
+    }
   });
   test('clears only successfully synced items', async () => {
     const item = await sync.addToSyncQueue('a', 'completeDelivery', {});
@@ -321,7 +343,10 @@ describe('Bag custody replay', () => {
     expect((await sync.getSyncQueue())[0].bagUnderReview).toBe(true);
   });
 
-  test('Redux cleanup, reload and repeated refresh retain a disputed photo collection for its owner', async () => {
+  test.each(['AsyncStorage', 'SQLite'])('%s: cleanup, reload and refresh retain a disputed photo collection for its owner', async storage => {
+    if (storage === 'SQLite') {
+      await sync.adoptStorageAdapter(createOutboxQueueStorage(new MemoryOfflineRepository()));
+    }
     const acquisition = { orderId: 'a', bagId: 'BAG_0042', method: 'qr', scannedAt: '2026-10-13T05:02:00.000Z' };
     const proof = { type: 'bag_collection', bagAcquisitions: [acquisition], scannedBags: ['BAG_0042'], verified: true };
     const photo = { uri: 'file:///collection.jpg' };

@@ -1,7 +1,7 @@
 // Integration-level simulation of a full driver session in Route Navigator.
 // Renders the real screen component (real reducer, real geometry math),
 // with only the genuinely native pieces mocked (the map view, GPS hardware,
-// navigation focus plumbing) and a real captured Google Directions response
+// navigation focus plumbing) and a synthetic directions response
 // as fixture data — so this exercises actual component state transitions
 // and rendered UI text, not just extracted pure functions like the other
 // test file in this folder. Still short of a real device: no real map
@@ -11,8 +11,9 @@ import { Provider } from 'react-redux';
 import { configureStore } from '@reduxjs/toolkit';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react-native';
 import RouteNavigatorScreen from './RouteNavigatorScreen';
-import deliveriesReducer from '../store/deliveriesSlice';
-import realRoute from './__fixtures__/realRouteDirections.json';
+import deliveriesReducer, { clearCompletedDeliveries, markDeliveryCompleted } from '../store/deliveriesSlice';
+import * as routeTracking from '../location/runTracking';
+import routeFixture from './__fixtures__/routeDirections.json';
 import { useIsFocused } from '@react-navigation/native';
 
 jest.mock('react-native-maps', () => {
@@ -76,14 +77,13 @@ jest.mock('../contexts/AuthContext', () => ({
 // Captures the watchPositionAsync callback so the test can manually fire
 // simulated GPS fixes, exactly like a real location update arriving.
 let watchCallback = null;
-const REAL_START = { lat: 25.118, lng: 55.185 }; // same origin used when the fixture was captured
-const REAL_DESTINATION = { lat: 25.1372764, lng: 55.1893946 }; // real delivery: Leila Ayman
+const DESTINATION = { lat: 20.03, lng: -139.984 };
 
 jest.mock('expo-location', () => ({
   Accuracy: { Balanced: 3 },
   requestForegroundPermissionsAsync: jest.fn().mockResolvedValue({ status: 'granted' }),
   getCurrentPositionAsync: jest.fn().mockResolvedValue({
-    coords: { latitude: 25.118, longitude: 55.185, heading: -1 }
+    coords: { latitude: 20, longitude: -140, heading: -1 }
   }),
   watchPositionAsync: jest.fn((_options, callback) => {
     watchCallback = callback;
@@ -93,25 +93,21 @@ jest.mock('expo-location', () => ({
 
 jest.mock('../services/driverService', () => ({
   driverService: {
-    getRouteDirections: jest.fn().mockResolvedValue(require('./__fixtures__/realRouteDirections.json'))
+    getRouteDirections: jest.fn().mockResolvedValue(require('./__fixtures__/routeDirections.json'))
   }
 }));
 
-// The real delivery (Leila Ayman, Mjl Lamtara 1) pulled from the database
-// earlier this session — same record the directions fixture was generated
-// against, so the "stop" the screen navigates to and the route it draws
-// are for the same real address.
-const REAL_DELIVERY = {
-  _id: '690a47557f912be2f1920335',
+const TEST_DELIVERY = {
+  _id: 'test-delivery-1',
   status: 'assigned',
   // Normally computed by attachDisplayStatus() inside the real
   // fetchDriverDeliveries thunk (deliveriesSlice.js) — set directly here
   // since this test preloads Redux state rather than dispatching that
   // thunk through the real network layer.
   displayStatus: 'pending',
-  customerName: 'Leila Ayman',
-  address: 'Mjl Lamtara 1, apt 606',
-  gpsLocation: { lat: REAL_DESTINATION.lat, lng: REAL_DESTINATION.lng },
+  customerName: 'Test Customer',
+  address: '10 Example Street',
+  gpsLocation: { lat: DESTINATION.lat, lng: DESTINATION.lng },
   scheduledTime: '2025-11-05T05:00:00.000Z',
   routeOrder: 0,
   bagsAssigned: 2
@@ -166,26 +162,95 @@ beforeEach(() => {
   useIsFocused.mockReturnValue(true);
   watchCallback = null;
   jest.clearAllMocks();
+  jest.spyOn(routeTracking, 'getActiveRun').mockResolvedValue(null);
+});
+
+afterEach(() => jest.restoreAllMocks());
+
+it('lets the driver stop a restored recording even when no stops are loaded', async () => {
+  routeTracking.getActiveRun.mockResolvedValue({
+    runId: 'restored-run', ownerKey: JSON.stringify(['driver-1', 'driver-1']), startedAt: 1,
+  });
+  const end = jest.spyOn(routeTracking, 'endRun')
+    .mockRejectedValueOnce(new Error('Native stop interrupted'))
+    .mockResolvedValueOnce();
+  renderScreen([]);
+  expect(await screen.findByText('Route recording is still running.')).toBeTruthy();
+  fireEvent.press(screen.getByText('End route recording'));
+  expect(await screen.findByText('Could not stop route recording. Try again.')).toBeTruthy();
+  fireEvent.press(screen.getByText('End route recording'));
+  await waitFor(() => expect(screen.queryByText('End route recording')).toBeNull());
+  expect(end).toHaveBeenCalledTimes(2);
+});
+
+it('continues navigation after recording fails and retries the same run from the arrival screen', async () => {
+  let finishRetry;
+  const start = jest.spyOn(routeTracking, 'startRun')
+    .mockRejectedValueOnce(new Error('Allow background location.'))
+    .mockImplementationOnce(() => new Promise(resolve => { finishRetry = resolve; }));
+  const directions = require('../services/driverService').driverService.getRouteDirections;
+  renderScreen([TEST_DELIVERY]);
+  fireEvent.press(await screen.findByText('Start route'));
+  expect(await screen.findByText('Route recording is off. Allow background location.')).toBeTruthy();
+  expect(await screen.findByText(routeFixture.legs[0].steps[0].text)).toBeTruthy();
+  fireEvent.press(screen.getByText("I've arrived"));
+  const retry = screen.getByText('Retry route recording');
+  act(() => {
+    fireEvent.press(retry);
+    fireEvent.press(retry);
+  });
+  expect(start).toHaveBeenCalledTimes(2);
+  expect(start.mock.calls[1]).toEqual(start.mock.calls[0]);
+  expect(start.mock.calls[0]).toEqual([expect.any(String), JSON.stringify(['driver-1', 'driver-1'])]);
+  expect(screen.getByText('Starting route recording…')).toBeTruthy();
+  await act(async () => finishRetry());
+  expect(screen.queryByText('Starting route recording…')).toBeNull();
+  expect(screen.queryByText('Retry route recording')).toBeNull();
+  expect(screen.getByText('Scan bags & complete')).toBeTruthy();
+  expect(directions).toHaveBeenCalledTimes(1);
+});
+
+it('ignores a delayed tracking failure from a route that already ended', async () => {
+  let failFirstStart;
+  jest.spyOn(require('../offline/uuid'), 'createClientId')
+    .mockReturnValueOnce('first-run').mockReturnValueOnce('second-run');
+  const start = jest.spyOn(routeTracking, 'startRun')
+    .mockImplementationOnce(() => new Promise((_, reject) => { failFirstStart = reject; }))
+    .mockResolvedValueOnce();
+  const end = jest.spyOn(routeTracking, 'endRun').mockResolvedValue();
+  const { store } = renderScreen([TEST_DELIVERY]);
+  fireEvent.press(await screen.findByText('Start route'));
+  expect(await screen.findByText('Starting route recording…')).toBeTruthy();
+  await act(async () => store.dispatch(markDeliveryCompleted(TEST_DELIVERY._id)));
+  expect(end).toHaveBeenCalled();
+  fireEvent.press(screen.getByText('Back to dashboard'));
+  await act(async () => store.dispatch(clearCompletedDeliveries()));
+  fireEvent.press(await screen.findByText('Start route'));
+  expect(start.mock.calls.map(([runId]) => runId)).toEqual(['first-run', 'second-run']);
+  await act(async () => failFirstStart(new Error('Old run stopped.')));
+  expect(screen.queryByText(/Old run stopped/)).toBeNull();
+  expect(screen.queryByText('Retry route recording')).toBeNull();
+  expect(screen.getByText('Navigating')).toBeTruthy();
 });
 
 it('redraws changed pins without continuously tracking them or redrawing on GPS updates', async () => {
   const redraw = require('react-native-maps').__redraw;
-  renderScreen([REAL_DELIVERY]);
+  renderScreen([TEST_DELIVERY]);
   await waitFor(() => expect(redraw).toHaveBeenCalled());
   expect(screen.getByTestId('route-marker').props.tracksViewChanges).toBe(false);
 
   const initialCount = redraw.mock.calls.length;
   fireEvent.press(screen.getByText('Start route'));
   await waitFor(() => expect(redraw.mock.calls.length).toBeGreaterThan(initialCount));
-  await waitFor(() => expect(screen.getByText(realRoute.legs[0].steps[0].text)).toBeTruthy());
+  await waitFor(() => expect(screen.getByText(routeFixture.legs[0].steps[0].text)).toBeTruthy());
   const drivingCount = redraw.mock.calls.length;
-  await simulateGpsFix(realRoute.polyline[0]);
+  await simulateGpsFix(routeFixture.polyline[0]);
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
   expect(redraw).toHaveBeenCalledTimes(drivingCount);
 });
 
 it('reuses the map, removes overlays and location on blur, and restores route progress on focus', async () => {
-  const { rerender } = renderScreen([REAL_DELIVERY]);
+  const { rerender } = renderScreen([TEST_DELIVERY]);
   await waitFor(() => expect(screen.getByText('Start route')).toBeTruthy());
   fireEvent.press(screen.getByText('Start route'));
   await waitFor(() => expect(screen.getByText('Navigating')).toBeTruthy());
@@ -206,16 +271,16 @@ it('reuses the map, removes overlays and location on blur, and restores route pr
 it('keeps redraws bounded through 100 GPS updates and releases 30 pins on each of 25 tab switches', async () => {
   const maps = require('react-native-maps');
   const deliveries = Array.from({ length: 30 }, (_, i) => ({
-    ...REAL_DELIVERY, _id: `stress-${i}`, routeOrder: i,
+    ...TEST_DELIVERY, _id: `stress-${i}`, routeOrder: i,
   }));
   const { rerender } = renderScreen(deliveries);
   await waitFor(() => expect(screen.getByText('Start route')).toBeTruthy());
   fireEvent.press(screen.getByText('Start route'));
-  await waitFor(() => expect(screen.getByText(realRoute.legs[0].steps[0].text)).toBeTruthy());
+  await waitFor(() => expect(screen.getByText(routeFixture.legs[0].steps[0].text)).toBeTruthy());
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
   const initialRedraws = maps.__redraw.mock.calls.length;
   for (let update = 0; update < 100; update += 1) {
-    await simulateGpsFix(realRoute.polyline[update % Math.min(10, realRoute.polyline.length)]);
+    await simulateGpsFix(routeFixture.polyline[update % Math.min(10, routeFixture.polyline.length)]);
   }
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
   expect(maps.__redraw).toHaveBeenCalledTimes(initialRedraws);
@@ -238,10 +303,10 @@ it('keeps redraws bounded through 100 GPS updates and releases 30 pins on each o
 });
 
 describe('Route Navigator — full simulated driver session', () => {
-  it('walks a real route from idle through to an unlockable arrival, using real geometry', async () => {
-    const { navigation } = renderScreen([REAL_DELIVERY]);
+  it('walks a simulated route from idle through arrival', async () => {
+    const { navigation } = renderScreen([TEST_DELIVERY]);
 
-    // Idle screen: the real stop shows up (filtered/sorted from real Redux
+    // Idle screen: the test stop shows up (filtered/sorted from real Redux
     // state), and the Start button enables once the one-time GPS fix lands.
     // (Both the header subtitle and the sheet title say "1 stop", so this
     // checks at least one match exists rather than requiring uniqueness.)
@@ -250,18 +315,18 @@ describe('Route Navigator — full simulated driver session', () => {
 
     fireEvent.press(startButton);
 
-    // Driving phase: real directions were fetched (the mocked service
-    // returned the captured fixture) and the real first instruction from
+    // Driving phase: directions were fetched (the mocked service
+    // returned the fixture) and the first instruction from
     // that fixture is now on screen.
     await waitFor(() => expect(screen.getByText('Navigating')).toBeTruthy());
-    await waitFor(() => expect(screen.getByText(realRoute.legs[0].steps[0].text)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(routeFixture.legs[0].steps[0].text)).toBeTruthy());
 
-    // Simulate driving: feed GPS fixes along the REAL returned polyline.
+    // Simulate driving: feed GPS fixes along the returned polyline.
     // The arrival-proximity gate was deliberately removed — "I've arrived"
     // is always available, regardless of the driver's actual distance from
     // the stop — so this only checks that the progress/instruction banner
     // keeps updating as the driver moves, not any gating behavior.
-    const polyline = realRoute.polyline;
+    const polyline = routeFixture.polyline;
     await simulateGpsFix(polyline[Math.floor(polyline.length * 0.1)]);
     await simulateGpsFix(polyline[Math.floor(polyline.length * 0.5)]);
 
@@ -274,32 +339,31 @@ describe('Route Navigator — full simulated driver session', () => {
 
     expect(navigation.navigate).toHaveBeenCalledWith('Deliveries', {
       screen: 'DeliveryDetails',
-      params: { deliveryId: REAL_DELIVERY._id, delivery: expect.objectContaining({ _id: REAL_DELIVERY._id }) }
+      params: { deliveryId: TEST_DELIVERY._id, delivery: expect.objectContaining({ _id: TEST_DELIVERY._id }) }
     });
   });
 
   it('shows the empty state when no stops have GPS coordinates', async () => {
-    renderScreen([{ ...REAL_DELIVERY, gpsLocation: {} }]);
+    renderScreen([{ ...TEST_DELIVERY, gpsLocation: {} }]);
     await waitFor(() => expect(screen.getByText('No routable stops')).toBeTruthy());
   });
 
-  it('lets the driver complete a delivery while genuinely far from the real pin (arrival-proximity gate removed)', async () => {
-    const { navigation } = renderScreen([REAL_DELIVERY]);
+  it('lets the driver complete a delivery while genuinely far from the test pin (arrival-proximity gate removed)', async () => {
+    const { navigation } = renderScreen([TEST_DELIVERY]);
 
     const startButton = await waitFor(() => screen.getByText('Start route'));
     fireEvent.press(startButton);
     await waitFor(() => expect(screen.getByText('Navigating')).toBeTruthy());
 
-    // Driver is genuinely ~6.5km from the real delivery pin the whole time —
-    // the very start of the real route, nowhere near the destination.
-    await simulateGpsFix(realRoute.polyline[0]);
+    // Keep the simulated driver at the start of the route.
+    await simulateGpsFix(routeFixture.polyline[0]);
     const farDistance = Math.round(
       (() => {
-        const a = realRoute.polyline[0];
+        const a = routeFixture.polyline[0];
         const toRad = (d) => (d * Math.PI) / 180;
-        const dLat = toRad(REAL_DESTINATION.lat - a.latitude);
-        const dLng = toRad(REAL_DESTINATION.lng - a.longitude);
-        const x = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a.latitude)) * Math.cos(toRad(REAL_DESTINATION.lat)) * Math.sin(dLng / 2) ** 2;
+        const dLat = toRad(DESTINATION.lat - a.latitude);
+        const dLng = toRad(DESTINATION.lng - a.longitude);
+        const x = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a.latitude)) * Math.cos(toRad(DESTINATION.lat)) * Math.sin(dLng / 2) ** 2;
         return 2 * 6371000 * Math.asin(Math.sqrt(x));
       })()
     );
@@ -319,7 +383,7 @@ describe('Route Navigator — full simulated driver session', () => {
 
     expect(navigation.navigate).toHaveBeenCalledWith('Deliveries', {
       screen: 'DeliveryDetails',
-      params: { deliveryId: REAL_DELIVERY._id, delivery: expect.objectContaining({ _id: REAL_DELIVERY._id }) }
+      params: { deliveryId: TEST_DELIVERY._id, delivery: expect.objectContaining({ _id: TEST_DELIVERY._id }) }
     });
   });
 });

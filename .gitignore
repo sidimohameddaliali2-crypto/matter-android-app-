@@ -8,6 +8,7 @@ node_modules
 .env.sentry*
 
 *.md
+!docs/offline-first-gps.md
 
 # Generated reports, local device captures, and build artifacts
 coverage/

@@ -4,11 +4,17 @@ import { account, generation, keyForAccount, locked, readQueue } from './deliver
 
 // Keep URI-only proof photos out of the cache so offline delivery sync can
 // still upload them after the OS evicts camera/manipulator temporary files.
-const directory = `${FileSystem.documentDirectory}delivery-photos/`;
+const directory = FileSystem.documentDirectory ? `${FileSystem.documentDirectory}delivery-photos/` : null;
 export async function persistProofPhoto(uri) {
+  if (!directory) throw new Error('Private photo storage is unavailable.');
   await FileSystem.makeDirectoryAsync(directory, { intermediates: true });
   const destination = `${directory}${Date.now()}-${Math.random().toString(36).slice(2)}.jpg`;
-  await FileSystem.copyAsync({ from: uri, to: destination });
+  try {
+    await FileSystem.copyAsync({ from: uri, to: destination });
+  } catch (error) {
+    await deletePhotoFile(destination);
+    throw error;
+  }
   return { uri: destination };
 }
 
@@ -25,7 +31,7 @@ const validName = name => typeof name === 'string' && /^[a-zA-Z0-9_-]+\.jpg$/.te
 const sameSession = (actorId, session) => actorId === account && session === generation;
 
 function managedFileName(uri) {
-  const name = typeof uri === 'string' && uri.startsWith(directory) && uri.slice(directory.length);
+  const name = directory && typeof uri === 'string' && uri.startsWith(directory) && uri.slice(directory.length);
   return validName(name) ? name : null;
 }
 
@@ -106,7 +112,7 @@ export function acceptProofPhoto(photo) {
 export function restoreProofPhoto(actorId, orderId) {
   const session = generation;
   return locked(async () => {
-    if (!actorId || !orderId || !sameSession(actorId, session)) return null;
+    if (!directory || !actorId || !orderId || !sameSession(actorId, session)) return null;
     const record = await readSelection(actorId, orderId);
     if (!record) return null;
     const uri = directory + record.fileName;

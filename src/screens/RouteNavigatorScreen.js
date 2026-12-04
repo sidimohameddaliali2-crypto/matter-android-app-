@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { View, Text, TouchableOpacity, FlatList, ActivityIndicator, StyleSheet } from 'react-native';
+import { View, Text, TouchableOpacity, FlatList, ActivityIndicator, StyleSheet, Platform } from 'react-native';
 import MapView, { Marker, Polyline, PROVIDER_GOOGLE } from 'react-native-maps';
 import * as Location from 'expo-location';
 import { useFocusEffect, useIsFocused } from '@react-navigation/native';
@@ -18,8 +18,11 @@ import {
   formatDistance,
   formatMinutes
 } from '../utils/routeProgress';
+import { startRun, endRun, getActiveRun } from '../location/runTracking';
+import { driverOwnerKey } from '../offline/driverSession';
+import { createClientId } from '../offline/uuid';
 
-const GPS_WATCH_OPTIONS = { accuracy: Location.Accuracy.Balanced, timeInterval: 4000, distanceInterval: 15 };
+const GPS_WATCH_OPTIONS = { accuracy: Location.Accuracy.Balanced, timeInterval: 5000, distanceInterval: 25 };
 
 const isCollectionItem = (d) =>
   d.type === 'Collection' || (d.type === 'Task' && d.taskType === 'Bag Collection');
@@ -135,11 +138,39 @@ export default function RouteNavigatorScreen({ navigation }) {
   const insets = useSafeAreaInsets();
   const dispatch = useDispatch();
   const { user, driverProfile } = useAuth();
-  const driverId = driverProfile?.id || user?.id || user?._id;
+  const accountId = user?.id || user?._id;
+  const driverId = driverProfile?.id || driverProfile?._id || accountId;
+  const ownerKey = accountId && driverId ? driverOwnerKey(String(accountId), String(driverId)) : null;
   const { deliveries, completedDeliveries } = useSelector((state) => state.deliveries);
 
   const mapRef = useRef(null);
   const watchSubRef = useRef(null);
+  const routeRun = useRef(null);
+  const [trackingNotice, setTrackingNotice] = useState(null);
+  const [checkedOwner, setCheckedOwner] = useState(null);
+  const [restoredOwner, setRestoredOwner] = useState(null);
+  const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState(null);
+  const restoredRecording = !!ownerKey && restoredOwner === ownerKey;
+  useEffect(() => {
+    setTrackingNotice(null);
+    setStopError(null);
+    setRestoredOwner(null);
+    setCheckedOwner(null);
+    return () => { routeRun.current = null; };
+  }, [ownerKey]);
+
+  useFocusEffect(useCallback(() => {
+    if (!ownerKey || routeRun.current) return;
+    let cancelled = false;
+    getActiveRun()
+      .then(run => {
+        if (!cancelled) setRestoredOwner(run?.ownerKey === ownerKey ? ownerKey : null);
+      })
+      .catch(error => logger.warn('Could not check route recording:', error?.message || error))
+      .finally(() => { if (!cancelled) setCheckedOwner(ownerKey); });
+    return () => { cancelled = true; };
+  }, [ownerKey]));
 
   const [phase, setPhase] = useState('idle'); // idle | driving | arrived | done
   const [driverPosition, setDriverPosition] = useState(null);
@@ -338,11 +369,43 @@ export default function RouteNavigatorScreen({ navigation }) {
     fetchDirections(last.fromPosition, last.toStops, { force: true });
   }, [fetchDirections]);
 
+  const startTracking = useCallback(async () => {
+    const run = routeRun.current;
+    if (!run || run.starting || run.ownerKey !== ownerKey) return;
+    run.starting = true;
+    setTrackingNotice({ starting: true });
+    try {
+      if (!run.ownerKey) throw new Error('Sign in to start route tracking.');
+      await startRun(run.id, run.ownerKey);
+      if (routeRun.current === run) setTrackingNotice(null);
+    } catch (error) {
+      if (routeRun.current === run) {
+        logger.warn('Route tracking did not start:', error?.message || error);
+        setTrackingNotice({ error: error?.message || 'Background location is unavailable.' });
+      }
+    } finally {
+      run.starting = false;
+    }
+  }, [ownerKey]);
+
+  const stopTracking = useCallback(() => {
+    routeRun.current = null;
+    setTrackingNotice(null);
+    setStopping(true);
+    setStopError(null);
+    endRun()
+      .then(() => setRestoredOwner(null))
+      .catch(() => setStopError('Could not stop route recording. Try again.'))
+      .finally(() => setStopping(false));
+  }, []);
+
   // Directions are requested one stop at a time — just the driver's current
   // position to the single active stop, never the whole remaining route —
   // so the map only ever draws the line to where the driver is headed next.
   const startRoute = useCallback(async () => {
-    if (!driverPosition || !activeStop) return;
+    if (!driverPosition || !activeStop || routeRun.current || ownerKey !== checkedOwner || restoredRecording || stopping || stopError) return;
+    const runId = createClientId();
+    routeRun.current = { id: runId, ownerKey, starting: false };
     setPhase('driving');
     setCameraMode('car');
     // Trigger the tilted, heading-up "driver mode" camera immediately here —
@@ -353,8 +416,9 @@ export default function RouteNavigatorScreen({ navigation }) {
       { center: driverPosition, heading, pitch: 60, zoom: 17 },
       { duration: 450 }
     );
+    void startTracking();
     await fetchDirections(driverPosition, [activeStop]);
-  }, [driverPosition, heading, activeStop, fetchDirections]);
+  }, [driverPosition, heading, activeStop, ownerKey, checkedOwner, restoredRecording, stopping, stopError, fetchDirections, startTracking]);
 
   const endRoute = useCallback(() => {
     directionsRequestRef.current += 1;
@@ -362,7 +426,8 @@ export default function RouteNavigatorScreen({ navigation }) {
     setPhase('idle');
     setDirections(null);
     setDirectionsError(null);
-  }, []);
+    stopTracking();
+  }, [stopTracking]);
 
   const handleArrive = useCallback(() => {
     setPhase('arrived');
@@ -403,12 +468,13 @@ export default function RouteNavigatorScreen({ navigation }) {
       setDirectionsLoading(false);
       setPhase('done');
       setDirections(null);
+      stopTracking();
       return;
     }
 
     setPhase('driving');
     if (driverPosition) fetchDirections(driverPosition, [activeStop]);
-  }, [activeStop, phase, driverPosition, fetchDirections]);
+  }, [activeStop, phase, driverPosition, fetchDirections, stopTracking]);
 
   const handleCompleteStop = useCallback(() => {
     if (!activeStop) return;
@@ -522,6 +588,17 @@ export default function RouteNavigatorScreen({ navigation }) {
     }
   }, [phase, stops, recenter, isFocused]);
 
+  const canEndRecording = restoredRecording || stopError || stopping || phase === 'driving' || phase === 'arrived';
+  const endRecordingControl = canEndRecording && (
+    <View>
+      {restoredRecording && !stopping && !stopError && <Text style={styles.emptyBody}>Route recording is still running.</Text>}
+      {stopError && <Text style={styles.locationErrorText}>{stopError}</Text>}
+      <TouchableOpacity accessibilityRole="button" style={styles.btn} onPress={endRoute} disabled={stopping}>
+        <Text style={styles.btnText}>{stopping ? 'Stopping recording…' : 'End route recording'}</Text>
+      </TouchableOpacity>
+    </View>
+  );
+
   if (permissionDenied) {
     return (
       <View style={[styles.centered, { paddingTop: insets.top }]}>
@@ -530,6 +607,7 @@ export default function RouteNavigatorScreen({ navigation }) {
           Route Navigator needs your location to guide you between stops. Enable location access for this app in
           your device settings.
         </Text>
+        {endRecordingControl}
       </View>
     );
   }
@@ -539,6 +617,7 @@ export default function RouteNavigatorScreen({ navigation }) {
       <View style={[styles.centered, { paddingTop: insets.top }]}>
         <Text style={styles.emptyTitle}>No routable stops</Text>
         <Text style={styles.emptyBody}>None of today's pending stops have GPS coordinates yet.</Text>
+        {endRecordingControl}
       </View>
     );
   }
@@ -642,7 +721,17 @@ export default function RouteNavigatorScreen({ navigation }) {
       </View>
 
       <View style={[styles.sheet, { paddingBottom: insets.bottom + 14 }]}>
-        {phase === 'idle' && (
+        {trackingNotice && (phase === 'driving' || phase === 'arrived') && (
+          trackingNotice.starting ? <Text style={styles.headSub}>Starting route recording…</Text> : (
+            <>
+              <Text style={styles.locationErrorText}>Route recording is off. {trackingNotice.error}</Text>
+              <TouchableOpacity style={styles.btn} onPress={startTracking}>
+                <Text style={styles.btnText}>Retry route recording</Text>
+              </TouchableOpacity>
+            </>
+          )
+        )}
+        {phase === 'idle' && !restoredRecording && !stopping && !stopError && (
           <>
             <Text style={styles.kicker}>ROUTE READY</Text>
             <Text style={styles.sheetTitle}>
@@ -652,6 +741,7 @@ export default function RouteNavigatorScreen({ navigation }) {
             <FlatList horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 12 }}
               data={stops} keyExtractor={(s) => String(s.delivery._id)}
               initialNumToRender={4} maxToRenderPerBatch={4} windowSize={3}
+              removeClippedSubviews={Platform.OS === 'android'}
               renderItem={({ item: s }) => (
                 <View key={s.delivery._id} style={styles.mini}>
                   <Text style={styles.miniTitle} numberOfLines={1}>
@@ -672,7 +762,7 @@ export default function RouteNavigatorScreen({ navigation }) {
                 </TouchableOpacity>
               </>
             ) : (
-              <TouchableOpacity style={styles.btn} onPress={startRoute} disabled={!driverPosition}>
+              <TouchableOpacity style={styles.btn} onPress={startRoute} disabled={!driverPosition || ownerKey !== checkedOwner}>
                 <Text style={styles.btnText}>{driverPosition ? 'Start route' : 'Getting your location…'}</Text>
               </TouchableOpacity>
             )}
@@ -684,6 +774,7 @@ export default function RouteNavigatorScreen({ navigation }) {
             <Text style={styles.kicker}>
               NEXT STOP · {activeStop.stopNumber} OF {stops.length}
             </Text>
+            {!!locationError && <Text style={styles.locationErrorText}>{locationError}</Text>}
             <View style={styles.stopRow}>
               <View style={styles.stopNum}>
                 <Text style={styles.stopNumText}>{activeStop.stopNumber}</Text>
@@ -755,6 +846,8 @@ export default function RouteNavigatorScreen({ navigation }) {
             </View>
           </>
         )}
+
+        {endRecordingControl}
 
         {phase === 'done' && (
           <>

@@ -2,6 +2,8 @@ import * as FileSystem from 'expo-file-system';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { offlineSyncService } from './offlineSyncService';
 import api from './api';
+import { MemoryOfflineRepository } from '../offline/memoryRepository';
+import { createOutboxQueueStorage } from '../offline/queueStorage';
 import { persistProofPhoto, deletePhotoFile, acceptProofPhoto, restoreProofPhoto, releaseProofPhoto } from './photoStorage';
 jest.mock('expo-file-system', () => ({
   documentDirectory: 'file://documents/', makeDirectoryAsync: jest.fn(),
@@ -28,6 +30,8 @@ beforeEach(async () => {
   FileSystem.getInfoAsync.mockResolvedValue({ exists: true, isDirectory: false, size: 120 });
   FileSystem.deleteAsync.mockResolvedValue(undefined);
 });
+afterEach(() => offlineSyncService.adoptStorageAdapter(null));
+
 test('persists a URI-only proof outside disposable cache', async () => {
   const photo = await persistProofPhoto('file://cache/proof.jpg');
   expect(photo).toEqual({ uri: expect.stringMatching(/^file:\/\/documents\/delivery-photos\/.+\.jpg$/) });
@@ -111,12 +115,16 @@ test('a damaged pointer cannot expose another file or prevent a fresh acceptance
   expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
 });
 
-test('an interrupted handoff to the offline queue never restores or unlinks its JPEG', async () => {
+test.each(['AsyncStorage', 'SQLite'])('%s: an interrupted handoff never restores or unlinks the queued JPEG', async storage => {
   const first = photo('queued');
   await acceptProofPhoto(first);
   await offlineSyncService.addToSyncQueue(orderId, 'completeDeliveryWithPhoto', {
     photo: { uri: first.uri }, proof: evidence,
   });
+  if (storage === 'SQLite') {
+    await offlineSyncService.adoptStorageAdapter(createOutboxQueueStorage(new MemoryOfflineRepository()));
+    expect(await AsyncStorage.getItem('delivery_sync_queue:' + actorId)).toBeNull();
+  }
   await expect(restoreProofPhoto(actorId, orderId)).resolves.toBeNull();
   const replacement = photo('retaken');
   await acceptProofPhoto(replacement);
@@ -126,7 +134,10 @@ test('an interrupted handoff to the offline queue never restores or unlinks its 
   expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
 });
 
-test('replay retains the JPEG after a failed POST and retries cleanup after success without posting again', async () => {
+test.each(['AsyncStorage', 'SQLite'])('%s: replay retains the JPEG after a failed POST and retries cleanup without posting again', async storage => {
+  if (storage === 'SQLite') {
+    await offlineSyncService.adoptStorageAdapter(createOutboxQueueStorage(new MemoryOfflineRepository()));
+  }
   const original = photo('waiting');
   await acceptProofPhoto(original);
   await offlineSyncService.addToSyncQueue(orderId, 'completeDeliveryWithPhoto', {

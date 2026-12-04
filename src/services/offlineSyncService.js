@@ -2,7 +2,10 @@
 import api from './api';
 import { deliveryService } from './deliveryService';
 import { completionRequestForServer } from './cameraProof';
-import { account, generation, configureAccount, keyForAccount, locked, readQueue } from './deliveryQueueStorage';
+import {
+  account, generation, configureAccount, keyForAccount, locked, readQueue,
+  writeQueue, removeQueue, initializeStorage, adoptStorageAdapter,
+} from './deliveryQueueStorage';
 import { releaseSyncedPhotos } from './photoStorage';
 import { isBagCollectionStop } from './deliveryParser';
 import { toBagResourceId, bagReviewResponse, hasBagExceptions } from '../utils/bagId';
@@ -50,13 +53,13 @@ export const offlineSyncService = {
       if (existing?.status === 'syncing' && JSON.stringify(existing.data) === JSON.stringify(normalized)) return existing;
       if (existing && existing.status !== 'syncing') {
         Object.assign(existing, { data: normalized, status: 'pending', error: null, retryable: true });
-        await AsyncStorage.setItem(key, JSON.stringify(queue));
+        await writeQueue(key, queue);
         return existing;
       }
       const item = { id: `${resourceId}_${action}_${Date.now()}_${++sequence}`, deliveryId: resourceId, action, data: normalized, timestamp: new Date().toISOString(), status: 'pending', retries: 0,
         ...(reviewReceipt && collectionReview(reviewReceipt)) };
       queue.push(item);
-      await AsyncStorage.setItem(key, JSON.stringify(queue));
+      await writeQueue(key, queue);
       return item;
     });
   },
@@ -109,7 +112,7 @@ export const offlineSyncService = {
             const queue = await readQueue(key);
             const saved = queue.find(i => i.id === item.id);
             if (saved) saved.data.photoUrl = photoUrl;
-            await AsyncStorage.setItem(key, JSON.stringify(queue));
+            await writeQueue(key, queue);
           });
           if (currentGeneration !== generation) return;
           const payload = {
@@ -157,7 +160,7 @@ export const offlineSyncService = {
       if (review) item.bagUnderReview = true;
       if (reviewReceipt) Object.assign(item, collectionReview(reviewReceipt));
       item.lastAttempt = new Date().toISOString();
-      await AsyncStorage.setItem(key, JSON.stringify(queue));
+      await writeQueue(key, queue);
     });
   },
   async getSyncStatus(deliveryId) {
@@ -182,7 +185,7 @@ export const offlineSyncService = {
       // The stop and the warehouse's bag exception can close independently.
       // Archive the evidence even after the driver verifies the stop closed.
       Object.assign(record, { status: 'collection_closed', collectionOpen: false, confirmedCollectionStatus: delivery.status });
-      await AsyncStorage.setItem(key, JSON.stringify(queue));
+      await writeQueue(key, queue);
       return record;
     });
   },
@@ -192,11 +195,14 @@ export const offlineSyncService = {
     return locked(async () => {
       const queue = await readQueue(key);
       if (owner) await releaseSyncedPhotos(queue, owner);
-      await AsyncStorage.setItem(key, JSON.stringify(queue.filter(item => item.status !== 'synced')));
+      await writeQueue(key, queue.filter(item => item.status !== 'synced'));
     });
   },
   async clearAll() {
     const key = keyForAccount();
-    return locked(() => AsyncStorage.removeItem(key));
+    return locked(() => removeQueue(key));
   },
+  getAccount: () => account,
+  initializeStorage,
+  adoptStorageAdapter,
 };

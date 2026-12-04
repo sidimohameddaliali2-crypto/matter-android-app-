@@ -19,7 +19,9 @@
       "supportsTablet": true,
       "infoPlist": {
         "NSCameraUsageDescription": "This app uses the camera to capture delivery proof photos and scan QR codes.",
-        "NSLocationWhenInUseUsageDescription": "This app uses your location to track deliveries and provide navigation."
+        "NSLocationWhenInUseUsageDescription": "This app uses your location to track deliveries and provide navigation.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Allow Delivery Driver to record your route in the background while a run is in progress, including when the screen is off.",
+        "UIBackgroundModes": ["location"]
       }
     },
     "android": {
@@ -40,7 +42,9 @@
         "android.permission.RECORD_AUDIO",
         "android.permission.ACCESS_COARSE_LOCATION",
         "android.permission.ACCESS_FINE_LOCATION",
-        "android.permission.FOREGROUND_SERVICE"
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.ACCESS_BACKGROUND_LOCATION",
+        "android.permission.FOREGROUND_SERVICE_LOCATION"
       ],
       "package": "com.matterapp.online",
       "versionCode": 2
@@ -58,7 +62,11 @@
       [
         "expo-location",
         {
-          "locationWhenInUsePermission": "Allow Delivery Driver to record your location when you complete a delivery."
+          "locationWhenInUsePermission": "Allow Delivery Driver to record your location while you are on a delivery run.",
+          "locationAlwaysAndWhenInUsePermission": "Allow Delivery Driver to record your route in the background while a run is in progress, including when the screen is off.",
+          "isAndroidBackgroundLocationEnabled": true,
+          "isAndroidForegroundServiceEnabled": true,
+          "isIosBackgroundLocationEnabled": true
         }
       ],
       [
@@ -98,7 +106,8 @@
           "project": "react-native",
           "url": "https://sentry.io/"
         }
-      ]
+      ],
+      "expo-sqlite"
     ],
     "extra": {
       "apiUrl": "https://matterapp.online/api",

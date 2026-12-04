@@ -13,15 +13,14 @@ import { StatusBar } from 'expo-status-bar';
 import { useFonts } from 'expo-font';
 import { Ionicons } from '@expo/vector-icons';
 import store from './src/store';
+import { initSentry } from './src/config/sentry';
+import './src/location/runTracking';
+import { installOfflineFirst } from './src/offline/installOffline';
 
-// Live crash/error reporting for real driver devices — lets us see JS
-// errors and native crashes from the field (stack trace, screen, device,
-// app version) without a driver having to describe or reproduce a bug.
-Sentry.init({
-  dsn: 'https://8ffd7f843964a4db8d660a8c5419155a@o4512237250084864.ingest.de.sentry.io/4512237258145872',
-  tracesSampleRate: 1.0,
-  enableNativeFramesTracking: true,
-});
+// Crash reporting stays on when a DSN is configured. An empty DSN disables
+// Sentry so the key is not shipped in source. Performance traces are sampled.
+initSentry();
+installOfflineFirst();
 
 // Split out from App so this can call useDispatch (via
 // usePushNotificationDeepLink) — it needs to be a descendant of <Provider>,

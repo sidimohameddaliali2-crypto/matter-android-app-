@@ -70,6 +70,24 @@ test('login accepts wrapped envelope and stores token', async () => {
   expect(screen.getByText('logged in')).toBeTruthy();
   expect(await AsyncStorage.getItem('token')).toBe('new-token');
 });
+test('replacing a login invalidates the old queue before saving the new credentials', async () => {
+  await AsyncStorage.setItem('token', 'test-token');
+  authService.getMe.mockResolvedValue({ user: { id: 'a' } });
+  authService.login.mockResolvedValue({ data: { token: 'new-token', user: { id: 'b' } } });
+  render(<AuthProvider><Probe /></AuthProvider>);
+  await screen.findByText('logged in');
+  const previousGeneration = offlineSyncService.getSessionGeneration();
+  const realMultiSet = AsyncStorage.multiSet.getMockImplementation();
+  AsyncStorage.multiSet.mockImplementationOnce(entries => {
+    expect(offlineSyncService.getSessionGeneration()).not.toBe(previousGeneration);
+    expect(offlineSyncService.getAccountId()).toBeNull();
+    return realMultiSet(entries);
+  });
+  await act(async () => context.login('test', 'test'));
+  expect(offlineSyncService.getAccountId()).toBe('b');
+  expect(await AsyncStorage.getItem('token')).toBe('new-token');
+});
+
 test('logout clears customer deliveries and inbox while isolating saved work', async () => {
   const store = configureStore({ reducer: { deliveries: deliveriesReducer, notifications: notificationsReducer } });
   store.dispatch(fetchDriverDeliveries.fulfilled({ deliveries: [{ _id: 'private-a', customerName: 'Previous driver customer' }], meta: null }));
