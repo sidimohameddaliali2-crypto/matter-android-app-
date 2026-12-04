@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import struct
 import subprocess
 import sys
@@ -91,6 +92,38 @@ def parse_api24_uid(package_info, data_owner):
             'Could not identify one installed QA UID in the owner profile.')
     require(data_owner.strip() == matches[0], 'QA data ownership does not match the package UID; no firewall was applied.')
     return matches[0]
+
+
+def validate_api24_network_fence(ipv4, ipv6, uid):
+    require(re.fullmatch(r'[0-9]{5}', str(uid)) is not None and 10000 <= int(uid) < 100000,
+            'The network fence requires the verified QA owner UID.')
+    require(all(isinstance(value, str) and 0 < len(value) <= 65536 for value in (ipv4, ipv6)),
+            'The network fence readback is missing or too large.')
+    rows4 = [shlex.split(line) for line in ipv4.splitlines() if line.strip()]
+    rows6 = [shlex.split(line) for line in ipv6.splitlines() if line.strip()]
+    expected4 = ['-A', 'OUTPUT', '-m', 'owner', '--uid-owner', str(uid), '-j', 'MATTER_QA']
+    expected6 = ['-A', 'OUTPUT', '-m', 'owner', '--uid-owner', str(uid), '-j', 'REJECT',
+                 '--reject-with', 'icmp6-port-unreachable']
+    output4 = [row for row in rows4 if row[:2] == ['-A', 'OUTPUT']]
+    output6 = [row for row in rows6 if row[:2] == ['-A', 'OUTPUT']]
+    require(output4 and output4[0] == expected4 and output4.count(expected4) == 1,
+            'The exact QA UID must reach the IPv4 fence before any other OUTPUT rule.')
+    require(output6 and output6[0] == expected6 and output6.count(expected6) == 1,
+            'The exact QA UID must be rejected before any other IPv6 OUTPUT rule.')
+    require(rows4.count(['-N', 'MATTER_QA']) == 1, 'The isolated QA firewall chain is missing or ambiguous.')
+    require([row for row in rows4 if row[:2] == ['-A', 'MATTER_QA']] == [
+        ['-A', 'MATTER_QA', '-d', '127.0.0.1/32', '-p', 'tcp', '-m', 'tcp', '--dport', '4011', '-j', 'ACCEPT'],
+        ['-A', 'MATTER_QA', '-j', 'REJECT', '--reject-with', 'icmp-port-unreachable']],
+        'The QA chain must permit only loopback TCP 4011 and reject every remaining packet.')
+    return {'status': 'passed', 'uid': int(uid), 'allowedIpv4': '127.0.0.1:4011', 'ipv6': 'rejected',
+            'ipv4ReadbackSha256': hashlib.sha256(ipv4.encode()).hexdigest(),
+            'ipv6ReadbackSha256': hashlib.sha256(ipv6.encode()).hexdigest()}
+
+
+def sanitize_api24_fence_output(value):
+    text = value.decode(errors='replace') if isinstance(value, bytes) else str(value or '')
+    text = ''.join(char if char in '\n\t' or 32 <= ord(char) <= 126 else '?' for char in text)
+    return text[:16384] + ('\n[truncated]' if len(text) > 16384 else '')
 
 
 def validate_api24_keyboard_ime(value):
@@ -205,6 +238,11 @@ def validate_finished_report(report, source_sha, backend_sha):
             'The receipt is not the separate API 24 / 4 KiB smoke.')
     require(report.get('androidPageSizeSource') == '/proc/self/auxv:AT_PAGESZ',
             'The API 24 page size must come from the device kernel auxiliary vector.')
+    fence = report.get('networkFenceVerification', {})
+    require(fence.get('status') == 'passed' and isinstance(fence.get('uid'), int)
+            and 10000 <= fence['uid'] < 100000 and fence.get('allowedIpv4') == '127.0.0.1:4011'
+            and fence.get('ipv6') == 'rejected',
+            'The API 24 receipt must include verified QA-only IPv4 and IPv6 isolation.')
     keyboard = report.get('keyboardContactsPreflight', {})
     require(keyboard.get('ime') == KEYBOARD_IME and keyboard.get('package') == KEYBOARD_PACKAGE
             and keyboard.get('permission') == CONTACTS_PERMISSION and keyboard.get('granted') is False
@@ -225,6 +263,40 @@ class Api24Journey(native.Journey):
     def __init__(self, options):
         super().__init__(options)
         self.report['scope'] = 'API 24 / 4 KiB emulator: real login, offline no-bags queue and restart recovery'
+
+    def read_network_fence(self, binary):
+        require(binary in ('iptables', 'ip6tables'), 'Only the two read-only firewall queries are allowed.')
+        command = ['adb', '-s', SERIAL, 'shell', binary, '-S']
+        for attempt in range(1, 4):
+            record = {'binary': binary, 'operation': '-S', 'attempt': attempt, 'at': utc_now(), 'timeoutSeconds': 10}
+            try:
+                result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        timeout=10, check=False)
+                stdout = result.stdout.decode(errors='replace')
+                record.update(returnCode=result.returncode, timedOut=False,
+                              stdout=sanitize_api24_fence_output(result.stdout),
+                              stderr=sanitize_api24_fence_output(result.stderr))
+            except subprocess.TimeoutExpired as error:
+                stdout = ''
+                record.update(returnCode=None, timedOut=True,
+                              stdout=sanitize_api24_fence_output(error.stdout),
+                              stderr=sanitize_api24_fence_output(error.stderr))
+            self.report.setdefault('networkFenceReads', []).append(record)
+            self.save_report()
+            if record['returnCode'] == 0 and not record['timedOut']:
+                return stdout.strip()
+            if attempt < 3:
+                time.sleep(0.5)
+        raise RuntimeError(f'API 24 {binary} -S failed after three bounded read-only attempts; '
+                           'return code and sanitized stdout/stderr are retained in journey.json.')
+
+    def verify_network_fence(self, uid):
+        ipv4 = self.read_network_fence('iptables')
+        ipv6 = self.read_network_fence('ip6tables')
+        verified = validate_api24_network_fence(ipv4, ipv6, uid)
+        (self.results / 'app-network-fence.txt').write_text(ipv4 + '\n' + ipv6 + '\n')
+        self.report['networkFenceVerification'] = verified
+        self.save_report()
 
     def enter_text(self, index, value, label, placeholder, secret=False):
         super().enter_text(index, value, label, placeholder, secret=secret)
@@ -338,7 +410,7 @@ class Api24Journey(native.Journey):
         self.adb('shell', 'iptables', '-A', 'MATTER_QA', '-j', 'REJECT')
         self.adb('shell', 'iptables', '-I', 'OUTPUT', '-m', 'owner', '--uid-owner', uid, '-j', 'MATTER_QA')
         self.adb('shell', 'ip6tables', '-I', 'OUTPUT', '-m', 'owner', '--uid-owner', uid, '-j', 'REJECT')
-        (self.results / 'app-network-fence.txt').write_text(self.adb('shell', 'iptables', '-S') + '\n' + self.adb('shell', 'ip6tables', '-S'))
+        self.verify_network_fence(uid)
         self.adb('reverse', 'tcp:4011', 'tcp:4011')
         self.adb('logcat', '-c')
         resolved = self.adb('shell', 'cmd', 'package', 'resolve-activity', '--brief', PACKAGE)

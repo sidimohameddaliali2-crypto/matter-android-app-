@@ -29,27 +29,3 @@ prepare_native_avd() {
     return 1
   }
 }
-
-# A just-booted adbd can close its transport while switching to root. Reuse
-# the new transport only after checking the same disposable emulator again.
-root_paired_emulator() {
-  local results=$1 serial=emulator-5554 uid
-  [[ ${ANDROID_SERIAL:-} == "$serial" ]] || return 1
-  [[ $(timeout 10 adb -s "$serial" shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]] || return 1
-  if timeout 15 adb -s "$serial" root > "$results/adb-root.txt" 2>&1; then
-    return 0
-  fi
-  grep -Fxq 'adb: unable to connect for root: closed' "$results/adb-root.txt" || {
-    cat "$results/adb-root.txt" >&2
-    return 1
-  }
-  timeout 30 adb -s "$serial" wait-for-device || return 1
-  [[ $(timeout 10 adb -s "$serial" shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]] || return 1
-  [[ $(timeout 10 adb -s "$serial" shell getprop sys.boot_completed | tr -d '\r') == 1 ]] || return 1
-  uid=$(timeout 10 adb -s "$serial" shell id -u | tr -d '\r') || return 1
-  case "$uid" in
-    0) printf '%s\n' 'Reconnected to the rooted emulator.' >> "$results/adb-root.txt" ;;
-    2000) timeout 15 adb -s "$serial" root >> "$results/adb-root.txt" 2>&1 ;;
-    *) printf 'Unexpected emulator shell UID: %s\n' "$uid" >&2; return 1 ;;
-  esac
-}

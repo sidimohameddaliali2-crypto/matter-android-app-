@@ -58,6 +58,139 @@ def keyboard_permission_tree(checkbox=None):
     return root
 
 
+def firewall_readbacks(uid='10078'):
+    ipv4 = ('-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n-N MATTER_QA\n'
+        '-A OUTPUT -m owner --uid-owner ' + uid + ' -j MATTER_QA\n-A OUTPUT -j oem_out\n'
+        '-A MATTER_QA -d 127.0.0.1/32 -p tcp -m tcp --dport 4011 -j ACCEPT\n'
+        '-A MATTER_QA -j REJECT --reject-with icmp-port-unreachable\n')
+    ipv6 = ('-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n'
+        '-A OUTPUT -m owner --uid-owner ' + uid + ' -j REJECT --reject-with icmp6-port-unreachable\n'
+        '-A OUTPUT -j oem_out\n')
+    return ipv4, ipv6
+
+
+class Api24NetworkFenceGuards(unittest.TestCase):
+    def journey(self, directory):
+        return api24.Api24Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+
+    def test_actual_canonical_readbacks_require_the_exact_uid_and_both_protocols(self):
+        ipv4, ipv6 = firewall_readbacks()
+        result = api24.validate_api24_network_fence(ipv4, ipv6, '10078')
+        self.assertEqual((result['status'], result['uid'], result['allowedIpv4'], result['ipv6']),
+                         ('passed', 10078, '127.0.0.1:4011', 'rejected'))
+        self.assertEqual(len(result['ipv4ReadbackSha256']), 64)
+        self.assertEqual(len(result['ipv6ReadbackSha256']), 64)
+        invalid = [('', ipv6), (ipv4, ''), (ipv4.replace('10078', '10079'), ipv6),
+                   (ipv4, ipv6.replace('10078', '10079')),
+                   (ipv4.replace('127.0.0.1/32', '0.0.0.0/0'), ipv6),
+                   (ipv4.replace('4011', '443'), ipv6), (ipv4.replace('-p tcp', '-p udp'), ipv6),
+                   (ipv4.replace('-A MATTER_QA -j REJECT', '-A MATTER_QA -j ACCEPT'), ipv6),
+                   (ipv4.replace('-N MATTER_QA\n', ''), ipv6),
+                   (ipv4 + '-A MATTER_QA -j ACCEPT\n', ipv6),
+                   (ipv4.replace('-A OUTPUT -m owner', '-A OUTPUT -j ACCEPT\n-A OUTPUT -m owner'), ipv6),
+                   (ipv4, ipv6.replace('-A OUTPUT -m owner', '-A OUTPUT -j ACCEPT\n-A OUTPUT -m owner')),
+                   (ipv4, ipv6.replace('-j REJECT', '-j ACCEPT')),
+                   (ipv4, ipv6.replace('--uid-owner 10078', '! --uid-owner 10078'))]
+        for values in invalid:
+            with self.subTest(values=values), self.assertRaises(AssertionError):
+                api24.validate_api24_network_fence(*values, '10078')
+        for uid in ('0', '9999', '10078-10079', '10078;id', '100000'):
+            with self.subTest(uid=uid), self.assertRaises(AssertionError):
+                api24.validate_api24_network_fence(ipv4, ipv6, uid)
+
+    def test_one_failed_read_retains_native_stdout_then_verifies_without_reinserting(self):
+        ipv4, ipv6 = firewall_readbacks()
+        outcomes = [subprocess.CompletedProcess([], 0, ipv4.encode(), b''),
+                    subprocess.CompletedProcess([], 4, b'observed native failure\x1b\x00\n', b''),
+                    subprocess.CompletedProcess([], 0, ipv6.encode(), b'')]
+        with tempfile.TemporaryDirectory() as directory, patch.object(api24.subprocess, 'run', side_effect=outcomes) as run, \
+                patch.object(api24.time, 'sleep') as sleep:
+            journey = self.journey(directory)
+            journey.verify_network_fence('10078')
+            self.assertEqual([call.args[0] for call in run.call_args_list], [
+                ['adb', '-s', api24.SERIAL, 'shell', 'iptables', '-S'],
+                ['adb', '-s', api24.SERIAL, 'shell', 'ip6tables', '-S'],
+                ['adb', '-s', api24.SERIAL, 'shell', 'ip6tables', '-S']])
+            self.assertTrue(all(call.kwargs['timeout'] == 10 and call.kwargs['check'] is False for call in run.call_args_list))
+            sleep.assert_called_once_with(0.5)
+            report = json.loads((Path(directory) / 'journey.json').read_text())
+            self.assertEqual([item['returnCode'] for item in report['networkFenceReads']], [0, 4, 0])
+            self.assertEqual(report['networkFenceReads'][1]['stdout'], 'observed native failure??\n')
+            self.assertEqual(report['networkFenceReads'][1]['stderr'], '')
+            self.assertEqual(report['networkFenceVerification']['status'], 'passed')
+            self.assertIn('-j REJECT', (Path(directory) / 'app-network-fence.txt').read_text())
+
+    def test_persistent_unknown_failure_retains_three_reads_and_cannot_verify(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(api24.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, b'unknown failure', b'native diagnostic')) as run, \
+                patch.object(api24.time, 'sleep'):
+            journey = self.journey(directory)
+            with self.assertRaisesRegex(RuntimeError, 'three bounded read-only attempts') as error:
+                journey.verify_network_fence('10078')
+            self.assertNotIn('lock', str(error.exception))
+            self.assertEqual(run.call_count, 3)
+            self.assertNotIn('networkFenceVerification', journey.report)
+            self.assertFalse((Path(directory) / 'app-network-fence.txt').exists())
+            report = json.loads((Path(directory) / 'journey.json').read_text())
+            self.assertEqual([item['attempt'] for item in report['networkFenceReads']], [1, 2, 3])
+            self.assertTrue(all(item['returnCode'] == 1 and item['stdout'] == 'unknown failure'
+                                and item['stderr'] == 'native diagnostic' for item in report['networkFenceReads']))
+
+    def test_timed_out_read_is_bounded_and_partial_native_diagnostics_survive(self):
+        error = subprocess.TimeoutExpired(['adb'], 10, output=b'partial output', stderr=b'partial error')
+        with tempfile.TemporaryDirectory() as directory, patch.object(api24.subprocess, 'run', side_effect=error) as run, \
+                patch.object(api24.time, 'sleep'):
+            journey = self.journey(directory)
+            with self.assertRaises(RuntimeError):
+                journey.read_network_fence('ip6tables')
+            self.assertEqual(run.call_count, 3)
+            self.assertTrue(all(item['timedOut'] and item['returnCode'] is None
+                                and item['stdout'] == 'partial output' and item['stderr'] == 'partial error'
+                                for item in journey.report['networkFenceReads']))
+            with self.assertRaises(AssertionError):
+                journey.read_network_fence('iptables -I OUTPUT')
+            self.assertEqual(run.call_count, 3)
+
+    def test_successful_query_with_incomplete_fence_is_not_retried_or_accepted(self):
+        ipv4, ipv6 = firewall_readbacks()
+        outcomes = [subprocess.CompletedProcess([], 0, ipv4.encode(), b''),
+                    subprocess.CompletedProcess([], 0, ipv6.replace('-j REJECT', '-j ACCEPT').encode(), b'')]
+        with tempfile.TemporaryDirectory() as directory, patch.object(api24.subprocess, 'run', side_effect=outcomes) as run:
+            journey = self.journey(directory)
+            with self.assertRaisesRegex(AssertionError, 'IPv6 OUTPUT'):
+                journey.verify_network_fence('10078')
+            self.assertEqual(run.call_count, 2)
+            self.assertNotIn('networkFenceVerification', journey.report)
+
+    def test_fence_read_failure_stops_setup_before_qa_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'test.apk').write_bytes(b'synthetic')
+            journey = api24.Api24Journey(SimpleNamespace(results=directory, apk_dir=directory, aapt='aapt',
+                                                       source_sha='a' * 40, backend_sha='b' * 40))
+            journey.prepare_keyboard_contacts_denial = Mock()
+            journey.verify_network_fence = Mock(side_effect=RuntimeError('readback failed'))
+            def adb(*args, **kwargs):
+                if args[0] == 'install':
+                    return 'Success'
+                if args[:3] == ('shell', 'dumpsys', 'package'):
+                    return '  Package [com.matterapp.online.qa] (abc):\n    userId=10078\n'
+                if args[:2] == ('shell', 'stat'):
+                    return '10078'
+                return ''
+            journey.adb = Mock(side_effect=adb)
+            with patch.object(api24, 'validate_api24_device', return_value={}), \
+                    patch.object(api24, 'validate_apk'), patch.object(api24, 'validate_api24_badging'), \
+                    patch.object(api24.subprocess, 'check_output', return_value='synthetic'), \
+                    self.assertRaisesRegex(RuntimeError, 'readback failed'):
+                journey.setup()
+            commands = [call.args for call in journey.adb.call_args_list]
+            self.assertEqual(len([command for command in commands if command[:2] == ('shell', 'iptables')]), 4)
+            self.assertEqual(len([command for command in commands if command[:2] == ('shell', 'ip6tables')]), 1)
+            self.assertFalse(any(command[:2] == ('shell', 'am') or command[0] == 'reverse' for command in commands))
+            journey.verify_network_fence.assert_called_once_with('10078')
+
+
 class Api24KeyboardGuards(unittest.TestCase):
     def test_android7_symbolic_visibility_uses_visible_bit_and_exact_ime(self):
         focus = '  mCurrentFocus=Window{123 u0 com.matterapp.online.qa/com.matterapp.online.MainActivity}'
@@ -360,6 +493,8 @@ class Api24JourneyGuards(unittest.TestCase):
         return {'sourceSha': 'a' * 40, 'backendSha': 'b' * 40, 'status': 'passed', 'skipped': 0,
                 'androidApi': 24, 'androidPageSizeBytes': 4096, 'androidAbi': 'x86_64',
                 'androidPageSizeSource': '/proc/self/auxv:AT_PAGESZ',
+                'networkFenceVerification': {'status': 'passed', 'uid': 10078,
+                    'allowedIpv4': '127.0.0.1:4011', 'ipv6': 'rejected'},
                 'keyboardContactsPreflight': {'ime': api24.KEYBOARD_IME, 'package': api24.KEYBOARD_PACKAGE,
                     'permission': api24.CONTACTS_PERMISSION, 'granted': False, 'userFixed': True,
                     'contactsSuggestionsEnabled': False, 'verifiedAfterQaLaunch': True},
@@ -441,6 +576,10 @@ class Api24JourneyGuards(unittest.TestCase):
             {'sourceSha': 'c' * 40}, {'backendSha': 'c' * 40}, {'status': 'running'}, {'skipped': 1},
             {'androidApi': 36}, {'androidPageSizeBytes': 16384}, {'androidAbi': 'arm64-v8a'},
             {'androidPageSizeSource': 'assumed'},
+            {'networkFenceVerification': {}},
+            {'networkFenceVerification': {**report['networkFenceVerification'], 'uid': 0}},
+            {'networkFenceVerification': {**report['networkFenceVerification'], 'allowedIpv4': '0.0.0.0:4011'}},
+            {'networkFenceVerification': {**report['networkFenceVerification'], 'ipv6': 'allowed'}},
             {'keyboardContactsPreflight': {}},
             {'keyboardContactsPreflight': {**report['keyboardContactsPreflight'], 'userFixed': False}},
             {'keyboardContactsPreflight': {**report['keyboardContactsPreflight'], 'granted': True}},
