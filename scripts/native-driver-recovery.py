@@ -348,19 +348,27 @@ class Journey:
         # consume single-line ENTER and hide the keyboard. These two actual
         # fields have no business onSubmitEditing handler. Unlike BACK, ENTER
         # cannot close MainActivity if Android kills the IME after observation.
-        state = self.read_keyboard_state(stage + '-before-input-submit')
-        require(state['qaWindowFocused'] is True and state['sampleDurationMs'] <= 3000,
-                'The QA window is not freshly focused; input submission refused.')
-        field = self.edit_field(index)
-        require(field.get('package') == PACKAGE and entered_text_matches(field, value, secret),
-                'The focused QA input no longer matches; input submission refused.')
+        for attempt in range(1, 4):
+            # The first hosted boot can make one dumpsys sample slow even
+            # while the correct input remains focused. Retry observations,
+            # never the key, and retain the same three-second freshness bound.
+            # Read the field first so a UI hierarchy dump cannot age an
+            # otherwise fresh window sample before input submission.
+            field = self.edit_field(index)
+            require(field.get('package') == PACKAGE and entered_text_matches(field, value, secret),
+                    'The focused QA input no longer matches; input submission refused.')
+            state = self.read_keyboard_state(stage + '-before-input-submit-' + str(attempt))
+            if state['qaWindowFocused'] is True and state['sampleDurationMs'] <= 3000:
+                break
+        else:
+            raise AssertionError('The QA window is not freshly focused after three observations; input submission refused.')
         self.adb('shell', 'input', 'keyevent', 'KEYCODE_ENTER')
         for observation in range(8):
-            state = self.read_keyboard_state(stage + '-after-input-submit')
             field = self.edit_field(index)
             require(field.get('package') == PACKAGE
                     and entered_text_matches(field, value, secret, require_focus=False),
                     'Input contents changed while finishing entry; business submission refused.')
+            state = self.read_keyboard_state(stage + '-after-input-submit')
             if (state['qaWindowFocused'] is True and state['imeWindowVisible'] is False
                     and state['sampleDurationMs'] <= 3000):
                 return

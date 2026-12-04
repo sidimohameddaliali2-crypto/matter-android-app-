@@ -333,11 +333,54 @@ class NativeTextEntryGuards(unittest.TestCase):
             with self.subTest(focus=focus, duration=duration), tempfile.TemporaryDirectory() as directory:
                 journey = self.journey(directory)
                 with patch.object(journey, 'read_keyboard_state', return_value={
-                    'qaWindowFocused': focus, 'imeWindowVisible': True, 'sampleDurationMs': duration}), \
+                    'qaWindowFocused': focus, 'imeWindowVisible': True, 'sampleDurationMs': duration}) as read_state, \
+                     patch.object(journey, 'edit_field', return_value=self.node('BAG_00523')) as read_field, \
                      patch.object(journey, 'adb') as adb:
-                    with self.assertRaisesRegex(AssertionError, 'not freshly focused'):
+                    with self.assertRaisesRegex(AssertionError, 'not freshly focused after three observations'):
                         journey.finish_text_entry(0, 'BAG_00523', 'manual-bag-entry')
+                self.assertEqual(read_state.call_count, 3)
+                self.assertEqual(read_field.call_count, 3)
                 adb.assert_not_called()
+
+    def test_one_slow_sample_is_replaced_by_fresh_readback_before_one_input_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            observations = []
+            states = iter([
+                {'qaWindowFocused': True, 'imeWindowVisible': True, 'sampleDurationMs': 4080},
+                {'qaWindowFocused': True, 'imeWindowVisible': True, 'sampleDurationMs': 20},
+                {'qaWindowFocused': True, 'imeWindowVisible': False, 'sampleDurationMs': 20},
+            ])
+
+            def read_field(index):
+                observations.append('field')
+                return self.node('BAG_00523')
+
+            def read_state(stage):
+                observations.append('window')
+                return next(states)
+
+            def adb(*args):
+                observations.append('key')
+
+            with patch.object(journey, 'read_keyboard_state', side_effect=read_state), \
+                 patch.object(journey, 'edit_field', side_effect=read_field), \
+                 patch.object(journey, 'adb', side_effect=adb) as input_command:
+                journey.finish_text_entry(0, 'BAG_00523', 'manual-bag-entry')
+            self.assertEqual(observations, ['field', 'window', 'field', 'window', 'key', 'field', 'window'])
+            input_command.assert_called_once_with('shell', 'input', 'keyevent', 'KEYCODE_ENTER')
+
+    def test_resampling_rechecks_contents_and_cannot_submit_a_changed_field(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            with patch.object(journey, 'read_keyboard_state', return_value={
+                'qaWindowFocused': True, 'imeWindowVisible': True, 'sampleDurationMs': 4080}) as read_state, \
+                 patch.object(journey, 'edit_field', side_effect=[self.node('BAG_00523'), self.node('BAG_0052')]), \
+                 patch.object(journey, 'adb') as adb:
+                with self.assertRaisesRegex(AssertionError, 'input no longer matches'):
+                    journey.finish_text_entry(0, 'BAG_00523', 'manual-bag-entry')
+            self.assertEqual(read_state.call_count, 1)
+            adb.assert_not_called()
 
     def test_visible_or_unknown_ime_cannot_reach_business_submission(self):
         for visibility in [True, None]:

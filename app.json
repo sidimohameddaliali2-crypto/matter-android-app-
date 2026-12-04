@@ -84,7 +84,8 @@
             "compileSdkVersion": 37,
             "targetSdkVersion": 36,
             "buildToolsVersion": "37.0.0",
-            "extraProguardRules": "-keep class androidx.work.impl.WorkDatabase_Impl { public <init>(); }"
+            "enableMinifyInReleaseBuilds": true,
+            "extraProguardRules": "-keep,allowoptimization class androidx.work.impl.WorkDatabase_Impl {\n    public <init>();\n}\n-keep,allowoptimization class androidx.work.ArrayCreatingInputMerger {\n    public <init>();\n}\n-keep,allowoptimization class androidx.work.OverwritingInputMerger {\n    public <init>();\n}"
           }
         }
       ],

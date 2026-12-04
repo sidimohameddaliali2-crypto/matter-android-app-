@@ -74,7 +74,14 @@ adb root > "$results/adb-root.txt"
 timeout 30 adb wait-for-device
 [[ $(adb shell id -u | tr -d '\r') == 0 ]]
 [[ $(adb shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]]
-adb shell getconf PAGE_SIZE > "$results/android-page-size.txt"
+python3 - "$mobile_root/scripts/native-driver-api24.py" > "$results/android-page-size.txt" <<'PY'
+import importlib.util, subprocess, sys
+spec = importlib.util.spec_from_file_location('api24_page_size', sys.argv[1])
+api24 = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(api24)
+raw = subprocess.check_output(['adb', '-s', api24.SERIAL, 'exec-out', 'cat', '/proc/self/auxv'], timeout=10)
+print(api24.parse_api24_auxv_page_size(raw))
+PY
 adb shell getprop ro.build.fingerprint > "$results/android-image-fingerprint.txt"
 [[ $(tr -d '\r\n' < "$results/android-page-size.txt") == 4096 ]]
 [[ $(adb shell getprop ro.build.version.sdk | tr -d '\r\n') == 24 ]]
