@@ -1,43 +1,35 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { File, Paths, UploadType } from 'expo-file-system';
+import { createClientId } from '../offline/uuid';
 import api from './api';
 import logger from '../utils/logger';
 
-const getPhotoAsset = (photoInput) => {
-  if (!photoInput) {
-    return null;
-  }
+const maxInlinePhotoLength = Math.ceil(10 * 1024 * 1024 / 3) * 4;
 
-  if (typeof photoInput === 'string') {
-    if (photoInput.startsWith('file://') || photoInput.startsWith('content://')) {
-      return {
-        uri: photoInput,
-        name: 'delivery-photo.jpg',
-        type: 'image/jpeg',
-      };
+function prepareUploadPhoto(input) {
+  const uri = typeof input === 'string' ? input : input?.uri;
+  if (typeof uri === 'string' && /^(file|content):\/\//.test(uri)) {
+    const file = new File(uri);
+    const mimeType = (input?.type?.startsWith('image/') && input.type) || (file.type?.startsWith('image/') && file.type)
+      || (/\.png$/i.test(uri) ? 'image/png' : 'image/jpeg');
+    return { file, mimeType };
+  }
+  // Older queues may hold an inline camera image. Keep the original queue
+  // entry intact and stream a temporary decoded file through the same uploader.
+  if (typeof uri === 'string' && uri.startsWith('data:image/')) {
+    const comma = uri.indexOf(',');
+    const mime = /^data:(image\/[a-z0-9.+-]+);base64$/i.exec(uri.slice(0, comma));
+    const length = uri.length - comma - 1;
+    if (mime && length > 0 && length <= maxInlinePhotoLength) {
+      const base64 = uri.slice(comma + 1);
+      if (/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
+        const file = new File(Paths.cache, 'upload-' + createClientId() + '.' + mime[1].slice(6));
+        return { file, mimeType: mime[1], base64 };
+      }
     }
-
-    if (photoInput.startsWith('data:image/')) {
-      return photoInput;
-    }
-
-    return null;
   }
-
-  if (typeof photoInput === 'object' && typeof photoInput.uri === 'string') {
-    const uri = photoInput.uri;
-    const fileName = uri.split('/').pop() || 'delivery-photo.jpg';
-    const extension = fileName.includes('.') ? fileName.split('.').pop().toLowerCase() : 'jpg';
-    const mimeType = extension === 'png' ? 'image/png' : 'image/jpeg';
-
-    return {
-      uri,
-      name: photoInput.fileName || fileName,
-      type: photoInput.type || mimeType,
-    };
-  }
-
-  return null;
-};
+  throw Object.assign(new Error('Invalid delivery photo format'), { retryable: false });
+}
 
 export const deliveryService = {
   // DELIVERY RETRIEVAL
@@ -99,52 +91,43 @@ export const deliveryService = {
   },
 
   async uploadPhoto(photoInput, sessionToken) {
-    const photoAsset = getPhotoAsset(photoInput);
-
-    if (!photoAsset) {
-      throw Object.assign(new Error('Invalid delivery photo format'), { retryable: false });
-    }
-
-    const formData = new FormData();
-    formData.append('image', photoAsset);
-    const privateName = typeof photoAsset.uri === 'string' && /\/delivery-photos\/([a-zA-Z0-9_-]+\.jpg)$/.exec(photoAsset.uri)?.[1];
+    const { file, mimeType, base64 } = prepareUploadPhoto(photoInput);
+    const privateName = /\/delivery-photos\/([a-zA-Z0-9_-]+\.jpg)$/.exec(file.uri)?.[1];
     const clientId = photoInput?.clientId || (privateName ? `legacy-proof:${privateName}` : null);
-    if (clientId) formData.append('clientId', clientId);
     const orderId = photoInput?.orderId || photoInput?.capture?.orderId;
-    if (orderId) formData.append('orderId', orderId);
-
     const token = sessionToken === undefined ? await AsyncStorage.getItem('token') : sessionToken;
-    const uploadUrl = `${api.defaults.baseURL}/upload/delivery-photo`;
+    const url = `${api.defaults.baseURL}/upload/delivery-photo`;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 30_000);
     let response;
-    let responseText;
     try {
-      response = await fetch(uploadUrl, {
-        method: 'POST',
-        headers: {
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          Accept: 'application/json',
-        },
-        body: formData,
+      if (base64) await file.write(base64, { encoding: 'base64' });
+      // Expo 58's fetch multipart encoder rejects RN URI descriptors. Native
+      // file upload streams both private JPEGs and content-provider URIs.
+      response = await file.upload(url, {
+        httpMethod: 'POST', uploadType: UploadType.MULTIPART, fieldName: 'image', mimeType,
+        parameters: { ...(clientId ? { clientId } : {}), ...(orderId ? { orderId } : {}) },
+        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), Accept: 'application/json' },
         signal: controller.signal,
       });
-      responseText = await response.text();
     } catch (error) {
       if (controller.signal.aborted) throw new Error('Photo upload timed out. Please try again.');
       throw error;
     } finally {
       clearTimeout(timeout);
+      if (base64) {
+        try { await file.delete(); } catch { /* The original inline proof is retained in its queue. */ }
+      }
     }
     let payload = null;
 
     try {
-      payload = responseText ? JSON.parse(responseText) : null;
+      payload = response.body ? JSON.parse(response.body) : null;
     } catch (error) {
       payload = null;
     }
 
-    if (!response.ok) {
+    if (response.status < 200 || response.status >= 300) {
       throw Object.assign(new Error(payload?.message || 'Photo upload failed'), { status: response.status });
     }
 

@@ -222,6 +222,28 @@ class NativeHarnessGuards(unittest.TestCase):
                  self.assertRaisesRegex(AssertionError, 'remained disabled'):
                 journey.tree()
 
+    def test_postfailure_diagnostics_match_original_owner_and_emit_only_safe_transport_facts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            journey.paired_diagnostic_identity = ('pickup', 'driver', 'action', 'photo', 1)
+            upload = {'method': 'POST', 'path': '/api/upload/delivery-photo'}
+            state = {'requests': [upload, upload], 'deliveries': [{'_id': 'pickup'}], 'photoReceipts': []}
+            item = {'deliveryId': 'pickup', 'operationId': 'action', 'data': {'photo': {'clientId': 'photo'}},
+                    'status': 'failed', 'retryable': True, 'error': 'SENSITIVE SERVER DETAIL', 'lastErrorStatus': 503}
+            with patch.object(journey, 'api', return_value=state), patch.object(journey, 'adb'), patch.object(
+                journey, 'read_paired_outbox', return_value={'accountKey': 'delivery_sync_queue:driver', 'item': item}
+            ):
+                journey.paired_failure_diagnostics()
+                self.assertEqual(journey.report['pairedFailureDiagnostics'], {
+                    'photoPosts': 1, 'pickupPosts': 0, 'originalPhotoReceipt': False, 'originalPickupReceipt': False,
+                    'originalReviewReceipt': False, 'queueState': 'failed', 'retryable': True, 'uploadUrlSaved': False,
+                    'httpStatus': 503, 'errorKind': 'other'})
+                self.assertNotIn('SENSITIVE', json.dumps(journey.report))
+                item['operationId'] = 'another-owner-action'
+                with self.assertRaisesRegex(AssertionError, 'queue identity differs'):
+                    journey.paired_failure_diagnostics()
+                self.assertNotIn('queueState', journey.report['pairedFailureDiagnostics'])
+
     def test_incorrect_paired_pickup_stops_before_permission_change_or_ready_marker(self):
         with tempfile.TemporaryDirectory() as directory:
             journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))

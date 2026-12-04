@@ -42,22 +42,21 @@ export async function loopbackAxiosAdapter(config) {
   return response;
 }
 
-export async function loopbackPhotoFetch(value, options) {
+export async function loopbackPhotoUpload(value, options) {
   loopbackUrl(value);
-  const parts = options.body?._parts;
-  if (!Array.isArray(parts)) throw new Error('Expected native FormData for the photo upload.');
+  if (this.uri !== 'file://synthetic/proof.jpg' || options.uploadType !== 1
+      || options.fieldName !== 'image' || options.mimeType !== 'image/jpeg') {
+    throw new Error('Unexpected native photo fixture or multipart contract.');
+  }
   const boundary = 'matter-synthetic-native-photo';
   const chunks = [];
-  for (const [name, part] of parts) {
-    chunks.push(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"`);
-    if (part && typeof part === 'object') {
-      if (part.uri !== 'file://synthetic/proof.jpg') throw new Error('Unexpected native photo fixture.');
-      chunks.push(`; filename="proof.jpg"\r\nContent-Type: image/jpeg\r\n\r\nsynthetic-private-jpeg-bytes\r\n`);
-    } else chunks.push(`\r\n\r\n${part}\r\n`);
+  for (const [key, value] of Object.entries(options.parameters)) {
+    chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`));
   }
-  chunks.push(`--${boundary}--\r\n`);
-  const body = chunks.join('');
-  const response = await requestLoopback(value, { method: options.method,
-    headers: { ...options.headers, 'Content-Type': `multipart/form-data; boundary=${boundary}`, 'Content-Length': Buffer.byteLength(body) }, body });
-  return { ok: response.status >= 200 && response.status < 300, status: response.status, text: async () => response.text };
+  chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="proof.jpg"\r\nContent-Type: image/jpeg\r\n\r\n`),
+    Buffer.from([0xff, 0xd8, 0x00, 0x80, 0xff, 0xd9]), Buffer.from(`\r\n--${boundary}--\r\n`));
+  const body = Buffer.concat(chunks);
+  const result = await requestLoopback(value, { method: options.httpMethod,
+    headers: { ...options.headers, 'Content-Type': `multipart/form-data; boundary=${boundary}`, 'Content-Length': body.length }, body });
+  return { status: result.status, body: result.text, headers: result.headers };
 }

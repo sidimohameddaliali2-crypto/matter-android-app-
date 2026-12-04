@@ -465,6 +465,11 @@ class Journey:
         except Exception as error:
             entry.update(status='failed', error=str(error))
             self.diagnostic(f'{len(self.report["steps"]):02d}-failed')
+            if name == 'paired_multi_bag' and hasattr(self, 'paired_diagnostic_identity'):
+                try:
+                    self.paired_failure_diagnostics()
+                except Exception as diagnostic_error:
+                    self.report['pairedFailureDiagnosticError'] = type(diagnostic_error).__name__
             raise
         finally:
             entry['finishedAt'] = utc_now()
@@ -965,6 +970,53 @@ class Journey:
                 raise AssertionError(f'Camera proof stopped before the installed app presented {control!r}.')
         self.wait_text('Enter QR Code Manually', exact=True)
 
+    def read_paired_outbox(self, order_id):
+        require(not self.adb('shell', 'pidof', PACKAGE, check=False), 'Cannot verify the queued pickup while its process is writing.')
+        root = '/data/data/' + PACKAGE + '/files'
+        databases = self.adb('shell', 'find', root, '-type', 'f', '-name', 'matter-offline.db').splitlines()
+        require(len(databases) == 1 and databases[0].startswith(root + '/'), 'Paired pickup requires the QA native SQLite outbox.')
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / 'matter-offline.db'
+            for suffix in ('', '-wal', '-shm'):
+                remote = databases[0] + suffix
+                if not suffix or self.adb('shell', 'test', '-f', remote, '&&', 'echo', 'present', check=False) == 'present':
+                    self.adb('pull', remote, str(db_path) + suffix)
+            with sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True) as db:
+                rows = db.execute('SELECT payload FROM outbox WHERE resource_id = ? AND kind = ?',
+                                  (order_id, 'completeDeliveryWithPhoto')).fetchall()
+        require(len(rows) == 1, 'Expected one durable multi-label pickup with its original photo.')
+        return json.loads(rows[0][0])
+
+    def paired_failure_diagnostics(self):
+        order_id, owner, operation, photo_id, baseline = self.paired_diagnostic_identity
+        state = self.api('/__fixture__/state')
+        requests = state['requests'][baseline:]
+        delivery = next(row for row in state['deliveries'] if row['_id'] == order_id)
+        details = delivery.get('collectionDetails') or {}
+        diag = {
+            'photoPosts': sum(r['method'] == 'POST' and r['path'] == '/api/upload/delivery-photo' for r in requests),
+            'pickupPosts': sum(r['method'] == 'POST' and r['path'] == '/api/deliveries/' + order_id + '/collect/v2' for r in requests),
+            'originalPhotoReceipt': any(row.get('orderId') == order_id and row.get('actor') == owner and row.get('clientId') == photo_id
+                                        for row in state['photoReceipts']),
+            'originalPickupReceipt': (details.get('completionReceipt') or {}).get('eventId') == operation,
+            'originalReviewReceipt': (details.get('syncReview') or {}).get('eventId') == operation,
+        }
+        self.report['pairedFailureDiagnostics'] = diag
+        self.adb('shell', 'am', 'force-stop', PACKAGE)
+        payload = self.read_paired_outbox(order_id)
+        item = payload['item']
+        require(payload.get('accountKey') == 'delivery_sync_queue:' + owner and item.get('deliveryId') == order_id
+                and item.get('operationId') == operation and item.get('data', {}).get('photo', {}).get('clientId') == photo_id,
+                'Postfailure queue identity differs from the original owner, pickup and photo.')
+        errors = {'Unsupported FormDataPart implementation': 'unsupported_multipart',
+                  'Network request failed': 'network', 'Photo upload timed out. Please try again.': 'upload_timeout',
+                  'Photo upload returned no image URL. Please try again.': 'missing_photo_url'}
+        status = item.get('status')
+        diag.update(queueState=status if status in ('pending', 'syncing', 'failed', 'waiting_auth', 'needs_review', 'synced') else 'unknown',
+                    retryable=item.get('retryable') is True, uploadUrlSaved=bool(item.get('data', {}).get('photoUrl')),
+                    httpStatus=item.get('lastErrorStatus') if isinstance(item.get('lastErrorStatus'), int) else None,
+                    errorKind=errors.get(item.get('error'), 'other') if item.get('error') else None)
+
     def paired_multi_bag(self):
         pickup = self.info.get('successPickup', {})
         order_id, name, bag_ids = pickup.get('id'), pickup.get('customerName'), pickup.get('bagIds')
@@ -1015,21 +1067,7 @@ class Journey:
         self.tap_node(self.scroll_to('Submit pickup'))
         self.wait_text(PENDING_TEXT)
         self.adb('shell', 'am', 'force-stop', PACKAGE)
-        require(not self.adb('shell', 'pidof', PACKAGE, check=False), 'Cannot verify the queued pickup while its process is writing.')
-        root = '/data/data/' + PACKAGE + '/files'
-        databases = self.adb('shell', 'find', root, '-type', 'f', '-name', 'matter-offline.db').splitlines()
-        require(len(databases) == 1 and databases[0].startswith(root + '/'), 'Paired pickup requires the QA native SQLite outbox.')
-        with tempfile.TemporaryDirectory() as directory:
-            db_path = Path(directory) / 'matter-offline.db'
-            for suffix in ('', '-wal', '-shm'):
-                remote = databases[0] + suffix
-                if not suffix or self.adb('shell', 'test', '-f', remote, '&&', 'echo', 'present', check=False) == 'present':
-                    self.adb('pull', remote, str(db_path) + suffix)
-            with sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True) as db:
-                rows = db.execute('SELECT payload FROM outbox WHERE resource_id = ? AND kind = ?',
-                                  (order_id, 'completeDeliveryWithPhoto')).fetchall()
-        require(len(rows) == 1, 'Expected one durable multi-label pickup with its original photo.')
-        payload = json.loads(rows[0][0])
+        payload = self.read_paired_outbox(order_id)
         item, owner = payload['item'], self.info['driverA']['id']
         data, operation_id = item['data'], item['operationId']
         photo, proof = data['photo'], data['proof']
@@ -1046,6 +1084,7 @@ class Journey:
         original = self.adb('exec-out', 'cat', photo_path, binary=True)
         require(original[:2] == bytes.fromhex('ffd8') and original[-2:] == bytes.fromhex('ffd9'), 'Saved camera proof is not a complete JPEG.')
         photo_hash = hashlib.sha256(original).hexdigest()
+        self.paired_diagnostic_identity = (order_id, owner, operation_id, photo['clientId'], len(before['requests']))
         require(not record(self.api('/__fixture__/state')).get('collectionDetails', {}).get('completionReceipt'),
                 'The pickup was acknowledged before reconnect.')
         self.adb('reverse', 'tcp:4011', 'tcp:4011')
