@@ -1,5 +1,7 @@
+import { File } from 'expo-file-system';
 // Regression tests for delivery parsing, offline recovery and notifications.
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import NativeFileSystem from '../node_modules/expo-file-system/build/ExpoFileSystem';
 import { configureStore } from '@reduxjs/toolkit';
 import api from '../src/services/api';
 import { deliveryService } from '../src/services/deliveryService';
@@ -78,29 +80,29 @@ describe('API services and offline operations', () => {
   test('delivery completes with top-level location and bag ID', async () => {
     api.post.mockResolvedValue({ data: { success: true } });
     await store().dispatch(completeDelivery({ deliveryId: 'a', proof: { verified: true }, bagId: 'BAG_0042', location: { lat: 25, lng: 55 } })).unwrap();
-    expect(api.post).toHaveBeenCalledWith('/deliveries/a/complete', { status: 'delivered', proof: { verified: true }, bagId: 'BAG_0042', location: { lat: 25, lng: 55 } });
+    expect(api.post).toHaveBeenCalledWith('/deliveries/a/complete', expect.objectContaining({ status: 'delivered', operationId: expect.any(String), proof: expect.objectContaining({ verified: false }), bagId: 'BAG_0042', location: { lat: 25, lng: 55 } }));
   });
   test('network failure queues completion and later retry succeeds', async () => {
     api.post.mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ data: {} });
     await store().dispatch(completeDelivery({ deliveryId: 'a', proof: {} }));
-    expect((await sync.getSyncQueue())[0].status).toBe('pending');
+    expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'failed', retryable: true });
     await sync.processSyncQueue();
     expect((await sync.getSyncQueue())[0].status).toBe('synced');
   });
-  test('failed sync items are retried without aborting the batch', async () => {
+  test('one dead connection defers remaining work and the next replay recovers the batch', async () => {
     await sync.addToSyncQueue('a', 'completeDelivery', {});
     await sync.addToSyncQueue('b', 'completeDelivery', {});
     api.post.mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ data: {} });
     await sync.processSyncQueue();
-    expect((await sync.getSyncQueue()).map(i => i.status)).toEqual(['failed', 'synced']);
+    expect((await sync.getSyncQueue()).map(i => i.status)).toEqual(['failed', 'pending']);
     await sync.processSyncQueue();
     expect((await sync.getSyncQueue()).map(i => i.status)).toEqual(['synced', 'synced']);
   });
-  test('HTTP 400 validation failure is not queued', async () => {
+  test('HTTP 400 validation failure retains evidence without automatic retry', async () => {
     api.post.mockRejectedValue(httpError(400));
     const result = await store().dispatch(completeDelivery({ deliveryId: 'a', proof: {} }));
     expect(result.meta.requestStatus).toBe('rejected');
-    expect(await sync.getSyncQueue()).toHaveLength(0);
+    expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'failed', retryable: false, lastErrorStatus: 400 });
   });
   test('offline QR bag return normalizes resource ID on retry', async () => {
     api.patch.mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ data: {} });
@@ -150,27 +152,58 @@ describe('API services and offline operations', () => {
     upload.mockRestore();
   });
   test('HTTP 200 upload missing URL is rejected', async () => {
-    const previousFetch = global.fetch;
-    global.fetch = jest.fn().mockResolvedValue({ ok: true, text: async () => '{"success":true}' });
+    const nativeUpload = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start')
+      .mockResolvedValue({ status: 200, body: '{"success":true}', headers: {} });
     try { await expect(deliveryService.uploadPhoto({ uri: 'file://a.jpg' })).rejects.toThrow('no image URL'); }
-    finally { global.fetch = previousFetch; }
+    finally { nativeUpload.mockRestore(); }
   });
 
   test('a stalled photo upload aborts and remains retryable', async () => {
     jest.useFakeTimers();
-    const previousFetch = global.fetch;
-    global.fetch = jest.fn((_url, { signal }) => new Promise((_, reject) => {
-      signal.addEventListener('abort', () => reject(new Error('Aborted')));
-    }));
+    let rejectNative;
+    const nativeUpload = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start')
+      .mockImplementation(() => new Promise((_, reject) => { rejectNative = reject; }));
+    const cancel = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'cancel')
+      .mockImplementation(() => rejectNative(new Error('Aborted')));
     try {
       const upload = deliveryService.uploadPhoto({ uri: 'file://a.jpg' }, 'test-token');
       const outcome = expect(upload).rejects.toThrow('Photo upload timed out');
       await jest.advanceTimersByTimeAsync(30_000);
       await outcome;
-      expect(global.fetch.mock.calls[0][1].signal.aborted).toBe(true);
+      expect(cancel).toHaveBeenCalledTimes(1);
     } finally {
-      global.fetch = previousFetch;
+      nativeUpload.mockRestore();
+      cancel.mockRestore();
     }
+  });
+
+  test.each(['file://documents/delivery-photos/old.jpg', 'content://photos/original.png'])(
+    'streams a legacy photo URI through the native multipart sender: %s', async uri => {
+      const sent = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start').mockResolvedValue({ status: 200, body: '{"url":"saved-url"}' });
+      try {
+        await expect(deliveryService.uploadPhoto(uri, 'test-token')).resolves.toBe('saved-url');
+        const [, file, options] = sent.mock.calls[0];
+        expect(file.uri).toBe(uri);
+        expect(options).toMatchObject({ httpMethod: 'POST', uploadType: 1, fieldName: 'image',
+          mimeType: uri.endsWith('.png') ? 'image/png' : 'image/jpeg', headers: { Authorization: 'Bearer test-token' } });
+        expect(options.parameters).toEqual(uri.startsWith('file:') ? { clientId: 'legacy-proof:old.jpg' } : {});
+      } finally { sent.mockRestore(); }
+    });
+
+  test('an old inline JPEG preserves original bytes and IDs and removes only its temporary copy', async () => {
+    const bytes = Buffer.from([0xff, 0xd8, 0x00, 0x80, 0xff, 0xd9]);
+    const write = jest.spyOn(File.prototype, 'write').mockImplementation(() => {});
+    const remove = jest.spyOn(File.prototype, 'delete').mockImplementation(() => {});
+    const send = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start').mockResolvedValue({ status: 200, body: '{"url":"saved-url"}' });
+    try {
+      const original = { uri: 'data:image/jpeg;base64,' + bytes.toString('base64'), clientId: 'original-photo', orderId: 'order' };
+      await expect(deliveryService.uploadPhoto(original, 'test-token')).resolves.toBe('saved-url');
+      expect(Buffer.from(write.mock.calls[0][0], 'base64')).toEqual(bytes);
+      expect(write.mock.calls[0][1]).toEqual({ encoding: 'base64' });
+      expect(send.mock.calls[0][2]).toMatchObject({ mimeType: 'image/jpeg', parameters: { clientId: 'original-photo', orderId: 'order' } });
+      expect(remove.mock.contexts[0]).toBe(send.mock.calls[0][1]);
+      expect(remove.mock.contexts[0].uri).toMatch(/\/upload-[^/]+\.jpeg$/);
+    } finally { write.mockRestore(); remove.mockRestore(); send.mockRestore(); }
   });
   test('clears only successfully synced items', async () => {
     const item = await sync.addToSyncQueue('a', 'completeDelivery', {});
@@ -181,7 +214,7 @@ describe('API services and offline operations', () => {
   });
   test('today endpoint falls back with correct UAE date range after 14:00', async () => {
     jest.useFakeTimers().setSystemTime(new Date('2026-10-13T10:01:00Z'));
-    api.get.mockRejectedValueOnce(new Error('missing route')).mockResolvedValue({ data: { deliveries: [] } });
+    api.get.mockRejectedValueOnce(httpError(404)).mockResolvedValue({ data: { deliveries: [] } });
     await driverService.getTodayDeliveries('driver');
     expect(api.get).toHaveBeenLastCalledWith('/deliveries', { params: { driverId: 'driver', dateFrom: '2026-10-12T20:00:00.000Z', dateTo: '2026-10-14T19:59:59.999Z', limit: 5000 } });
   });
@@ -260,7 +293,7 @@ describe('Session isolation and durable recovery', () => {
     s.dispatch(fetchDriverDeliveries.fulfilled({ deliveries: [{ _id: 'a', status: 'assigned', displayStatus: 'pending' }], meta: null }));
     api.post.mockRejectedValue(new Error('offline'));
     AsyncStorage.setItem.mockRejectedValueOnce(new Error('disk full'));
-    await expect(s.dispatch(completeDelivery({ deliveryId: 'a', proof: {} })).unwrap()).rejects.toContain('Could not save offline');
+    await expect(s.dispatch(completeDelivery({ deliveryId: 'a', proof: {} })).unwrap()).rejects.toContain('disk full');
     expect(s.getState().deliveries.deliveries[0].displayStatus).toBe('pending');
   });
   test('late fetch response cannot restore previous account data after reset', async () => {
@@ -328,7 +361,7 @@ describe('Bag custody replay', () => {
       expect(path).toBe('/bags/BAG-0042/return');
       expect(data).toEqual(expect.objectContaining({ bagId: 'BAG-0042', ...evidence }));
     }
-    expect((await sync.getSyncQueue())[0]).toEqual(expect.objectContaining({ status: 'synced', bagUnderReview: true }));
+    expect((await sync.getSyncQueue())[0]).toEqual(expect.objectContaining({ status: 'needs_review', collectionOpen: false, bagUnderReview: true }));
   });
 
   test.each(['completeDelivery', 'completeDeliveryWithPhoto'])('old %s submissions keep the ID but lose unsupported QR claims', async action => {

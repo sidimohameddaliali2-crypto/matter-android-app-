@@ -1,51 +1,122 @@
 import { createSlice, createAsyncThunk } from '@reduxjs/toolkit';
 import { driverService } from '../services/driverService';
-import { deliveryService } from '../services/deliveryService';
-import { completionRequestForServer } from '../services/cameraProof';
-import { bagReviewResponse } from '../utils/bagId';
-import { bagService } from '../services/bagService';
-import { offlineSyncService, isRetryableError } from '../services/offlineSyncService';
+import { offlineSyncService } from '../services/offlineSyncService';
 import { parseDeliveryResponse, attachDisplayStatus } from '../services/deliveryParser';
+import { loadWorklist, saveWorklist, dubaiServiceDate, worklistRevision } from '../services/worklistCache';
 
-const saveForRetry = async (error, deliveryId, action, data, rejectWithValue, session) => {
-  if (session !== offlineSyncService.getSessionGeneration()) return rejectWithValue('Session changed. Please try again.');
-  if (!isRetryableError(error)) return rejectWithValue(error.response?.data?.message || error.message || 'Request rejected');
-  try {
-    const queueItem = await offlineSyncService.addToSyncQueue(deliveryId, action, data, session);
-    return { queued: true, queueItem };
-  } catch (storageError) {
-    return rejectWithValue('Could not save offline. Please try again: ' + storageError.message);
-  }
+const rememberQueueItem = (state, item) => {
+  const existing = state.syncQueue.find(entry => entry.id === item.id);
+  // A fast automatic sender can finish before the local-first thunk resolves.
+  // Never replace its acknowledgement with the thunk's earlier pending copy.
+  if ((existing?.revision || 0) > (item.revision || 0)) return;
+  state.syncQueue = [...state.syncQueue.filter(entry => entry.id !== item.id), item];
 };
-const setLocalStatus = (state, id, status) => {
+
+const setLocalStatus = (state, id, status, syncState = null) => {
   for (const list of [state.deliveries, state.allDeliveries, state.history]) {
     const delivery = list.find(d => d._id === id || d.id === id);
-    if (delivery) Object.assign(delivery, attachDisplayStatus({ ...delivery, status }));
+    if (delivery) Object.assign(delivery, attachDisplayStatus({ ...delivery,
+      serverStatus: syncState === 'synced' ? status : delivery.serverStatus || delivery.status, status,
+      localSyncStatus: syncState,
+    }));
   }
 };
 const applyQueue = (state, queue) => {
   for (const item of queue) {
+    if (item.collectionOpen || (item.retryable === false && item.status !== 'synced')) {
+      for (const list of [state.deliveries, state.allDeliveries, state.history]) {
+        const delivery = list.find(d => (d._id || d.id) === item.deliveryId);
+        if (delivery) Object.assign(delivery, attachDisplayStatus({ ...delivery,
+          status: delivery.serverStatus || delivery.status, localSyncStatus: item.status }));
+      }
+      continue;
+    }
     if (item.data?.proof?.type === 'bag_collection' && item.status !== 'synced') continue;
-    if (item.collectionOpen || (item.retryable === false && item.status !== 'synced')) continue;
-    if (item.action === 'completeDelivery' || item.action === 'completeDeliveryWithPhoto') setLocalStatus(state, item.deliveryId, 'delivered');
-    else if (item.action === 'updateStatus') setLocalStatus(state, item.deliveryId, item.data.status);
+    if (item.action === 'completeDelivery' || item.action === 'completeDeliveryWithPhoto') {
+      setLocalStatus(state, item.deliveryId, item.confirmedStatus || 'delivered', item.status);
+    } else if (item.action === 'updateStatus') setLocalStatus(state, item.deliveryId, item.confirmedStatus || item.data.status, item.status);
   }
 };
+const syncSummary = (state, queue, error = null) => {
+  state.syncQueue = queue;
+  applyQueue(state, queue);
+  state.syncStatus = error || queue.some(item => item.status === 'failed') ? 'error' : 'idle';
+  state.syncError = error || (queue.some(item => item.status === 'waiting_auth')
+    ? 'Sign in again to send your saved actions.'
+    : queue.some(item => item.status === 'failed' && item.retryable === false)
+      ? 'A saved action needs correction. Its evidence is still on this phone.'
+      : queue.some(item => item.status === 'failed') ? 'Saved actions will retry automatically when a connection is available.' : null);
+};
+export const WORKLIST_REQUEST_SUPERSEDED = 'WORKLIST_REQUEST_SUPERSEDED';
 // Async thunks
 export const fetchDriverDeliveries = createAsyncThunk(
   'deliveries/fetchDriverDeliveries',
-  async (driverId, { rejectWithValue }) => {
+  async (driverId, { rejectWithValue, dispatch, requestId, getState }) => {
+    const owner = offlineSyncService.getAccountId();
+    const generation = offlineSyncService.getSessionGeneration();
+    const staleRequest = () => {
+      if (generation !== offlineSyncService.getSessionGeneration() || owner !== offlineSyncService.getAccountId()) {
+        return { code: 'WORKLIST_ACCOUNT_CHANGED', message: 'Driver changed. Please refresh your worklist.' };
+      }
+      if (requestId !== getState().deliveries.requests.fetchDriverDeliveries) {
+        return { code: WORKLIST_REQUEST_SUPERSEDED, message: 'A newer worklist request replaced this refresh.' };
+      }
+      return null;
+    };
+    let cached;
+    let cacheError;
+    try { cached = await loadWorklist(owner, driverId); } catch (error) { cacheError = error.message; }
+    const staleBeforeRead = staleRequest();
+    if (staleBeforeRead) return rejectWithValue(staleBeforeRead);
+    const queue = await offlineSyncService.getSyncQueue();
+    const staleAfterQueue = staleRequest();
+    if (staleAfterQueue) return rejectWithValue(staleAfterQueue);
+    const viewFor = (deliveries, savedQueue = queue) => {
+      const view = { deliveries: deliveries.map(d => attachDisplayStatus({ ...d, serverStatus: d.status })), allDeliveries: [], history: [] };
+      applyQueue(view, savedQueue);
+      return view.deliveries;
+    };
+    if (cached && !getState().deliveries.worklistStatus) dispatch({ type: 'deliveries/worklistRestored', payload: { ...cached, deliveries: viewFor(cached.deliveries), queue }, meta: { requestId } });
     try {
+      const sinceRevision = await worklistRevision(owner);
+      const staleBeforeRequest = staleRequest();
+      if (staleBeforeRequest) return rejectWithValue(staleBeforeRequest);
       const response = await driverService.getTodayDeliveries(driverId);
+      const staleAfterResponse = staleRequest();
+      if (staleAfterResponse) return rejectWithValue(staleAfterResponse);
       const { deliveries: rawDeliveries, meta } = parseDeliveryResponse(response);
-      const deliveriesArray = Array.isArray(rawDeliveries) ? rawDeliveries : [];
-      const deliveries = deliveriesArray.map(attachDisplayStatus);
-      const queue = await offlineSyncService.getSyncQueue();
-      const view = { deliveries, allDeliveries: [], history: [] };
-      applyQueue(view, queue.filter(item => item.status !== 'synced'));
-      return { deliveries: view.deliveries, meta, queue };
+      let deliveries = Array.isArray(rawDeliveries) ? rawDeliveries : [];
+      const fetchedAt = new Date().toISOString();
+      let warning = null;
+      try {
+        const saved = await saveWorklist(owner, driverId, deliveries, meta, Date.now(), sinceRevision);
+        if (saved) deliveries = saved.deliveries;
+      }
+      catch { warning = 'Stops loaded, but this phone could not save them for offline use. Free storage and refresh.'; }
+      const staleAfterSave = staleRequest();
+      if (staleAfterSave) return rejectWithValue(staleAfterSave);
+      const latestQueue = await offlineSyncService.getSyncQueue();
+      const staleBeforeSuccess = staleRequest();
+      if (staleBeforeSuccess) return rejectWithValue(staleBeforeSuccess);
+      const view = { deliveries: deliveries.map(d => attachDisplayStatus({ ...d, serverStatus: d.status })), allDeliveries: [], history: [] };
+      applyQueue(view, latestQueue);
+      return { deliveries: view.deliveries, meta, queue: latestQueue, worklistStatus: {
+        source: 'server', fetchedAt, serviceDate: dubaiServiceDate(), stale: false, warning,
+      } };
     } catch (error) {
-      return rejectWithValue(error.response?.data?.message || 'Failed to load deliveries');
+      const staleAfterFailure = staleRequest();
+      if (staleAfterFailure) return rejectWithValue(staleAfterFailure);
+      if ([401, 403].includes(error?.response?.status)) return rejectWithValue({ permissionDenied: true, message: 'Please sign in with permission to view these stops.' });
+      if (cached) {
+        const latestQueue = await offlineSyncService.getSyncQueue();
+        const staleBeforeCache = staleRequest();
+        if (staleBeforeCache) return rejectWithValue(staleBeforeCache);
+        const latestCache = await loadWorklist(owner, driverId);
+        const staleAfterCache = staleRequest();
+        if (staleAfterCache) return rejectWithValue(staleAfterCache);
+        return { ...latestCache, deliveries: viewFor(latestCache.deliveries, latestQueue), queue: latestQueue };
+      }
+      return rejectWithValue(cacheError || error.response?.data?.message || 'No saved stops are available. Connect once to load your worklist.');
     }
   }
 );
@@ -80,62 +151,78 @@ export const fetchDeliveryHistory = createAsyncThunk(
   }
 );
 
-// COMPLETE DELIVERY - submit delivery completion
+// Screen focus, foreground refresh and invalidations share the same read.
+const activeWorklistReads = new WeakMap();
+export const refreshDriverWorklist = (driverId, afterCurrent = false, mayRefresh = () => true) => dispatch => {
+  const generation = offlineSyncService.getSessionGeneration();
+  const existing = activeWorklistReads.get(dispatch);
+  if (existing?.generation === generation && existing.driverId === driverId) {
+    if (afterCurrent) existing.followUp = mayRefresh;
+    return existing.promise;
+  }
+  const active = { generation, driverId, followUp: null };
+  activeWorklistReads.set(dispatch, active);
+  active.promise = (async () => {
+    let result;
+    try {
+      do {
+        active.followUp = null;
+        try {
+          result = await dispatch(fetchDriverDeliveries(driverId)).unwrap();
+        } catch (error) {
+          if (!active.followUp?.() || generation !== offlineSyncService.getSessionGeneration()) throw error;
+        }
+      } while (active.followUp?.() && generation === offlineSyncService.getSessionGeneration());
+      return result;
+    } finally {
+      if (activeWorklistReads.get(dispatch) === active) activeWorklistReads.delete(dispatch);
+    }
+  })();
+  return active.promise;
+};
+
+// Persist the original event before starting any network request. UI callers
+// use background=true so the driver can continue immediately after the write.
 export const completeDelivery = createAsyncThunk(
   'deliveries/complete',
-  async ({ deliveryId, proof, photo, photoUrl, bagId, location }, { rejectWithValue }) => {
+  async ({ deliveryId, proof, photo, photoUrl, bagId, location, stopType, expectedScheduledTime, noBagsAvailable, reportedQuantity, incompleteIdentification, operationId, background = false }, { rejectWithValue }) => {
     const session = offlineSyncService.getSessionGeneration();
-    const payload = {
-      status: 'delivered', proof, ...(photoUrl && { photoUrl }),
-      ...(bagId && { bagId }), ...(location && { location }),
-    };
     try {
-      return await deliveryService.completeDelivery(deliveryId, completionRequestForServer(payload));
-    } catch (error) {
-      const review = bagReviewResponse(error);
-      const action = photo ? 'completeDeliveryWithPhoto' : 'completeDelivery';
-      const saved = photo ? { ...payload, photo } : payload;
-      if (review) {
-        try {
-          const queueItem = await offlineSyncService.addToSyncQueue(deliveryId, action, saved, session, review);
-          return { collectionOpen: true, queueItem };
-        } catch (storageError) {
-          return rejectWithValue('Could not save the collection review on this device. ' + storageError.message);
-        }
-      }
-      return saveForRetry(error, deliveryId, action, saved, rejectWithValue, session);
-    }
+      if (noBagsAvailable === true && stopType !== 'Collection') throw new Error('No-bag reports are only available for Collection stops.');
+      if (reportedQuantity != null && (!Number.isInteger(reportedQuantity) || reportedQuantity < 0 || reportedQuantity > 100 ||
+          (noBagsAvailable === true ? reportedQuantity !== 0 : reportedQuantity === 0))) throw new Error('Invalid pickup quantity.');
+      const payload = { status: 'delivered', proof,
+        ...(stopType === 'Collection' && reportedQuantity !== undefined && { reportedQuantity }),
+        ...(stopType === 'Collection' && incompleteIdentification !== undefined && { incompleteIdentification }),
+        ...(stopType === 'Collection' && operationId && { operationId }), ...(photo && { photo }), ...(photoUrl && { photoUrl }),
+        ...(bagId && { bagId }), ...(location && { location }), ...(stopType && { stopType }),
+        ...(expectedScheduledTime && { expectedScheduledTime }), ...(noBagsAvailable === true && { noBagsAvailable: true }),
+      };
+      const item = await offlineSyncService.addToSyncQueue(deliveryId, photo ? 'completeDeliveryWithPhoto' : 'completeDelivery', payload, session);
+      return await offlineSyncService.submitQueued(item, { background });
+    } catch (error) { return rejectWithValue(error?.message || 'Could not save this action on the phone. Please try again.'); }
   }
 );
 
-// UPDATE DELIVERY STATUS - generic status transition (e.g. reporting a
-// failed stop, or retrying one back to pending)
 export const updateDeliveryStatus = createAsyncThunk(
   'deliveries/updateStatus',
-  async ({ deliveryId, status, proof }, { rejectWithValue }) => {
-    const session = offlineSyncService.getSessionGeneration();
+  async ({ deliveryId, status, proof, background = false }, { rejectWithValue }) => {
     try {
-      const response = await deliveryService.updateDeliveryStatus(deliveryId, status, proof);
-      return response;
-    } catch (error) {
-      return saveForRetry(error, deliveryId, 'updateStatus', { status, proof }, rejectWithValue, session);
-    }
+      const item = await offlineSyncService.addToSyncQueue(deliveryId, 'updateStatus', { status, proof });
+      return await offlineSyncService.submitQueued(item, { background });
+    } catch (error) { return rejectWithValue(error?.message || 'Could not save this action on the phone.'); }
   }
 );
 
-// RETURN BAG - submit bag return
 export const returnBag = createAsyncThunk(
   'deliveries/returnBag',
-  async ({ bagId, notes, photoUrl, acquisition, eventId }, { rejectWithValue }) => {
-    const session = offlineSyncService.getSessionGeneration();
+  async ({ bagId, notes, photoUrl, acquisition, eventId, occurredAt, occurredAtSource, background = false }, { rejectWithValue }) => {
     try {
-      const response = await bagService.returnBag(bagId, notes, photoUrl, { acquisition, eventId });
-      return response;
-    } catch (error) {
-      const review = bagReviewResponse(error);
-      if (review) return review;
-      return saveForRetry(error, bagId, 'returnBag', { bagId, notes, photoUrl, acquisition, eventId }, rejectWithValue, session);
-    }
+      const item = await offlineSyncService.addToSyncQueue(bagId, 'returnBag', {
+        bagId, notes, photoUrl, acquisition, eventId, occurredAt, occurredAtSource,
+      });
+      return await offlineSyncService.submitQueued(item, { background });
+    } catch (error) { return rejectWithValue(error?.message || 'Could not save this collection on the phone.'); }
   }
 );
 
@@ -163,6 +250,7 @@ const deliveriesSlice = createSlice({
     allDeliveries: [],
     history: [],
     meta: null,
+    worklistStatus: null,
     loading: false,
     error: null,
     showTodayOnly: true,
@@ -190,11 +278,22 @@ const deliveriesSlice = createSlice({
     clearError: (state) => {
       state.error = null;
     },
+    queueReconciled: (state, action) => {
+      syncSummary(state, action.payload.queue || state.syncQueue, action.payload.error);
+    },
+    worklistRestored: (state, action) => {
+      if (state.requests.fetchDriverDeliveries !== action.meta.requestId) return;
+      state.deliveries = action.payload.deliveries;
+      state.meta = action.payload.meta;
+      state.worklistStatus = action.payload.worklistStatus;
+      if (action.payload.queue) syncSummary(state, action.payload.queue);
+      state.loading = false;
+    },
     setSyncQueue: (state, action) => {
       state.syncQueue = action.payload;
     },
     recordQueuedAction: (state, action) => {
-      state.syncQueue = [...state.syncQueue.filter(i => i.id !== action.payload.id), action.payload];
+      rememberQueueItem(state, action.payload);
       if (action.payload.status === 'collection_closed') {
         setLocalStatus(state, action.payload.deliveryId, action.payload.confirmedCollectionStatus);
       } else {
@@ -212,7 +311,7 @@ const deliveriesSlice = createSlice({
       .addCase(fetchDriverDeliveries.pending, (state, action) => {
         if (!state.requests) state.requests = {};
         state.requests.fetchDriverDeliveries = action.meta.requestId;
-        state.loading = true;
+        state.loading = !state.worklistStatus;
         state.error = null;
       })
       .addCase(fetchDriverDeliveries.fulfilled, (state, action) => {
@@ -220,12 +319,14 @@ const deliveriesSlice = createSlice({
         state.loading = false;
         state.deliveries = action.payload.deliveries;
         state.meta = action.payload.meta;
-        if (action.payload.queue) state.syncQueue = action.payload.queue;
+        state.worklistStatus = action.payload.worklistStatus || null;
+        if (action.payload.queue) syncSummary(state, action.payload.queue);
       })
       .addCase(fetchDriverDeliveries.rejected, (state, action) => {
         if (action.meta.requestId && state.requests?.fetchDriverDeliveries !== action.meta.requestId) return;
         state.loading = false;
-        state.error = action.payload;
+        state.error = action.payload?.message || action.payload;
+        if (action.payload?.permissionDenied) { state.deliveries = []; state.worklistStatus = null; }
       })
       // Fetch all deliveries
       .addCase(fetchAllDeliveries.pending, (state, action) => {
@@ -271,8 +372,8 @@ const deliveriesSlice = createSlice({
       .addCase(completeDelivery.fulfilled, (state, action) => {
         if (action.meta.requestId && !state.requests?.completeDelivery?.includes(action.meta.requestId)) return;
         state.requests.completeDelivery = (state.requests.completeDelivery || []).filter(id => id !== action.meta.requestId);
-        if (!action.payload?.collectionOpen && !(action.payload?.queued && action.meta.arg.proof?.type === 'bag_collection')) setLocalStatus(state, action.meta.arg.deliveryId, 'delivered');
-        if (action.payload?.queueItem) state.syncQueue = [...state.syncQueue.filter(i => i.id !== action.payload.queueItem.id), action.payload.queueItem];
+        if (!action.payload?.collectionOpen && !(action.payload?.queued && action.meta.arg.proof?.type === 'bag_collection')) setLocalStatus(state, action.meta.arg.deliveryId, action.payload?.queueItem?.confirmedStatus || 'delivered', action.payload?.queueItem?.status || 'synced');
+        if (action.payload?.queueItem) { rememberQueueItem(state, action.payload.queueItem); applyQueue(state, state.syncQueue); }
         state.syncStatus = 'idle';
         state.syncError = null;
       })
@@ -291,8 +392,8 @@ const deliveriesSlice = createSlice({
       .addCase(updateDeliveryStatus.fulfilled, (state, action) => {
         if (action.meta.requestId && !state.requests?.updateDeliveryStatus?.includes(action.meta.requestId)) return;
         state.requests.updateDeliveryStatus = (state.requests.updateDeliveryStatus || []).filter(id => id !== action.meta.requestId);
-        setLocalStatus(state, action.meta.arg.deliveryId, action.meta.arg.status);
-        if (action.payload?.queueItem) state.syncQueue = [...state.syncQueue.filter(i => i.id !== action.payload.queueItem.id), action.payload.queueItem];
+        setLocalStatus(state, action.meta.arg.deliveryId, action.meta.arg.status, action.payload?.queueItem?.status || 'synced');
+        if (action.payload?.queueItem) { rememberQueueItem(state, action.payload.queueItem); applyQueue(state, state.syncQueue); }
         state.syncStatus = 'idle';
         state.syncError = null;
       })
@@ -311,7 +412,7 @@ const deliveriesSlice = createSlice({
       .addCase(returnBag.fulfilled, (state, action) => {
         if (action.meta.requestId && !state.requests?.returnBag?.includes(action.meta.requestId)) return;
         state.requests.returnBag = (state.requests.returnBag || []).filter(id => id !== action.meta.requestId);
-        if (action.payload?.queueItem) state.syncQueue = [...state.syncQueue.filter(i => i.id !== action.payload.queueItem.id), action.payload.queueItem];
+        if (action.payload?.queueItem) rememberQueueItem(state, action.payload.queueItem);
         state.syncStatus = 'idle';
         state.syncError = null;
       })
@@ -329,14 +430,7 @@ const deliveriesSlice = createSlice({
       })
       .addCase(processSyncQueue.fulfilled, (state, action) => {
         if (action.meta.requestId && state.requests?.processSyncQueue !== action.meta.requestId) return;
-        state.syncStatus = 'idle';
-        state.syncError = null;
-        state.syncQueue = action.payload;
-        applyQueue(state, action.payload);
-        if (action.payload.some(item => item.status === 'failed')) {
-          state.syncStatus = 'error';
-          state.syncError = 'Some saved actions could not be synced. Pull to refresh to retry.';
-        }
+        syncSummary(state, action.payload);
       })
       .addCase(processSyncQueue.rejected, (state, action) => {
         if (action.meta.requestId && state.requests?.processSyncQueue !== action.meta.requestId) return;

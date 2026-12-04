@@ -38,6 +38,24 @@ export class MemoryOfflineRepository implements OfflineRepository {
     return removed;
   }
 
+  async listPendingGps(ownerKey: string, limit: number): Promise<GpsPoint[]> {
+    return [...this.gps.values()].filter(point => point.ownerKey === ownerKey && point.synced === 0)
+      .sort(compareRecorded).slice(0, Math.max(1, Math.min(100, Math.floor(limit) || 1))).map(clone);
+  }
+
+  async countPendingGps(ownerKey: string): Promise<number> {
+    return [...this.gps.values()].filter(point => point.ownerKey === ownerKey && point.synced === 0).length;
+  }
+
+  async acknowledgeGps(ownerKey: string, clientIds: string[]): Promise<number> {
+    let changed = 0;
+    for (const id of new Set(clientIds.slice(0, 100))) {
+      const point = this.gps.get(id);
+      if (point?.ownerKey === ownerKey && point.synced === 0) { point.synced = 1; changed += 1; }
+    }
+    return changed;
+  }
+
   async enqueueOutbox(item: OutboxItem): Promise<{ item: OutboxItem; created: boolean }> {
     const existing = this.outbox.get(item.clientId);
     if (existing) return { item: clone(existing), created: false };
@@ -82,6 +100,12 @@ export class MemoryOfflineRepository implements OfflineRepository {
     return [...this.outbox.values()].some(row => isLegacyQueueKind(row.kind) && typeof row.payload.accountKey === 'string');
   }
 
+  async listAccountOutboxKeys(): Promise<string[]> {
+    const keys = [...this.outbox.values()].filter(row => isLegacyQueueKind(row.kind)).map(row => row.payload.accountKey);
+    if (keys.some(key => typeof key !== 'string' || !key)) throw new Error('Saved photo ownership could not be checked. Original files were kept.');
+    return [...new Set(keys as string[])];
+  }
+
   async listAccountOutbox(accountKey: string): Promise<OutboxItem[]> {
     return [...this.outbox.values()]
       .filter(row => isLegacyQueueKind(row.kind) && row.payload.accountKey === accountKey)
@@ -114,6 +138,16 @@ export class MemoryOfflineRepository implements OfflineRepository {
   async insertPhoto(photo: PhotoRecord): Promise<void> {
     if (this.photos.has(photo.clientId)) return;
     this.photos.set(photo.clientId, clone(photo));
+  }
+
+  async getPhoto(clientId: string): Promise<PhotoRecord | null> {
+    const photo = this.photos.get(clientId);
+    return photo ? clone(photo) : null;
+  }
+
+  async getNextPendingPhoto(ownerAccount: string): Promise<PhotoRecord | null> {
+    return (await this.listPhotos()).find(photo => photo.ownerAccount === ownerAccount &&
+      ['pending', 'syncing'].includes(photo.status) && photo.localUri && !photo.serverUrl) ?? null;
   }
 
   async updatePhoto(clientId: string, patch: Partial<PhotoRecord>): Promise<void> {

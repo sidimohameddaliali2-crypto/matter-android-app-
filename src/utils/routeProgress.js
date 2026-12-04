@@ -14,7 +14,7 @@ export function distanceMeters(a, b) {
   const x =
     Math.sin(dLat / 2) ** 2 +
     Math.cos(toRad(a.latitude)) * Math.cos(toRad(b.latitude)) * Math.sin(dLng / 2) ** 2;
-  return 2 * EARTH_RADIUS_M * Math.asin(Math.sqrt(x));
+  return 2 * EARTH_RADIUS_M * Math.asin(Math.sqrt(Math.min(1, x)));
 }
 
 // Compass bearing in degrees [0, 360) from point a to point b.
@@ -35,36 +35,24 @@ export function cumulativeDistances(points) {
   return cum;
 }
 
-// Projects `position` onto the closest point of segment [a, b], returning
-// { point, distanceAlongSegment, distanceToPolyline }.
-function projectOntoSegment(position, a, b) {
-  const segLen = distanceMeters(a, b);
-  if (segLen === 0) {
-    return { point: a, distanceAlongSegment: 0, distanceToPolyline: distanceMeters(position, a) };
+// Route geometry stays constant between directions responses. Compute its
+// trigonometry and cumulative distances once, not again for every GPS fix.
+export function preparePolyline(polyline) {
+  if (!Array.isArray(polyline) || polyline.length < 2) return null;
+  let distance = 0;
+  const segments = [];
+  for (let i = 1; i < polyline.length; i++) {
+    const a = polyline[i - 1];
+    const b = polyline[i];
+    const length = distanceMeters(a, b);
+    const lngScale = (Math.PI / 180) * Math.cos(toRad(a.latitude)) * EARTH_RADIUS_M;
+    const latScale = (Math.PI / 180) * EARTH_RADIUS_M;
+    const x = (b.longitude - a.longitude) * lngScale;
+    const y = (b.latitude - a.latitude) * latScale;
+    segments.push({ a, b, length, startDistance: distance, lngScale, latScale, x, y, lengthSquared: x * x + y * y });
+    distance += length;
   }
-
-  // Equirectangular approximation (fine at city scale) so this stays cheap
-  // plain-number math rather than full great-circle projection.
-  const toXY = (p) => ({
-    x: toRad(p.longitude - a.longitude) * Math.cos(toRad(a.latitude)) * EARTH_RADIUS_M,
-    y: toRad(p.latitude - a.latitude) * EARTH_RADIUS_M
-  });
-  const pA = { x: 0, y: 0 };
-  const pB = toXY(b);
-  const pP = toXY(position);
-
-  const abLenSq = pB.x ** 2 + pB.y ** 2 || 1;
-  let t = (pP.x * pB.x + pP.y * pB.y) / abLenSq;
-  t = Math.max(0, Math.min(1, t));
-
-  const proj = { x: pB.x * t, y: pB.y * t };
-  const point = {
-    latitude: a.latitude + (b.latitude - a.latitude) * t,
-    longitude: a.longitude + (b.longitude - a.longitude) * t
-  };
-  const distanceToPolyline = Math.hypot(pP.x - proj.x, pP.y - proj.y);
-
-  return { point, distanceAlongSegment: segLen * t, distanceToPolyline };
+  return { polyline, segments };
 }
 
 /**
@@ -73,22 +61,20 @@ function projectOntoSegment(position, a, b) {
  * Returns { point, distanceTravelled, distanceOffRoute } in meters, or null
  * for a polyline with fewer than 2 points.
  */
-export function nearestPointOnPolyline(position, polyline) {
+export function nearestPointOnPolyline(position, polyline, prepared) {
   if (!Array.isArray(polyline) || polyline.length < 2) return null;
-
-  const cum = cumulativeDistances(polyline);
+  const geometry = prepared?.polyline === polyline ? prepared : preparePolyline(polyline);
   let best = null;
-
-  for (let i = 1; i < polyline.length; i++) {
-    const { point, distanceAlongSegment, distanceToPolyline } = projectOntoSegment(
-      position,
-      polyline[i - 1],
-      polyline[i]
-    );
+  for (const segment of geometry.segments) {
+    const { a, b, length, startDistance, lngScale, latScale, x, y, lengthSquared } = segment;
+    const px = (position.longitude - a.longitude) * lngScale;
+    const py = (position.latitude - a.latitude) * latScale;
+    const t = lengthSquared ? Math.max(0, Math.min(1, (px * x + py * y) / lengthSquared)) : 0;
+    const distanceToPolyline = length === 0 ? distanceMeters(position, a) : Math.hypot(px - x * t, py - y * t);
     if (!best || distanceToPolyline < best.distanceOffRoute) {
       best = {
-        point,
-        distanceTravelled: cum[i - 1] + distanceAlongSegment,
+        point: { latitude: a.latitude + (b.latitude - a.latitude) * t, longitude: a.longitude + (b.longitude - a.longitude) * t },
+        distanceTravelled: startDistance + length * t,
         distanceOffRoute: distanceToPolyline
       };
     }

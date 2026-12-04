@@ -10,7 +10,7 @@ import { addNotification } from '../store/notificationsSlice';
 
 const Stack = createStackNavigator();
 
-const AppNavigator = () => {
+const AppNavigator = ({ invalidateWorklist }) => {
   const { user, loading } = useAuth();
   const dispatch = useDispatch();
 
@@ -24,6 +24,7 @@ const AppNavigator = () => {
   useEffect(() => {
     const subscription = Notifications.addNotificationReceivedListener((event) => {
       const content = event?.request?.content;
+      invalidateWorklist?.();
       dispatch(addNotification({
         id: event?.request?.identifier,
         title: content?.title,
@@ -33,7 +34,7 @@ const AppNavigator = () => {
       }));
     });
     return () => subscription.remove();
-  }, [dispatch]);
+  }, [dispatch, invalidateWorklist]);
 
   if (loading) {
     return <LoadingScreen />;

@@ -124,6 +124,15 @@ export async function migrateDatabase(db: SqlDatabase): Promise<void> {
       await db.execAsync('CREATE INDEX idx_gps_owner_latest ON gps_points (owner_key, recorded_at, client_id)');
       await db.execAsync('PRAGMA user_version = 2');
     });
+    version = 2;
+  }
+  if (version < 3) {
+    await db.withTransactionAsync(async () => {
+      await db.execAsync('CREATE INDEX IF NOT EXISTS idx_gps_owner_pending ON gps_points (owner_key, synced, recorded_at, client_id)');
+      await db.execAsync('CREATE INDEX IF NOT EXISTS idx_photos_owner_pending ON photos (owner_account, status, created_at)');
+      await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_outbox_account ON outbox (json_extract(payload, '$.accountKey')) WHERE kind IN (${LEGACY_KIND_SQL})`);
+      await db.execAsync('PRAGMA user_version = 3');
+    });
   }
 }
 
@@ -148,12 +157,13 @@ function mapGps(row: GpsRow): GpsPoint {
 }
 
 function mapOutbox(row: OutboxRow): OutboxItem {
-  let payload: Record<string, unknown> = {};
+  let payload: Record<string, unknown>;
   try {
     const parsed = JSON.parse(row.payload) as unknown;
-    if (parsed && typeof parsed === 'object') payload = parsed as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid payload');
+    payload = parsed as Record<string, unknown>;
   } catch {
-    payload = {};
+    throw new Error('Saved offline actions could not be read safely. Your original data was kept.');
   }
   return {
     clientId: row.client_id,
@@ -243,6 +253,31 @@ export class SqliteOfflineRepository implements OfflineRepository {
     return result.changes ?? 0;
   }
 
+  async listPendingGps(ownerKey: string, limit: number): Promise<GpsPoint[]> {
+    const rows = await this.db.getAllAsync<GpsRow>(
+      'SELECT * FROM gps_points WHERE owner_key = ? AND synced = 0 ORDER BY recorded_at, client_id LIMIT ?',
+      ownerKey, Math.max(1, Math.min(100, Math.floor(limit) || 1))
+    );
+    return rows.map(mapGps);
+  }
+
+  async countPendingGps(ownerKey: string): Promise<number> {
+    const row = await this.db.getFirstAsync<{ total: number }>(
+      'SELECT COUNT(*) AS total FROM gps_points WHERE owner_key = ? AND synced = 0', ownerKey
+    );
+    return Number(row?.total ?? 0);
+  }
+
+  async acknowledgeGps(ownerKey: string, clientIds: string[]): Promise<number> {
+    const ids = [...new Set(clientIds.filter(id => typeof id === 'string').slice(0, 100))];
+    if (!ids.length) return 0;
+    const result = await this.db.runAsync(
+      `UPDATE gps_points SET synced = 1 WHERE owner_key = ? AND synced = 0 AND client_id IN (${ids.map(() => '?').join(',')})`,
+      ownerKey, ...ids
+    );
+    return result.changes ?? 0;
+  }
+
   async enqueueOutbox(item: OutboxItem): Promise<{ item: OutboxItem; created: boolean }> {
     const existing = await this.getOutbox(item.clientId);
     if (existing) return { item: existing, created: false };
@@ -278,15 +313,23 @@ export class SqliteOfflineRepository implements OfflineRepository {
 
   async replaceAccountOutbox(accountKey: string, rows: OutboxItem[]): Promise<void> {
     await this.db.withTransactionAsync(async () => {
-      await this.connection.runAsync(
-        `DELETE FROM outbox
-         WHERE json_extract(payload, '$.accountKey') = ?
-           AND kind IN (${LEGACY_KIND_SQL})`,
-        accountKey
-      );
-      // All previous rows for this account were deleted inside this transaction.
-      // A remaining client ID belongs to another queue and must not be replaced.
-      for (const row of rows) await this.insertOutbox(row, false, this.connection);
+      const previous = await this.connection.getAllAsync<OutboxRow>(
+        `SELECT * FROM outbox WHERE json_extract(payload, '$.accountKey') = ? AND kind IN (${LEGACY_KIND_SQL})`, accountKey);
+      const existing = new Map(previous.map(row => [row.client_id, mapOutbox(row)]));
+      const seen = new Set<string>();
+      for (const row of rows) {
+        if (seen.has(row.clientId)) throw new Error('Duplicate outbox client ID');
+        seen.add(row.clientId);
+        const before = existing.get(row.clientId);
+        // New identities use INSERT so a conflicting identity in another
+        // account can never be overwritten. Unchanged rows incur no write.
+        if (!before || JSON.stringify(before) !== JSON.stringify(row)) {
+          await this.insertOutbox(row, !!before, this.connection);
+        }
+      }
+      for (const id of existing.keys()) {
+        if (!seen.has(id)) await this.connection.runAsync('DELETE FROM outbox WHERE client_id = ?', id);
+      }
     });
   }
 
@@ -296,6 +339,15 @@ export class SqliteOfflineRepository implements OfflineRepository {
        AND json_type(payload, '$.accountKey') = 'text' LIMIT 1`
     );
     return row != null;
+  }
+
+  async listAccountOutboxKeys(): Promise<string[]> {
+    const rows = await this.db.getAllAsync<{ account_key: unknown }>(
+      `SELECT DISTINCT json_extract(payload, '$.accountKey') AS account_key FROM outbox WHERE kind IN (${LEGACY_KIND_SQL})`);
+    if (rows.some(row => typeof row.account_key !== 'string' || !row.account_key)) {
+      throw new Error('Saved photo ownership could not be checked. Original files were kept.');
+    }
+    return rows.map(row => row.account_key as string);
   }
 
   async listAccountOutbox(accountKey: string): Promise<OutboxItem[]> {
@@ -348,7 +400,7 @@ export class SqliteOfflineRepository implements OfflineRepository {
   }
 
   async updatePhoto(clientId: string, patch: Partial<PhotoRecord>): Promise<void> {
-    const current = (await this.listPhotos()).find(photo => photo.clientId === clientId);
+    const current = await this.getPhoto(clientId);
     if (!current) return;
     const next = { ...current, ...patch, clientId };
     await this.db.runAsync(
@@ -356,6 +408,18 @@ export class SqliteOfflineRepository implements OfflineRepository {
        WHERE client_id = ?`,
       next.deliveryId, next.localUri, next.bytes, next.status, next.serverUrl, next.createdAt, clientId
     );
+  }
+
+  async getPhoto(clientId: string): Promise<PhotoRecord | null> {
+    const row = await this.db.getFirstAsync<PhotoRow>('SELECT * FROM photos WHERE client_id = ?', clientId);
+    return row ? mapPhoto(row) : null;
+  }
+
+  async getNextPendingPhoto(ownerAccount: string): Promise<PhotoRecord | null> {
+    const row = await this.db.getFirstAsync<PhotoRow>(
+      `SELECT * FROM photos WHERE owner_account = ? AND status IN ('pending', 'syncing')
+       AND local_uri != '' AND (server_url IS NULL OR server_url = '') ORDER BY created_at, client_id LIMIT 1`, ownerAccount);
+    return row ? mapPhoto(row) : null;
   }
 
   async listPhotos(): Promise<PhotoRecord[]> {

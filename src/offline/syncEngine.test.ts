@@ -1,6 +1,6 @@
 import api from '../services/api';
 import { MemoryOfflineRepository } from './memoryRepository';
-import { defaultPutLocation, flush, resetSyncStateForTests, GPS_RETENTION_MS } from './syncEngine';
+import { defaultPutLocation, defaultPostLocations, flush, resetSyncStateForTests, GPS_RETENTION_MS } from './syncEngine';
 import type { GpsPoint, OutboxItem } from './types';
 
 const now = Date.parse('2026-06-01T12:00:00.000Z');
@@ -34,7 +34,12 @@ function note(clientId: string, createdAt = '2026-06-01T11:00:00.000Z'): OutboxI
   };
 }
 
-beforeEach(() => resetSyncStateForTests());
+beforeEach(() => {
+  resetSyncStateForTests();
+  // Older-server scenarios are explicit. No test may use the deployed API.
+  jest.spyOn(api, 'post').mockRejectedValue({ response: { status: 404 } });
+});
+afterEach(() => jest.restoreAllMocks());
 
 test('flush is single-flight', async () => {
   const repo = new MemoryOfflineRepository();
@@ -154,9 +159,85 @@ test('live GPS uses the captured account credentials for the HTTP request', asyn
   const put = jest.spyOn(api, 'put').mockResolvedValue({});
   try {
     await defaultPutLocation(driverA, point('fix-a', new Date(now).toISOString()));
-    expect(put).toHaveBeenCalledWith('/drivers/driver-7/location', { latitude: 25.1, longitude: 55.2, timestamp: new Date(now).toISOString() },
+    expect(put).toHaveBeenCalledWith('/drivers/driver-7/location', { latitude: 25.1, longitude: 55.2, recordedAt: new Date(now).toISOString(), timestamp: new Date(now).toISOString() },
       {headers:{Authorization:'Bearer ' + driverA.token}});
   } finally {
     put.mockRestore();
   }
+});
+
+test('a delayed live request sends the original fix clock instead of the retry clock', async () => {
+  const original = '2026-06-01T05:01:00.000Z';
+  const put = jest.spyOn(api, 'put').mockResolvedValue({data: {success: true, accepted: false}});
+  jest.spyOn(Date, 'now').mockReturnValue(now + GPS_RETENTION_MS);
+  await defaultPutLocation(driverA, point('offline-fix', original));
+  expect(put).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({timestamp: original, recordedAt: original}), expect.any(Object));
+});
+
+test('history uploads are bounded and only individually acknowledged old points are pruned', async () => {
+  const repo = new MemoryOfflineRepository();
+  for (let i = 0; i < 350; i += 1) await repo.insertGpsPoint(point('fix-' + i, new Date(now - 2 * GPS_RETENTION_MS + i * 1000).toISOString()));
+  const postLocations = jest.fn(async (_session, points: GpsPoint[]) => points.map(p => p.clientId));
+  const first = await flush({ repo, now, getSession: async () => driverA, putLocation: async () => {}, postLocations, uploadNextPhoto: async () => 'empty' });
+  expect(postLocations).toHaveBeenCalledTimes(3);
+  expect(postLocations.mock.calls.map(call => call[1].length)).toEqual([100, 100, 100]);
+  expect(first).toMatchObject({ gpsAcknowledged: 300, pruned: 300 });
+  expect(await repo.countPendingGps(driverA.ownerKey)).toBe(50);
+  const second = await flush({ repo, now, getSession: async () => driverA, putLocation: async () => {}, postLocations, uploadNextPhoto: async () => 'empty' });
+  expect(second).toMatchObject({ gpsAcknowledged: 50, pruned: 50 });
+});
+
+test('partial and unrelated receipts retain all unacknowledged rows and back off through restart', async () => {
+  const repo = new MemoryOfflineRepository();
+  await repo.insertGpsPoint(point('one', new Date(now).toISOString()));
+  await repo.insertGpsPoint(point('two', new Date(now + 1).toISOString()));
+  const postLocations = jest.fn(async () => ['one', 'not-sent']);
+  const options = { repo, now, random: () => 1, getSession: async () => driverA, putLocation: async () => {}, postLocations, uploadNextPhoto: async () => 'empty' as const };
+  expect(await flush(options)).toMatchObject({ gpsAcknowledged: 1 });
+  resetSyncStateForTests();
+  await flush({ ...options, now: now + 1000 });
+  expect(postLocations).toHaveBeenCalledTimes(1);
+  expect((await repo.listPendingGps(driverA.ownerKey, 100)).map(p => p.clientId)).toEqual(['two']);
+  postLocations.mockResolvedValue(['two']);
+  expect(await flush({ ...options, now: now + 5000 })).toMatchObject({ gpsAcknowledged: 1 });
+});
+
+test('an old server cannot cause GPS deletion and is retried at most once per fifteen minutes', async () => {
+  const repo = new MemoryOfflineRepository();
+  await repo.insertGpsPoint(point('pending', new Date(now - 9 * GPS_RETENTION_MS).toISOString()));
+  const postLocations = jest.fn(async () => { throw { response: { status: 404 } }; });
+  const options = { repo, now, getSession: async () => driverA, putLocation: async () => {}, postLocations, uploadNextPhoto: async () => 'empty' as const };
+  await flush(options);
+  resetSyncStateForTests();
+  await flush({ ...options, now: now + 60_000 });
+  expect(postLocations).toHaveBeenCalledTimes(1);
+  expect(await repo.countPendingGps(driverA.ownerKey)).toBe(1);
+  expect(JSON.parse((await repo.getMeta('gps_history:' + driverA.ownerKey))!)).toMatchObject({ blocked: true, nextAttemptAt: now + 900_000 });
+});
+
+test('a reply after an account switch only acknowledges the original owner and request IDs', async () => {
+  const repo = new MemoryOfflineRepository();
+  await repo.insertGpsPoint(point('from-a', new Date(now).toISOString()));
+  await repo.insertGpsPoint({ ...point('from-b', new Date(now).toISOString()), ownerKey: driverB.ownerKey });
+  let current = driverA;
+  await flush({ repo, now, getSession: async () => current, putLocation: async () => {}, uploadNextPhoto: async () => 'empty',
+    postLocations: async (session, points) => {
+      expect(session).toBe(driverA);
+      expect(points.map(p => p.clientId)).toEqual(['from-a']);
+      current = driverB;
+      return ['from-a', 'from-b'];
+    },
+  });
+  expect(await repo.countPendingGps(driverA.ownerKey)).toBe(0);
+  expect(await repo.countPendingGps(driverB.ownerKey)).toBe(1);
+});
+
+test('history transport keeps original observation timestamps and original credentials', async () => {
+  (api.post as jest.Mock).mockResolvedValue({ data: { success: true, data: { acknowledgedClientIds: ['gps-id'] } } });
+  const fix = point('gps-id', '2026-06-01T09:12:00.000Z');
+  await expect(defaultPostLocations(driverA, [fix])).resolves.toEqual(['gps-id']);
+  expect(api.post).toHaveBeenCalledWith('/drivers/driver-7/locations', { points: [{
+    clientId: 'gps-id', runId: fix.runId, latitude: fix.lat, longitude: fix.lng, accuracy: fix.accuracy,
+    speed: fix.speed, heading: fix.heading, recordedAt: fix.recordedAt,
+  }] }, { headers: { Authorization: 'Bearer test-a' } });
 });

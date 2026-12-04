@@ -29,7 +29,8 @@ export async function ingestLocations(
   for (const location of locations) {
     const lat = location.coords?.latitude;
     const lng = location.coords?.longitude;
-    if (typeof lat !== 'number' || typeof lng !== 'number') continue;
+    if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng) ||
+        Math.abs(lat) > 90 || Math.abs(lng) > 180 || (lat === 0 && lng === 0)) continue;
     const recorded = location.timestamp;
     // Native batches can arrive after another driver starts a route.
     if (typeof recorded !== 'number' || !Number.isFinite(recorded) || recorded <= run.startedAt) continue;
@@ -39,9 +40,9 @@ export async function ingestLocations(
       ownerKey: run.ownerKey,
       lat,
       lng,
-      accuracy: finiteOrNull(location.coords.accuracy),
-      speed: finiteOrNull(location.coords.speed),
-      heading: finiteOrNull(location.coords.heading),
+      accuracy: finiteOrNull(location.coords.accuracy) != null && location.coords.accuracy! >= 0 ? location.coords.accuracy! : null,
+      speed: finiteOrNull(location.coords.speed) != null && location.coords.speed! >= 0 ? location.coords.speed! : null,
+      heading: finiteOrNull(location.coords.heading) != null && location.coords.heading! >= 0 && location.coords.heading! < 360 ? location.coords.heading! : null,
       recordedAt: new Date(recorded).toISOString(),
       synced: 0,
     };

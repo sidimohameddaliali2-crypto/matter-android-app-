@@ -13,12 +13,12 @@ import {
 import { useFocusEffect } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useDispatch, useSelector } from 'react-redux';
-import { fetchDriverDeliveries, markDeliveryCompleted, processSyncQueue, recordQueuedAction } from '../store/deliveriesSlice';
+import { refreshDriverWorklist, markDeliveryCompleted, processSyncQueue, recordQueuedAction, WORKLIST_REQUEST_SUPERSEDED } from '../store/deliveriesSlice';
 import { offlineSyncService } from '../services/offlineSyncService';
 import { isBagCollectionStop as isCollectionItem } from '../services/deliveryParser';
+import CollectionReceipts from '../components/CollectionReceipts';
 import { useAuth } from '../contexts/AuthContext';
 import { notificationService } from '../services/notificationService';
-import { isAvailableDeliveryDay } from '../utils/uaeTime';
 import { colors } from '../theme/matterTheme';
 
 const STATUS_TABS = [
@@ -60,9 +60,9 @@ const DeliveryItem = ({ item, index, onPress }) => {
   const stopNumber = item.stop ?? item.sequence ?? item.order ?? index + 1;
 
   const isCollection = isCollectionItem(item);
-  const meta = isCollection
-    ? { label: 'Collection', color: colors.purple }
-    : STATUS_META[item.displayStatus] || STATUS_META.pending;
+  const meta = item.localSyncStatus && item.localSyncStatus !== 'synced'
+    ? { label: item.localSyncStatus === 'needs_review' ? 'Review' : item.localSyncStatus === 'failed' ? 'Needs sync' : 'Saved', color: colors.blue }
+    : isCollection ? { label: 'Collection', color: colors.purple } : STATUS_META[item.displayStatus] || STATUS_META.pending;
 
   return (
     <TouchableOpacity
@@ -98,10 +98,10 @@ const DeliveryItem = ({ item, index, onPress }) => {
       <View className="flex-row items-center gap-2 mt-[9px]">
         <View className="rounded-full px-[11px] py-1" style={{ backgroundColor: 'rgba(77,158,255,0.16)' }}>
           <Text className="text-[11px] font-bold" style={{ color: colors.blue }}>
-            📦 {bagsAssigned} bag{bagsAssigned === 1 ? '' : 's'}
+            {item.type === 'Collection' ? 'Expected bags: ' + (item.collectionRequest?.expectedQuantity ?? 'Not confirmed') : '📦 ' + bagsAssigned + (bagsAssigned === 1 ? ' bag' : ' bags')}
           </Text>
         </View>
-        <Text className="text-matterMuted text-[13px] font-semibold">⏱ {formatTiming(item.scheduledTime)}</Text>
+        <Text className="text-matterMuted text-[13px] font-semibold">{item.type === 'Collection' ? 'Time not confirmed' : '⏱ ' + formatTiming(item.scheduledTime)}</Text>
       </View>
 
       {!!instructions && (
@@ -119,7 +119,7 @@ const DeliveriesScreen = ({ navigation, route }) => {
   const dispatch = useDispatch();
   const insets = useSafeAreaInsets();
   const { user, driverProfile } = useAuth();
-  const { deliveries, loading, showTodayOnly, completedDeliveries, syncQueue, syncError } = useSelector((state) => state.deliveries);
+  const { deliveries, loading, completedDeliveries, syncQueue, syncError, worklistStatus } = useSelector((state) => state.deliveries);
   const [refreshing, setRefreshing] = useState(false);
   const [statusTab, setStatusTab] = useState('pending');
   const [searchTerm, setSearchTerm] = useState('');
@@ -161,12 +161,16 @@ const DeliveriesScreen = ({ navigation, route }) => {
     const driverId = driverProfile?.id || user?.id || user?._id;
     try {
       if (driverId) {
-        await dispatch(fetchDriverDeliveries(driverId)).unwrap();
+        await dispatch(refreshDriverWorklist(driverId));
       } else {
         Alert.alert('Error', 'Driver profile not loaded. Please log in again.');
       }
     } catch (error) {
-      Alert.alert('Error', error?.message || 'Unable to load deliveries');
+      // Focus and return-route refreshes can overlap. Only the newer request
+      // owns the worklist; the old request is not a driver/network failure.
+      if (error?.code !== WORKLIST_REQUEST_SUPERSEDED) {
+        Alert.alert('Error', typeof error === 'string' ? error : error?.message || 'Unable to load deliveries');
+      }
     } finally {
       if (driverId) {
         try { await dispatch(processSyncQueue()).unwrap(); } catch { /* Displayed by syncError below. */ }
@@ -218,9 +222,8 @@ const DeliveriesScreen = ({ navigation, route }) => {
   const filteredDeliveries = useMemo(() => {
     let filtered = deliveries;
 
-    if (showTodayOnly) {
-      filtered = filtered.filter(d => isAvailableDeliveryDay(d.scheduledTime));
-    }
+    // The server's worklist already applies eligibility and includes unfinished
+    // collections carried across midnight. Preserve that roster in offline views.
 
     if (statusTab === 'collection') {
       filtered = filtered.filter(d => isCollectionItem(d) && d.displayStatus === 'pending');
@@ -247,12 +250,10 @@ const DeliveriesScreen = ({ navigation, route }) => {
     }
 
     return filtered;
-  }, [deliveries, statusTab, completedDeliveries, searchTerm, showTodayOnly]);
+  }, [deliveries, statusTab, completedDeliveries, searchTerm]);
 
   const stats = useMemo(() => {
-    const statsDeliveries = showTodayOnly
-      ? deliveries.filter(d => isAvailableDeliveryDay(d.scheduledTime))
-      : deliveries;
+    const statsDeliveries = deliveries;
     const collections = statsDeliveries.filter(d => isCollectionItem(d) && d.displayStatus === 'pending' && !completedDeliveries.includes(d._id));
     const normalDeliveries = statsDeliveries.filter(d => !isCollectionItem(d));
     return {
@@ -261,7 +262,7 @@ const DeliveriesScreen = ({ navigation, route }) => {
       failed: normalDeliveries.filter(d => d.displayStatus === 'cancelled').length,
       collection: collections.length,
     };
-  }, [deliveries, showTodayOnly, completedDeliveries]);
+  }, [deliveries, completedDeliveries]);
 
   const handleOpenDelivery = useCallback((delivery) => {
     if (!delivery?._id) return;
@@ -298,14 +299,18 @@ const DeliveriesScreen = ({ navigation, route }) => {
       {/* ── Fixed header ── */}
       <View style={[styles.fixedHeader, { paddingTop: insets.top + 16 }]}>
         <Text style={styles.screenTitle}>Deliveries</Text>
+        {!!worklistStatus?.fetchedAt && <Text style={{ color: colors.muted, paddingTop: 4 }}>
+          {worklistStatus.source === 'cache' ? 'Saved' : 'Updated'} {new Date(worklistStatus.fetchedAt).toLocaleString('en-GB', { timeZone: 'Asia/Dubai', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}
+        </Text>}
+        {!!worklistStatus?.warning && <Text style={{ color: colors.blue, paddingTop: 4 }}>{worklistStatus.warning}</Text>}
 
         {syncQueue.some(item => item.bagUnderReview && item.status === 'synced') && (
           <Text style={{ color: colors.blue }}>Bag submissions sent for review.</Text>
         )}
-        {(syncError || syncQueue.some(item => ['pending', 'syncing', 'failed'].includes(item.status))) && (
+        {(syncError || syncQueue.some(item => ['pending', 'syncing', 'failed', 'waiting_auth'].includes(item.status))) && (
           <View style={{ paddingVertical: 10 }}>
             <Text style={{ color: syncError ? colors.danger : colors.blue }}>
-              {syncError || 'Saved offline. Pull to refresh to sync.'}
+              {syncError || 'Saved on this phone. Sync resumes automatically when connected.'}
             </Text>
           </View>
         )}
@@ -357,15 +362,15 @@ const DeliveriesScreen = ({ navigation, route }) => {
         keyExtractor={(item) => item._id || item.id}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={loadDeliveries} tintColor={colors.lime} />}
         ListEmptyComponent={renderEmptyState}
-        ListHeaderComponent={<>{openReviews.map(item => {
+        ListHeaderComponent={<>{statusTab === 'collection' && <CollectionReceipts owner={user?.id || user?._id} queue={syncQueue} />}{openReviews.map(item => {
           const stop = deliveries.find(delivery => (delivery._id || delivery.id) === item.deliveryId);
           return (
             <View key={item.id} style={{ paddingVertical: 8 }}>
-              <Text style={{ color: colors.text }}>Collection awaiting bag review · {stop?.customer?.name || item.deliveryId}</Text>
+              <Text style={{ color: colors.text }}>{item.collectionOpen ? 'Collection awaiting bag review' : 'Bag awaiting review'} · {stop?.customer?.name || item.deliveryId}</Text>
               <Text style={{ color: colors.muted }}>{item.reviewReceipt?.bagExceptions?.[0]?.reason || 'Your submitted bag evidence is saved.'}</Text>
-              <TouchableOpacity accessibilityRole="button" onPress={() => checkReview(item)} style={{ paddingVertical: 8 }}>
+              {item.collectionOpen && <TouchableOpacity accessibilityRole="button" onPress={() => checkReview(item)} style={{ paddingVertical: 8 }}>
                 <Text style={{ color: colors.blue }}>Check collection status</Text>
-              </TouchableOpacity>
+              </TouchableOpacity>}
             </View>
           );
         })}</>}

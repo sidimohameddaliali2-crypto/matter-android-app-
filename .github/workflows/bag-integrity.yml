@@ -1,13 +1,19 @@
-name: Driver bag integrity
+name: Driver reliability
 on:
   pull_request:
-    paths:
-      - 'src/**'
-      - 'scratchpad/**'
-      - 'package*.json'
-      - '.github/workflows/bag-integrity.yml'
+  push:
+    branches: [main]
 permissions:
   contents: read
+concurrency:
+  group: driver-reliability-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CI: '1'
+  EXPO_NO_TELEMETRY: '1'
+  EXPO_PUBLIC_API_URL: http://127.0.0.1:4011/api
+  EXPO_PUBLIC_SENTRY_DSN: ''
+  SENTRY_DISABLE_AUTO_UPLOAD: 'true'
 jobs:
   driver-tests:
     runs-on: ubuntu-latest
@@ -15,10 +21,173 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
-      - run: npm ci --legacy-peer-deps --no-audit --no-fund
-      - run: npm test -- --ci --runInBand --no-watchman
+      - run: npm ci --no-audit --no-fund
+      - name: Verify reviewed build-pattern dependency callers
+        run: node --test scripts/verify-build-patterns.cjs
+      - run: npm run typecheck
+      - name: Driver flows with external requests disabled
+        run: node --require ./scripts/test-deny-network.cjs node_modules/jest/bin/jest.js --ci --runInBand --no-watchman
+      - name: Disk SQLite migration, recovery and bounded-write benchmark
+        run: node scripts/verify-offline-sqlite.cjs --benchmark
+  android-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      MATTER_TEST_BUILD: '1'
+      EXPO_PUBLIC_OFFLINE_SQLITE: '1'
+      GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.daemon=false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '17093898'
+          packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0'
+      - run: npm ci --no-audit --no-fund
+      - name: Generate the actual Android project
+        run: |
+          npx --no-install expo prebuild --platform android --no-install
+          node <<'NODE'
+          const fs = require('node:fs');
+          const assert = require('node:assert/strict');
+          const properties = fs.readFileSync('android/gradle.properties', 'utf8');
+          assert.match(properties, /^android.enableMinifyInReleaseBuilds=true$/m);
+          assert.doesNotMatch(properties, /^android.enableR8.fullMode=false$/m);
+          const rules = fs.readFileSync('android/app/proguard-rules.pro', 'utf8');
+          const reviewed = require('./app.json').expo.plugins.find(item => Array.isArray(item) && item[0] === 'expo-build-properties')[1].android.extraProguardRules;
+          assert.ok(rules.includes(reviewed), 'The generated release must retain the reviewed reflection constructors.');
+          NODE
+      - name: Restore Gradle build dependencies
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+        with:
+          cache-provider: basic
+          # Reuse this PR's cache on subsequent QA builds; forks only read it.
+          cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+      - name: Compile standalone test APK
+        working-directory: android
+        # QA supports arm64 phones and the hosted x86_64 emulator. Production keeps all ABIs.
+        run: ./gradlew :app:writeMatterReleaseDependencies :app:assembleRelease --no-daemon --max-workers=2 --build-cache -PreactNativeArchitectures=arm64-v8a,x86_64
+      - name: Retain Android floor and QA signing evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          apks=(android/app/build/outputs/apk/release/*.apk)
+          [[ ${#apks[@]} == 1 && -f "${apks[0]}" ]]
+          mkdir -p android/app/build/reports/matter
+          "$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "${apks[0]}" > android/app/build/reports/matter/apk-badging.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          lines = Path('android/app/build/reports/matter/apk-badging.txt').read_text().splitlines()
+          assert "sdkVersion:'24'" in lines, 'Android 7 / API 24 must remain supported'
+          assert "targetSdkVersion:'36'" in lines, 'The reviewed Android target must remain API 36'
+          assert any(line.startswith("package: name='com.matterapp.online.qa'") for line in lines), 'This must be the isolated QA package'
+          PY
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "${apks[0]}" > android/app/build/reports/matter/apk-signing.txt
+      - name: Verify actual APK supports 16 KiB native page layouts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/test-android-native-alignment.py
+          apks=(android/app/build/outputs/apk/release/*.apk)
+          [[ ${#apks[@]} == 1 && -f "${apks[0]}" ]]
+          python3 scripts/check-android-native-alignment.py "${apks[0]}" \
+            --require-abi arm64-v8a --require-abi x86_64 \
+            --zipalign "$ANDROID_HOME/build-tools/37.0.0/zipalign" \
+            --json-output native-alignment-results/apk-layout.json
+      - name: Verify selected and packaged release HTTP dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/test-android-http-dependencies.py
+          apks=(android/app/build/outputs/apk/release/*.apk)
+          [[ ${#apks[@]} == 1 && -f "${apks[0]}" ]]
+          python3 -B scripts/check-android-http-dependencies.py \
+            --dependencies android/app/build/reports/matter/release-runtime-dependencies.json \
+            --apk "${apks[0]}" \
+            --json-output android/app/build/reports/matter/release-http-verification.json
+      - name: Verify optimized WorkManager reflection constructors
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/test-android-room-constructor.py
+          apks=(android/app/build/outputs/apk/release/*.apk)
+          [[ ${#apks[@]} == 1 && -f "${apks[0]}" ]]
+          for report in mapping configuration; do
+            test -s "android/app/build/outputs/mapping/release/$report.txt"
+            cp "android/app/build/outputs/mapping/release/$report.txt" "android/app/build/reports/matter/r8-$report.txt"
+          done
+          python3 -B scripts/check-android-room-constructor.py \
+            --apk "${apks[0]}" \
+            --json-output android/app/build/reports/matter/release-room-constructor-verification.json
+      - name: Verify actual APK excludes local data from backup and transfer
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/test-android-backup.py
+          apks=(android/app/build/outputs/apk/release/*.apk)
+          [[ ${#apks[@]} == 1 && -f "${apks[0]}" ]]
+          python3 -B scripts/check-android-backup.py \
+            --apk "${apks[0]}" \
+            --aapt2 "$ANDROID_HOME/build-tools/37.0.0/aapt2" \
+            --json-output android/app/build/reports/matter/release-backup-verification.json
+      - name: Retain actual release dependency evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-release-dependencies-${{ github.sha }}
+          path: android/app/build/reports/matter/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Retain native layout evidence, including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-alignment-${{ github.sha }}
+          path: native-alignment-results/
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: matter-qa-apk-${{ github.sha }}
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 14
+  native-recovery:
+    needs: android-apk
+    uses: ./.github/workflows/native-driver-recovery.yml
+    with:
+      artifact-name: matter-qa-apk-${{ github.sha }}
+      source-sha: ${{ github.sha }}
+      backend-ref: 52dcddfe5cbe2384cb942dc295ad2795731d1f4d
+  native-api24:
+    needs: android-apk
+    uses: ./.github/workflows/native-driver-api24.yml
+    with:
+      artifact-name: matter-qa-apk-${{ github.sha }}
+      source-sha: ${{ github.sha }}
+      backend-ref: 52dcddfe5cbe2384cb942dc295ad2795731d1f4d
+  native-upgrade:
+    # One-time SDK58 migration gate. Future upgrade PRs require a newly
+    # reviewed retained baseline instead of depending on an expired artifact.
+    if: github.event_name == 'pull_request' && github.event.pull_request.number == 6
+    needs: android-apk
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/native-upgrade-retention.yml
+    with:
+      artifact-name: matter-qa-apk-${{ github.sha }}
+      source-sha: ${{ github.sha }}
+      backend-ref: 5408e90e29e95fae446a661e2e4503f5221a702a

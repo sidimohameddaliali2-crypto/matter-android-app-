@@ -1,0 +1,98 @@
+name: Native driver recovery
+
+on:
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: Same-run QA APK artifact from the Android build job
+        required: true
+        type: string
+      source-sha:
+        description: Exact Android commit used by the caller and APK build
+        required: true
+        type: string
+      backend-ref:
+        description: Exact reviewed backend commit containing the disposable fixture
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    # Standard public-repository runners only. Do not move this job to a paid
+    # runner or enable it on a private fork as part of this preparation.
+    if: github.repository == 'sidimohameddaliali2-crypto/matter-android-app-' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CI: '1'
+      EXPO_NO_TELEMETRY: '1'
+      SOURCE_SHA: ${{ inputs.source-sha }}
+      BACKEND_SHA: ${{ inputs.backend-ref }}
+      APK_ARTIFACT: ${{ inputs.artifact-name }}
+      NATIVE_RESULTS_DIR: ${{ github.workspace }}/native-recovery-results
+    steps:
+      - name: Validate exact same-run inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BACKEND_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SOURCE_SHA" == "$GITHUB_SHA" ]]
+          [[ "$APK_ARTIFACT" == "matter-qa-apk-$SOURCE_SHA" ]]
+          mkdir -p "$NATIVE_RESULTS_DIR"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.source-sha }}
+          path: mobile
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: sidimohameddaliali2-crypto/matter-admin-app
+          ref: ${{ inputs.backend-ref }}
+          path: backend
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: qa-apk
+      - name: Validate native harness assertions
+        run: python3 mobile/scripts/test-native-driver-recovery.py
+      - name: Install isolated backend dependencies
+        working-directory: backend/server
+        run: npm ci --no-audit --no-fund
+      - name: Compile the paired Collections client against the disposable backend
+        working-directory: backend/client
+        env:
+          CI: 'false'
+          GENERATE_SOURCEMAP: 'false'
+          REACT_APP_API_URL: http://127.0.0.1:4011/api
+          REACT_APP_SOCKET_URL: http://127.0.0.1:4011
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Prepare the same browser driver as the admin evidence checks
+        run: |
+          npm install --prefix "$RUNNER_TEMP/collections-browser" --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.62.1
+          echo "PLAYWRIGHT_MODULE=$RUNNER_TEMP/collections-browser/node_modules/playwright-core" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_CHROMIUM_EXECUTABLE=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - name: Run actual APK offline recovery journey
+        shell: bash
+        env:
+          PAIRED_COLLECTIONS_BROWSER: '1'
+          NATIVE_BACKEND_DIR: ${{ github.workspace }}/backend
+          NATIVE_ARTIFACT_DIR: ${{ github.workspace }}/qa-apk
+        run: bash mobile/.github/scripts/native-driver-recovery.sh
+      - name: Retain native evidence, including failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-recovery-${{ inputs.source-sha }}-attempt-${{ github.run_attempt }}
+          path: native-recovery-results/
+          if-no-files-found: error
+          retention-days: 7

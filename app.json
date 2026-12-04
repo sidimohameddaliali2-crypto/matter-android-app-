@@ -3,7 +3,6 @@
     "name": "Delivery Driver",
     "slug": "delivery-driver",
     "version": "1.0.5",
-    "newArchEnabled": false,
     "orientation": "portrait",
     "icon": "./assets/matter-icon.png",
     "userInterfaceStyle": "light",
@@ -47,6 +46,7 @@
         "android.permission.FOREGROUND_SERVICE_LOCATION"
       ],
       "package": "com.matterapp.online",
+      "allowBackup": false,
       "versionCode": 2
     },
     "web": {
@@ -81,9 +81,12 @@
         "expo-build-properties",
         {
           "android": {
-            "compileSdkVersion": 36,
+            "minSdkVersion": 24,
+            "compileSdkVersion": 37,
             "targetSdkVersion": 36,
-            "buildToolsVersion": "36.1.0"
+            "buildToolsVersion": "37.0.0",
+            "enableMinifyInReleaseBuilds": true,
+            "extraProguardRules": "-keep,allowoptimization class androidx.work.impl.WorkDatabase_Impl {\n    public <init>();\n}\n-keep,allowoptimization class androidx.work.ArrayCreatingInputMerger {\n    public <init>();\n}\n-keep,allowoptimization class androidx.work.OverwritingInputMerger {\n    public <init>();\n}"
           }
         }
       ],
@@ -98,7 +101,9 @@
       "expo-asset",
       "expo-font",
       "./plugins/withAndroidLinkingQueries.js",
-      "./plugins/withCameraMemoryFix.js",
+      "./plugins/withAndroidReleaseChecks.js",
+      "./plugins/withAndroidBackupExclusions.js",
+      "./plugins/withCameraLifecycle.js",
       [
         "@sentry/react-native/expo",
         {

@@ -1,26 +1,32 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { View, Text, TouchableOpacity, FlatList, ActivityIndicator, StyleSheet, Platform } from 'react-native';
+import { View, Text, TouchableOpacity, FlatList, ActivityIndicator, StyleSheet, Platform, AppState } from 'react-native';
 import MapView, { Marker, Polyline, PROVIDER_GOOGLE } from 'react-native-maps';
 import * as Location from 'expo-location';
+import NetInfo from '@react-native-community/netinfo';
 import { useFocusEffect, useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useDispatch, useSelector } from 'react-redux';
 import Svg, { Path } from 'react-native-svg';
-import { fetchDriverDeliveries } from '../store/deliveriesSlice';
+import { refreshDriverWorklist } from '../store/deliveriesSlice';
 import { useAuth } from '../contexts/AuthContext';
 import { driverService } from '../services/driverService';
 import { colors } from '../theme/matterTheme';
 import logger from '../utils/logger';
 import {
-  distanceMeters,
   bearing,
   nearestPointOnPolyline,
+  preparePolyline,
   formatDistance,
   formatMinutes
 } from '../utils/routeProgress';
 import { startRun, endRun, getActiveRun } from '../location/runTracking';
 import { driverOwnerKey } from '../offline/driverSession';
 import { createClientId } from '../offline/uuid';
+import { getGpsSyncStatus } from '../offline/syncEngine';
+import {
+  beginRouteRequest, finishRouteRequest, readRouteDirections, saveRouteDirections,
+  validDirections, routeWorklistKey, routeContextKey, dubaiServiceDate,
+} from '../utils/routeDirections';
 
 const GPS_WATCH_OPTIONS = { accuracy: Location.Accuracy.Balanced, timeInterval: 5000, distanceInterval: 25 };
 
@@ -128,7 +134,10 @@ const RouteStopMarker = React.memo(function RouteStopMarker({ stop, status }) {
       </View>
     </Marker>
   );
-});
+}, (previous, next) => previous.status === next.status &&
+  previous.stop.stopNumber === next.stop.stopNumber &&
+  previous.stop.coords.latitude === next.stop.coords.latitude &&
+  previous.stop.coords.longitude === next.stop.coords.longitude);
 
 const bagTagLabel = (stop) =>
   `${stop.bagType === 'cooler' ? '❄' : '🛍'} ${stop.bags} ${stop.bagType} bag${stop.bags === 1 ? '' : 's'}`;
@@ -141,12 +150,15 @@ export default function RouteNavigatorScreen({ navigation }) {
   const accountId = user?.id || user?._id;
   const driverId = driverProfile?.id || driverProfile?._id || accountId;
   const ownerKey = accountId && driverId ? driverOwnerKey(String(accountId), String(driverId)) : null;
-  const { deliveries, completedDeliveries } = useSelector((state) => state.deliveries);
+  const { deliveries, completedDeliveries, worklistStatus } = useSelector((state) => state.deliveries);
 
   const mapRef = useRef(null);
   const watchSubRef = useRef(null);
   const routeRun = useRef(null);
+  const restoredRunRef = useRef(null);
+  const [navigationRunId, setNavigationRunId] = useState(null);
   const [trackingNotice, setTrackingNotice] = useState(null);
+  const [gpsNotice, setGpsNotice] = useState(null);
   const [checkedOwner, setCheckedOwner] = useState(null);
   const [restoredOwner, setRestoredOwner] = useState(null);
   const [stopping, setStopping] = useState(false);
@@ -154,10 +166,13 @@ export default function RouteNavigatorScreen({ navigation }) {
   const restoredRecording = !!ownerKey && restoredOwner === ownerKey;
   useEffect(() => {
     setTrackingNotice(null);
+    setGpsNotice(null);
     setStopError(null);
     setRestoredOwner(null);
     setCheckedOwner(null);
-    return () => { routeRun.current = null; };
+    setPhase('idle');
+    setNavigationRunId(null);
+    return () => { routeRun.current = null; restoredRunRef.current = null; };
   }, [ownerKey]);
 
   useFocusEffect(useCallback(() => {
@@ -165,7 +180,10 @@ export default function RouteNavigatorScreen({ navigation }) {
     let cancelled = false;
     getActiveRun()
       .then(run => {
-        if (!cancelled) setRestoredOwner(run?.ownerKey === ownerKey ? ownerKey : null);
+        if (!cancelled) {
+          restoredRunRef.current = run?.ownerKey === ownerKey ? run : null;
+          setRestoredOwner(restoredRunRef.current ? ownerKey : null);
+        }
       })
       .catch(error => logger.warn('Could not check route recording:', error?.message || error))
       .finally(() => { if (!cancelled) setCheckedOwner(ownerKey); });
@@ -175,9 +193,10 @@ export default function RouteNavigatorScreen({ navigation }) {
   const [phase, setPhase] = useState('idle'); // idle | driving | arrived | done
   const [driverPosition, setDriverPosition] = useState(null);
   const [heading, setHeading] = useState(0);
-  const [directions, setDirections] = useState(null); // { polyline, legs }
-  const [directionsLoading, setDirectionsLoading] = useState(false);
-  const [directionsError, setDirectionsError] = useState(null);
+  const [directionsState, setDirectionsState] = useState(null);
+  const directionsStateRef = useRef(null);
+  directionsStateRef.current = directionsState;
+  const [directionsStatus, setDirectionsStatus] = useState(null);
   const [cameraMode, setCameraMode] = useState('car'); // car | 2d
   const [permissionDenied, setPermissionDenied] = useState(false);
 
@@ -194,8 +213,8 @@ export default function RouteNavigatorScreen({ navigation }) {
       (d) =>
         d.displayStatus === 'pending' &&
         !completedDeliveries?.includes(d._id) &&
-        typeof d.gpsLocation?.lat === 'number' &&
-        typeof d.gpsLocation?.lng === 'number'
+        Number.isFinite(d.gpsLocation?.lat) && Math.abs(d.gpsLocation.lat) <= 90 &&
+        Number.isFinite(d.gpsLocation?.lng) && Math.abs(d.gpsLocation.lng) <= 180
     );
     return withCoords.map((d, i) => {
       const customer = d.customer || {};
@@ -220,6 +239,15 @@ export default function RouteNavigatorScreen({ navigation }) {
   // to navigate to is always simply the first one left — no separate index
   // to track or keep in sync.
   const activeStop = stops[0] || null;
+  const serviceDate = worklistStatus?.serviceDate || dubaiServiceDate();
+  const worklistKey = useMemo(() => routeWorklistKey(ownerKey, serviceDate, stops), [ownerKey, serviceDate, stops]);
+  const currentContextKey = routeContextKey(worklistKey, navigationRunId);
+  const contextRef = useRef(null);
+  contextRef.current = { ownerKey, worklistKey };
+  const directions = directionsState?.key === currentContextKey ? directionsState.value : null;
+  const usingSavedDirections = !!directions && directionsState.saved;
+  const directionsLoading = directionsStatus?.key === currentContextKey && directionsStatus.loading;
+  const directionsError = directionsStatus?.key === currentContextKey ? directionsStatus.error : null;
 
   // Refreshed on every focus, not just once on mount — a driver completing
   // a stop via "Scan bags & complete" naturally taps straight back to this
@@ -230,7 +258,7 @@ export default function RouteNavigatorScreen({ navigation }) {
   // in practice, only a full logout/login actually cleared it.
   useFocusEffect(
     useCallback(() => {
-      if (driverId) dispatch(fetchDriverDeliveries(driverId));
+      if (driverId) dispatch(refreshDriverWorklist(driverId)).catch(() => {});
     }, [driverId, dispatch])
   );
 
@@ -285,10 +313,13 @@ export default function RouteNavigatorScreen({ navigation }) {
         const sub = await Location.watchPositionAsync(GPS_WATCH_OPTIONS, pos => {
           if (cancelled) return;
           const next = { latitude: pos.coords.latitude, longitude: pos.coords.longitude };
-          setDriverPosition(prev => {
-            setHeading(Number.isFinite(pos.coords.heading) && pos.coords.heading >= 0 ? pos.coords.heading : prev ? bearing(prev, next) : 0);
-            return next;
-          });
+          if (!Number.isFinite(next.latitude) || !Number.isFinite(next.longitude) ||
+              Math.abs(next.latitude) > 90 || Math.abs(next.longitude) > 180) return;
+          const previous = navigationInputsRef.current?.position;
+          const moved = previous && (previous.latitude !== next.latitude || previous.longitude !== next.longitude);
+          setHeading(current => Number.isFinite(pos.coords.heading) && pos.coords.heading >= 0
+            ? pos.coords.heading : moved ? bearing(previous, next) : current);
+          setDriverPosition(prev => prev?.latitude === next.latitude && prev?.longitude === next.longitude ? prev : next);
         });
         if (cancelled) sub.remove();
         else watchSubRef.current = sub;
@@ -303,71 +334,93 @@ export default function RouteNavigatorScreen({ navigation }) {
     };
   }, [phase]));
 
-  // Remembers the args of the last fetchDirections call so the retry button
-  // can repeat it exactly.
-  const lastFetchArgsRef = useRef(null);
   const directionsRequestRef = useRef(0);
+  const lastRequestRef = useRef(null);
+  const networkAvailableRef = useRef(true);
   useEffect(() => () => { directionsRequestRef.current += 1; }, []);
-
-  // Dedupe guard: a request for the SAME destination, from roughly the SAME
-  // position, within this cooldown window is almost certainly redundant —
-  // the main case this protects against is off-route detection (next step)
-  // re-triggering repeatedly while a driver sits off-route for a while.
-  // Explicit user actions (Start route, the Retry button) pass force:true
-  // to always bypass this — the driver asked for it directly, so it should
-  // never be silently swallowed.
-  const DEDUPE_COOLDOWN_MS = 8000;
-  const DEDUPE_MIN_MOVE_M = 25;
-  const lastRequestRef = useRef(null); // { destinationId, position, timestamp }
 
   const fetchDirections = useCallback(
     async (fromPosition, toStops, { force = false } = {}) => {
-      if (!driverId || !fromPosition || toStops.length === 0) return;
-
-      const destinationId = toStops[0]?.delivery?._id ?? null;
-      const last = lastRequestRef.current;
-      if (!force && last && last.destinationId === destinationId) {
-        const elapsed = Date.now() - last.timestamp;
-        const moved = distanceMeters(fromPosition, last.position);
-        if (elapsed < DEDUPE_COOLDOWN_MS && moved < DEDUPE_MIN_MOVE_M) {
-          logger.log('🗺️ Route Navigator: skipping redundant directions request (same destination, barely moved, within cooldown)');
-          return;
-        }
-      }
-      lastRequestRef.current = { destinationId, position: fromPosition, timestamp: Date.now() };
-
+      const run = routeRun.current;
+      if (!driverId || !fromPosition || !toStops.length || !run || run.ownerKey !== ownerKey) return;
+      const key = routeContextKey(worklistKey, run.id);
+      const request = beginRouteRequest(lastRequestRef.current, key, fromPosition, Date.now(), force);
+      if (!request) return;
+      lastRequestRef.current = request;
       const requestId = ++directionsRequestRef.current;
-      lastFetchArgsRef.current = { fromPosition, toStops };
-      setDirectionsLoading(true);
-      setDirectionsError(null);
+      const isCurrent = () => requestId === directionsRequestRef.current && routeRun.current === run &&
+        contextRef.current.ownerKey === ownerKey && contextRef.current.worklistKey === worklistKey;
+      setDirectionsStatus({ key, loading: true, error: null });
       try {
+        const saved = directionsStateRef.current?.key === key ? null : await readRouteDirections(key);
+        if (!isCurrent()) return;
+        if (saved) setDirectionsState(previous => previous?.key === key ? previous : { key, value: saved.directions, saved: true });
+        if (!networkAvailableRef.current) throw new Error('Device is offline.');
         const points = [
           { lat: fromPosition.latitude, lng: fromPosition.longitude },
-          ...toStops.map((s) => ({ lat: s.coords.latitude, lng: s.coords.longitude }))
+          ...toStops.map(stop => ({ lat: stop.coords.latitude, lng: stop.coords.longitude })),
         ];
         const result = await driverService.getRouteDirections(driverId, points);
-        if (requestId === directionsRequestRef.current) setDirections(result);
+        if (!validDirections(result)) throw new Error('The server returned incomplete directions.');
+        finishRouteRequest(request, null);
+        if (!isCurrent()) return;
+        setDirectionsState({ key, value: result, saved: false });
+        setDirectionsStatus({ key, loading: false, error: null });
+        void saveRouteDirections(key, result);
       } catch (error) {
-        if (requestId !== directionsRequestRef.current) return;
-        logger.warn('🗺️ Route Navigator: directions request failed:', error?.message || error);
-        setDirectionsError('Could not load driving directions.');
-        // Deliberately NOT clearing `directions` here — a brief network
-        // drop mid-route shouldn't blank the map and instruction banner
-        // when the last successful route is still a perfectly usable
-        // approximation. It only gets replaced once a fetch actually
-        // succeeds again.
+        finishRouteRequest(request, error);
+        if (!isCurrent()) return;
+        logger.warn('Route directions unavailable:', error?.message || error);
+        setDirectionsState(previous => previous?.key === key ? { ...previous, saved: true } : previous);
+        setDirectionsStatus({ key, loading: false, error: 'Directions could not refresh.' });
       } finally {
-        if (requestId === directionsRequestRef.current) setDirectionsLoading(false);
+        request.pending = false;
       }
     },
-    [driverId]
+    [driverId, ownerKey, worklistKey]
   );
 
   const retryDirections = useCallback(() => {
-    const last = lastFetchArgsRef.current;
-    if (!last) return;
-    fetchDirections(last.fromPosition, last.toStops, { force: true });
-  }, [fetchDirections]);
+    if (driverPosition && activeStop) void fetchDirections(driverPosition, [activeStop], { force: true });
+  }, [driverPosition, activeStop, fetchDirections]);
+
+  const navigationInputsRef = useRef(null);
+  navigationInputsRef.current = { position: driverPosition, stop: activeStop, phase };
+  useFocusEffect(useCallback(() => {
+    const current = navigationInputsRef.current;
+    if (phase === 'driving' && current.position && current.stop) {
+      void fetchDirections(current.position, [current.stop]);
+    }
+  }, [phase, fetchDirections]));
+
+  useFocusEffect(useCallback(() => NetInfo.addEventListener(state => {
+    const wasAvailable = networkAvailableRef.current;
+    networkAvailableRef.current = state.isConnected !== false && state.isInternetReachable !== false;
+    const current = navigationInputsRef.current;
+    if (!wasAvailable && networkAvailableRef.current && routeRun.current && current.phase === 'driving' &&
+        current.position && current.stop && !['background', 'inactive'].includes(AppState.currentState)) {
+      void fetchDirections(current.position, [current.stop], { force: true });
+    }
+  }), [fetchDirections]));
+
+  useFocusEffect(useCallback(() => {
+    if (!ownerKey) return;
+    let cancelled = false;
+    let checking = false;
+    const refresh = async () => {
+      if (checking || ['background', 'inactive'].includes(AppState.currentState)) return;
+      checking = true;
+      try {
+        const status = await getGpsSyncStatus();
+        if (!cancelled) setGpsNotice(status.message ? { ownerKey, message: status.message } : null);
+      } catch {
+        if (!cancelled) setGpsNotice({ ownerKey, message: 'Could not check saved route history. Keep Matter open and try again.' });
+      } finally { checking = false; }
+    };
+    void refresh();
+    const timer = phase === 'driving' || restoredRecording ? setInterval(refresh, 60000) : null;
+    return () => { cancelled = true; if (timer) clearInterval(timer); };
+  }, [ownerKey, phase, restoredRecording]));
 
   const startTracking = useCallback(async () => {
     const run = routeRun.current;
@@ -390,6 +443,8 @@ export default function RouteNavigatorScreen({ navigation }) {
 
   const stopTracking = useCallback(() => {
     routeRun.current = null;
+    restoredRunRef.current = null;
+    setNavigationRunId(null);
     setTrackingNotice(null);
     setStopping(true);
     setStopError(null);
@@ -403,9 +458,13 @@ export default function RouteNavigatorScreen({ navigation }) {
   // position to the single active stop, never the whole remaining route —
   // so the map only ever draws the line to where the driver is headed next.
   const startRoute = useCallback(async () => {
-    if (!driverPosition || !activeStop || routeRun.current || ownerKey !== checkedOwner || restoredRecording || stopping || stopError) return;
-    const runId = createClientId();
+    if (!driverPosition || !activeStop || routeRun.current || ownerKey !== checkedOwner || stopping || stopError) return;
+    const restored = restoredRunRef.current?.ownerKey === ownerKey ? restoredRunRef.current : null;
+    const runId = restored?.runId || createClientId();
     routeRun.current = { id: runId, ownerKey, starting: false };
+    setNavigationRunId(runId);
+    setRestoredOwner(null);
+    restoredRunRef.current = null;
     setPhase('driving');
     setCameraMode('car');
     // Trigger the tilted, heading-up "driver mode" camera immediately here —
@@ -416,16 +475,15 @@ export default function RouteNavigatorScreen({ navigation }) {
       { center: driverPosition, heading, pitch: 60, zoom: 17 },
       { duration: 450 }
     );
-    void startTracking();
-    await fetchDirections(driverPosition, [activeStop]);
-  }, [driverPosition, heading, activeStop, ownerKey, checkedOwner, restoredRecording, stopping, stopError, fetchDirections, startTracking]);
+    if (!restored) void startTracking();
+    await fetchDirections(driverPosition, [activeStop], { force: true });
+  }, [driverPosition, heading, activeStop, ownerKey, checkedOwner, stopping, stopError, fetchDirections, startTracking]);
 
   const endRoute = useCallback(() => {
     directionsRequestRef.current += 1;
-    setDirectionsLoading(false);
+    setDirectionsStatus(null);
     setPhase('idle');
-    setDirections(null);
-    setDirectionsError(null);
+    setDirectionsState(null);
     stopTracking();
   }, [stopTracking]);
 
@@ -433,48 +491,31 @@ export default function RouteNavigatorScreen({ navigation }) {
     setPhase('arrived');
   }, []);
 
-  // `activeStop` (= stops[0]) can change identity for two reasons: the
-  // driver completed it through this screen's own "Scan bags & complete"
-  // flow (which hands off to DeliveryDetailsScreen and never reports back
-  // directly — see below), or it was completed/cancelled some other way
-  // entirely (e.g. from the Deliveries tab) while this screen sat in the
-  // background. Either way, once Redux's shared `deliveries` reflects that,
-  // `stops` drops the finished one and `activeStop` silently becomes the
-  // next one on the very next render — there's no event to "catch" the old
-  // activeStop being completed, because by the time the array updates it's
-  // already gone. So this watches for the *identity* of activeStop changing
-  // while mid-route, rather than trying to match it against a completed-ids
-  // list (which never actually overlaps with the current activeStop for the
-  // same reason).
-  //
-  // On DeliveryDetailsScreen's side: completing a delivery only updates its
-  // own local state and navigates to Deliveries > DeliveriesList with
-  // {refresh:true} — it never dispatches anything that touches this
-  // screen's data directly. That refresh re-fetches into the same shared
-  // Redux `deliveries` slice this screen also reads, which is what actually
-  // makes the stop disappear here, whenever that fetch resolves.
-  const activeStopIdRef = useRef(null);
+  // Completion, reassignment, a corrected pin or reordered remaining stops
+  // invalidates the previous leg. Context-bound state hides old directions
+  // immediately, even when the next directions request fails offline.
+  const activeWorklistRef = useRef(null);
   useEffect(() => {
-    const currentId = activeStop?.delivery._id ?? null;
-    const previousId = activeStopIdRef.current;
-    activeStopIdRef.current = currentId;
+    const previousKey = activeWorklistRef.current;
+    activeWorklistRef.current = worklistKey;
 
-    if (previousId === currentId) return; // nothing changed
-    if (previousId == null) return; // first assignment (e.g. on mount), not a transition
+    if (previousKey === worklistKey) return;
+    if (previousKey == null) return;
+    if (!routeRun.current || routeRun.current.ownerKey !== ownerKey) return;
     if (phase !== 'driving' && phase !== 'arrived') return; // not mid-route, nothing to resync
 
     if (!activeStop) {
       directionsRequestRef.current += 1;
-      setDirectionsLoading(false);
+      setDirectionsStatus(null);
       setPhase('done');
-      setDirections(null);
+      setDirectionsState(null);
       stopTracking();
       return;
     }
 
     setPhase('driving');
     if (driverPosition) fetchDirections(driverPosition, [activeStop]);
-  }, [activeStop, phase, driverPosition, fetchDirections, stopTracking]);
+  }, [ownerKey, worklistKey, activeStop, phase, driverPosition, fetchDirections, stopTracking]);
 
   const handleCompleteStop = useCallback(() => {
     if (!activeStop) return;
@@ -485,10 +526,11 @@ export default function RouteNavigatorScreen({ navigation }) {
   }, [activeStop, navigation]);
 
   // ---- progress along the current route (real GPS, not simulated) ----
+  const routeGeometry = useMemo(() => preparePolyline(directions?.polyline), [directions]);
   const progress = useMemo(() => {
     if (!driverPosition || !directions?.polyline?.length || !directions?.legs?.length) return null;
 
-    const onRoute = nearestPointOnPolyline(driverPosition, directions.polyline);
+    const onRoute = nearestPointOnPolyline(driverPosition, directions.polyline, routeGeometry);
     if (!onRoute) return null;
 
     let cumulative = 0;
@@ -520,7 +562,7 @@ export default function RouteNavigatorScreen({ navigation }) {
       cumulative = legEnd;
     }
     return null;
-  }, [driverPosition, directions]);
+  }, [driverPosition, directions, routeGeometry]);
 
   // Off-route detection: if the driver drifts far enough from the suggested
   // route for two consecutive GPS fixes (not just one noisy blip), refetch
@@ -531,10 +573,18 @@ export default function RouteNavigatorScreen({ navigation }) {
   // persists for a while.
   const OFF_ROUTE_THRESHOLD_M = 150;
   const offRouteStreakRef = useRef(0);
+  const lastOffRouteFixRef = useRef(null);
 
   useEffect(() => {
-    if (phase !== 'driving' || !progress || !driverPosition || !activeStop) {
+    if (!isFocused || phase !== 'driving' || !driverPosition || !activeStop) {
       offRouteStreakRef.current = 0;
+      lastOffRouteFixRef.current = null;
+      return;
+    }
+    if (lastOffRouteFixRef.current === driverPosition) return;
+    lastOffRouteFixRef.current = driverPosition;
+    if (!progress) {
+      void fetchDirections(driverPosition, [activeStop]);
       return;
     }
 
@@ -542,13 +592,14 @@ export default function RouteNavigatorScreen({ navigation }) {
       offRouteStreakRef.current += 1;
       if (offRouteStreakRef.current >= 2) {
         offRouteStreakRef.current = 0;
-        logger.log('🗺️ Route Navigator: driver drifted off-route, refetching directions');
-        fetchDirections(driverPosition, [activeStop]);
+        void fetchDirections(driverPosition, [activeStop]);
       }
     } else {
       offRouteStreakRef.current = 0;
     }
-  }, [phase, progress, driverPosition, activeStop, fetchDirections]);
+  }, [phase, progress, driverPosition, activeStop, fetchDirections, isFocused]);
+
+  const canUseGuidance = !!progress && progress.distanceOffRoute <= OFF_ROUTE_THRESHOLD_M;
 
   const toggleCameraMode = useCallback(() => {
     setCameraMode((m) => (m === 'car' ? '2d' : 'car'));
@@ -608,6 +659,7 @@ export default function RouteNavigatorScreen({ navigation }) {
           your device settings.
         </Text>
         {endRecordingControl}
+        {gpsNotice?.ownerKey === ownerKey && <Text style={styles.locationErrorText}>{gpsNotice.message}</Text>}
       </View>
     );
   }
@@ -618,6 +670,7 @@ export default function RouteNavigatorScreen({ navigation }) {
         <Text style={styles.emptyTitle}>No routable stops</Text>
         <Text style={styles.emptyBody}>None of today's pending stops have GPS coordinates yet.</Text>
         {endRecordingControl}
+        {gpsNotice?.ownerKey === ownerKey && <Text style={styles.locationErrorText}>{gpsNotice.message}</Text>}
       </View>
     );
   }
@@ -677,7 +730,7 @@ export default function RouteNavigatorScreen({ navigation }) {
           )}
         </MapView>
 
-        {phase === 'driving' && progress?.step && (
+        {phase === 'driving' && canUseGuidance && progress?.step && (
           <View style={styles.banner}>
             <View style={styles.maneuver}>
               <Icon d={maneuverIconPath(progress.step.maneuver)} color={colors.bgAlt} />
@@ -699,7 +752,11 @@ export default function RouteNavigatorScreen({ navigation }) {
         )}
         {!!directionsError && !directionsLoading && (
           <View style={[styles.gpsPill, styles.gpsPillRow]}>
-            <Text style={styles.gpsPillText}>{directionsError}</Text>
+            <Text style={styles.gpsPillText}>
+              {usingSavedDirections
+                ? canUseGuidance ? 'Using saved directions. Refresh unavailable.' : 'Off route. Reconnect to recalculate.'
+                : directionsError}
+            </Text>
             <TouchableOpacity onPress={retryDirections} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
               <Text style={styles.gpsPillRetry}>Retry</Text>
             </TouchableOpacity>
@@ -721,6 +778,8 @@ export default function RouteNavigatorScreen({ navigation }) {
       </View>
 
       <View style={[styles.sheet, { paddingBottom: insets.bottom + 14 }]}>
+        {gpsNotice?.ownerKey === ownerKey && <Text style={styles.locationErrorText}>{gpsNotice.message}</Text>}
+        {!!worklistStatus?.warning && <Text style={styles.locationErrorText}>{worklistStatus.warning}</Text>}
         {trackingNotice && (phase === 'driving' || phase === 'arrived') && (
           trackingNotice.starting ? <Text style={styles.headSub}>Starting route recording…</Text> : (
             <>
@@ -731,7 +790,7 @@ export default function RouteNavigatorScreen({ navigation }) {
             </>
           )
         )}
-        {phase === 'idle' && !restoredRecording && !stopping && !stopError && (
+        {phase === 'idle' && !stopping && !stopError && (
           <>
             <Text style={styles.kicker}>ROUTE READY</Text>
             <Text style={styles.sheetTitle}>
@@ -763,7 +822,7 @@ export default function RouteNavigatorScreen({ navigation }) {
               </>
             ) : (
               <TouchableOpacity style={styles.btn} onPress={startRoute} disabled={!driverPosition || ownerKey !== checkedOwner}>
-                <Text style={styles.btnText}>{driverPosition ? 'Start route' : 'Getting your location…'}</Text>
+                <Text style={styles.btnText}>{driverPosition ? restoredRecording ? 'Resume route' : 'Start route' : 'Getting your location…'}</Text>
               </TouchableOpacity>
             )}
           </>
@@ -772,7 +831,7 @@ export default function RouteNavigatorScreen({ navigation }) {
         {phase === 'driving' && activeStop && (
           <>
             <Text style={styles.kicker}>
-              NEXT STOP · {activeStop.stopNumber} OF {stops.length}
+              NEXT STOP · {activeStop.stopNumber}
             </Text>
             {!!locationError && <Text style={styles.locationErrorText}>{locationError}</Text>}
             <View style={styles.stopRow}>
@@ -799,10 +858,11 @@ export default function RouteNavigatorScreen({ navigation }) {
                   </View>
                 </View>
               </View>
-              {progress && (
+              {canUseGuidance && (
                 <View style={{ alignItems: 'flex-end' }}>
                   <Text style={styles.stopEta}>{formatMinutes(progress.distanceLeftInLeg / Math.max(4, (directions.legs[progress.legIndex]?.distanceMeters || 1) / (progress.legDurationSeconds || 1)))}</Text>
                   <Text style={styles.stopLeft}>{formatDistance(progress.distanceLeftInLeg)} left</Text>
+                  {usingSavedDirections && <Text style={styles.stopLeft}>Saved estimate</Text>}
                 </View>
               )}
             </View>

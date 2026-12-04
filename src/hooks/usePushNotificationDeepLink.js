@@ -16,12 +16,13 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 // "delivery_removed" is intentionally not navigated — the driver no longer
 // has that delivery, so there's nothing useful to open — but it's still
 // recorded.
-const buildHandleResponse = (dispatch) => async (response) => {
+const buildHandleResponse = (dispatch, invalidateWorklist) => async (response) => {
   try {
     const request = response?.notification?.request;
     const content = request?.content;
     const data = content?.data;
     if (!data) return;
+    invalidateWorklist?.();
     if (request.identifier && await AsyncStorage.getItem('handledNotification') === request.identifier) return;
     if (request.identifier) await AsyncStorage.setItem('handledNotification', request.identifier);
 
@@ -52,22 +53,22 @@ const buildHandleResponse = (dispatch) => async (response) => {
 // (app was fully killed, opened by tapping the notification) needs
 // `navigationRef` to actually be ready, which a plain mount effect can't
 // guarantee is true yet.
-export default function usePushNotificationDeepLink() {
+export default function usePushNotificationDeepLink(invalidateWorklist) {
   const dispatch = useDispatch();
   const handledColdStart = useRef(false);
 
   useEffect(() => {
     // Taps that happen while JS is already running (foreground or background).
-    const subscription = notificationService.addNotificationResponseListener(buildHandleResponse(dispatch));
+    const subscription = notificationService.addNotificationResponseListener(buildHandleResponse(dispatch, invalidateWorklist));
     return () => subscription.remove();
-  }, [dispatch]);
+  }, [dispatch, invalidateWorklist]);
 
   return async () => {
     if (handledColdStart.current) return;
     handledColdStart.current = true;
     try {
       const response = await Notifications.getLastNotificationResponseAsync();
-      if (response) await buildHandleResponse(dispatch)(response);
+      if (response) await buildHandleResponse(dispatch, invalidateWorklist)(response);
     } catch (error) {
       handledColdStart.current = false;
       logger.warn('Could not read launch notification:', error?.message || error);

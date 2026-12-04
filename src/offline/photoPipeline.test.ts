@@ -1,6 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
+import NativeFileSystem from '../../node_modules/expo-file-system/build/ExpoFileSystem';
 import { MemoryOfflineRepository } from './memoryRepository';
+import { deliveryService } from '../services/deliveryService';
 import {
   compressToTarget,
   PHOTO_START_QUALITY,
@@ -12,11 +14,13 @@ import {
 } from './photoPipeline';
 import type { PhotoRecord } from './types';
 
-jest.mock('expo-file-system', () => ({
+jest.mock('expo-file-system/legacy', () => ({
   documentDirectory: 'file://documents/',
   makeDirectoryAsync: jest.fn().mockResolvedValue(undefined),
   copyAsync: jest.fn().mockResolvedValue(undefined),
   deleteAsync: jest.fn().mockResolvedValue(undefined),
+  getInfoAsync: jest.fn(),
+  getFreeDiskStorageAsync: jest.fn(),
 }));
 
 const ownerKey = (id: string) => JSON.stringify([id, 'driver-' + id]);
@@ -27,6 +31,8 @@ async function signIn(id: string) {
 
 beforeEach(async () => {
   jest.clearAllMocks();
+  (FileSystem.getInfoAsync as jest.Mock).mockResolvedValue({exists: true, size: 220 * 1024});
+  (FileSystem.getFreeDiskStorageAsync as jest.Mock).mockResolvedValue(1024 * 1024 * 1024);
   await AsyncStorage.clear();
   await signIn('A');
 });
@@ -76,6 +82,19 @@ test('compression stops on the first result that is already small enough', async
   });
   expect(result.passes).toBe(1);
   expect(manipulateAsync).toHaveBeenCalledTimes(1);
+});
+
+test('oversized or interrupted compression removes only its generated temporary files', async () => {
+  let n = 0;
+  const deleted: string[] = [];
+  const deps = {
+    manipulateAsync: async () => ({uri: 'file://pass-' + (++n)}),
+    getInfoAsync: async () => ({exists: true, size: 500 * 1024}),
+    deleteAsync: async (uri: string) => { deleted.push(uri); },
+  };
+  await expect(compressToTarget('file://original', deps)).rejects.toThrow('too large');
+  expect(deleted).toEqual(['file://pass-1', 'file://pass-2', 'file://pass-3']);
+  expect(deleted).not.toContain('file://original');
 });
 
 test('the local file is deleted only after the server returns a url', async () => {
@@ -146,6 +165,7 @@ test('saving a photo records it and notifies the sync hook', async () => {
 test('a truncated durable copy is rejected before acceptance and the camera original survives', async () => {
   const repo = new MemoryOfflineRepository();
   const notify = jest.fn();
+  (FileSystem.getInfoAsync as jest.Mock).mockResolvedValueOnce({exists: true, size: 500}).mockResolvedValueOnce({exists: true, size: 100});
   setPhotoEnqueuedHook(notify);
   await expect(saveCompressedPhoto('del', 'file://camera.jpg', {
     repo,
@@ -196,24 +216,39 @@ test('switching accounts preserves orphaned and foreign photos, including interr
 
 test('the real upload request carries the persisted proof ID and owner credential on every retry', async () => {
   const repo = new MemoryOfflineRepository();
-  const interrupted = photo('proof-id', '2026-06-01T10:00:00Z', 'syncing');
+  const interrupted = { ...photo('proof-id', '2026-06-01T10:00:00Z', 'syncing'), localUri: 'file:///documents/proof-id.jpg' };
   await repo.insertPhoto(interrupted);
-  const fetch = jest.spyOn(global, 'fetch');
-  const append = jest.spyOn(FormData.prototype, 'append');
+  const upload = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start');
   try {
-    fetch.mockRejectedValueOnce(new Error('connection interrupted'));
-    fetch.mockResolvedValueOnce({ok: true, text: async () => '{"url":"https://cdn/ack.jpg"}'} as Response);
+    upload.mockRejectedValueOnce(new Error('connection interrupted'));
+    upload.mockResolvedValueOnce({status: 200, body: '{"url":"https://cdn/ack.jpg"}', headers: {}});
     await expect(uploadNextPendingPhoto({repo, now: 0})).resolves.toBe('failed');
     expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
+    expect((await repo.listPhotos())[0]).toMatchObject({...interrupted, status: 'pending'});
     await expect(uploadNextPendingPhoto({repo, now: 60_000})).resolves.toBe('uploaded');
-    expect(append.mock.calls.filter(call => call[0] === 'clientId')).toEqual([
-      ['clientId', 'proof-id'], ['clientId', 'proof-id'],
-    ]);
-    for (const [, request] of fetch.mock.calls) {
-      expect(request.headers.Authorization).toBe('Bearer token-A');
+    expect(upload).toHaveBeenCalledTimes(2);
+    for (const [url, file, options] of upload.mock.calls) {
+      expect(file).toMatchObject({uri: interrupted.localUri});
+      expect(url).toMatch(/\/upload\/delivery-photo$/);
+      expect(options).toMatchObject({httpMethod: 'POST', fieldName: 'image', uploadType: 1, mimeType: 'image/jpeg',
+        parameters: {clientId: interrupted.clientId, orderId: interrupted.deliveryId},
+        headers: {Authorization: 'Bearer token-A'}});
     }
+    expect((await repo.listPhotos())[0]).toMatchObject({...interrupted, status: 'synced', serverUrl: 'https://cdn/ack.jpg'});
   } finally {
-    append.mockRestore();
-    fetch.mockRestore();
+    upload.mockRestore();
+  }
+});
+
+test('queued proof upload includes its order binding alongside the stable client ID', async () => {
+  const upload = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start')
+    .mockResolvedValue({status: 200, body: '{"url":"https://cdn/proof.jpg"}', headers: {}});
+  try {
+    await deliveryService.uploadPhoto({uri: 'file://documents/delivery-photos/proof.jpg', clientId: 'proof-stable', orderId: 'order-bound'}, 'original-token');
+    expect(upload).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({uri: 'file://documents/delivery-photos/proof.jpg'}),
+      expect.objectContaining({parameters: {clientId: 'proof-stable', orderId: 'order-bound'},
+        headers: expect.objectContaining({Authorization: 'Bearer original-token'})}));
+  } finally {
+    upload.mockRestore();
   }
 });

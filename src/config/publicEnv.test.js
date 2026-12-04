@@ -29,3 +29,15 @@ test('the Android release embeds the configured SQLite flag and Sentry DSN', () 
     env.restore();
   }
 });
+
+test('the Android release keeps the first-install SQLite rollout disabled when unset or explicitly false', () => {
+  for (const value of [undefined, 'false', '0']) {
+    const buildEnv = {...process.env};
+    if (value === undefined) delete buildEnv.EXPO_PUBLIC_OFFLINE_SQLITE;
+    else buildEnv.EXPO_PUBLIC_OFFLINE_SQLITE = value;
+    const env = jest.replaceProperty(process, 'env', buildEnv);
+    try {
+      expect(loadAndroidReleaseModule('featureFlags.ts').OFFLINE_SQLITE).toBe(false);
+    } finally { env.restore(); }
+  }
+});

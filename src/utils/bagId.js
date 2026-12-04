@@ -25,11 +25,39 @@ export const bagAcquisition = method => method === 'qr'
   ? { method, scannedAt: new Date().toISOString() }
   : { method: 'manual' };
 
-export const returnEvidence = acquisition => ({ eventId: nanoid(), acquisition });
+const hasRecordedTime = value => typeof value === 'string' && value.trim() !== '' && Number.isFinite(Date.parse(value));
+
+// Stamp a new acquisition once, when the driver records it. A manual entry is
+// not a camera scan; its time describes the saved entry, not verified custody.
+export const returnEvidence = acquisition => ({
+  eventId: nanoid(), acquisition,
+  ...(acquisition?.method === 'qr' && hasRecordedTime(acquisition.scannedAt)
+    ? { occurredAt: acquisition.scannedAt, occurredAtSource: 'qr_scan' }
+    : acquisition?.method === 'manual'
+      ? { occurredAt: new Date().toISOString(), occurredAtSource: 'manual_entry' }
+      : {}),
+});
+
+// Do not rewrite legacy evidence or replace its clock with the reconnect time.
+// An older manual draft may have no acquisition clock. Its queue timestamp is
+// the first known submission time, and is explicitly labelled as such.
+export const returnClockForReplay = (data, queuedAt) => {
+  // Preserve an explicit malformed value too: the server must reject it rather
+  // than receiving a substituted clock that hides the original bad evidence.
+  if (data?.occurredAt != null && data.occurredAt !== '') return {
+    occurredAt: data.occurredAt,
+    ...(data.occurredAtSource && { occurredAtSource: data.occurredAtSource }),
+  };
+  if (data?.acquisition?.method === 'qr' && hasRecordedTime(data.acquisition.scannedAt)) return {
+    occurredAt: data.acquisition.scannedAt, occurredAtSource: 'qr_scan',
+  };
+  return hasRecordedTime(queuedAt) ? { occurredAt: queuedAt, occurredAtSource: 'queue_submission' } : {};
+};
 
 // Only a server response containing an exception receipt confirms that ops has it.
 export const hasBagExceptions = response => Array.isArray(response?.bagExceptions) && response.bagExceptions.length > 0;
-export const bagReviewResponse = error => error?.response?.status === 409 && hasBagExceptions(error.response.data)
+export const bagReviewResponse = error => error?.response?.status === 409 && (hasBagExceptions(error.response.data) ||
+  (error.response.data?.collectionOpen === true && error.response.data?.data?.delivery?.collectionDetails?.syncReview?.eventId))
   ? error.response.data : null;
 
 export default { isBagCode, toBagResourceId, toBagScanCode };

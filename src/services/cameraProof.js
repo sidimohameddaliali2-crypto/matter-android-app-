@@ -61,10 +61,32 @@ export async function foregroundPosition(permission, accuracy) {
   }
 }
 
-export function cameraEvidence({ orderId, actorId, exif, started, finished, position }) {
+export function doorVisitTime(proof, orderId, actorId) {
+  if (!orderId || !actorId || proof?.photoSource !== 'camera') return null;
+  const interval = proof.cameraCaptureInterval;
+  const zoned = value => typeof value === 'string' && /(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value));
+  if (interval) {
+    const { startedAt, finishedAt } = interval;
+    if (interval.orderId !== orderId || interval.actorId !== actorId || proof.cameraBinding || proof.photoCapturedAt ||
+        proof.location || proof.handsetFix || !zoned(startedAt) || !zoned(finishedAt)) return null;
+    const elapsed = Date.parse(finishedAt) - Date.parse(startedAt);
+    return elapsed >= 0 && elapsed <= 60000 ? finishedAt : null;
+  }
+  const binding = proof.cameraBinding;
+  return binding?.orderId === orderId && binding.actorId === actorId && binding.capturedAt === proof.photoCapturedAt &&
+    zoned(binding.capturedAt) ? binding.capturedAt : null;
+}
+
+export function cameraEvidence({ orderId, actorId, exif, started, finished, position, collectionDoor = false }) {
   if (!canBindCamera(orderId, actorId)) return {};
   const capturedAt = originalCameraTime(exif, started, finished);
-  if (!capturedAt) return {};
+  if (!capturedAt) {
+    if (!collectionDoor || !Number.isFinite(started) || !Number.isFinite(finished) ||
+        finished < started || finished - started > 60000) return {};
+    return { photoSource: 'camera', cameraCaptureInterval: {
+      orderId, actorId, startedAt: new Date(started).toISOString(), finishedAt: new Date(finished).toISOString(),
+    } };
+  }
   const proof = { photoSource: 'camera', photoCapturedAt: capturedAt, cameraBinding: { orderId, actorId, capturedAt } };
   const { latitude: lat, longitude: lng, accuracy } = position?.coords || {};
   const observed = position?.timestamp;

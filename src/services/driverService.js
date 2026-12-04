@@ -86,6 +86,9 @@ export const driverService = {
         response = await api.get('/deliveries/driver/today');
         logger.log('✅ Successfully fetched from /deliveries/driver/today endpoint');
       } catch (error) {
+        // An outage or rejected session must use the saved canonical roster.
+        // Falling back to a date-only query can silently drop carry-over jobs.
+        if (error?.response?.status !== 404) throw error;
         logger.log('⚠️ Fallback to /deliveries endpoint with date parameters');
         response = await api.get('/deliveries', {
           params: {

@@ -2,8 +2,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { View, Text, TouchableOpacity, Alert, Image, ActivityIndicator, StyleSheet, Platform } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import * as ImageManipulator from 'expo-image-manipulator';
-import * as MediaLibrary from 'expo-media-library';
 import * as Location from 'expo-location';
 import { Ionicons } from '@expo/vector-icons';
 import logger from '../utils/logger';
@@ -11,9 +9,12 @@ import { useIsFocused } from '@react-navigation/native';
 import { persistProofPhoto, acceptProofPhoto, deletePhotoFile } from '../services/photoStorage';
 import { offlineSyncService } from '../services/offlineSyncService';
 import { cameraEvidence, canBindCamera, foregroundPosition } from '../services/cameraProof';
+import { compressToTarget, defaultCompressDeps } from '../offline/photoPipeline';
+import { ensureProofStorageSpace } from '../offline/storageHealth';
 
 const CameraScreen = ({ navigation, route }) => {
-  const { source, deliveryId } = route.params || {};
+  const { source, deliveryId, expectedScheduledTime } = route.params || {};
+  const door = source === 'collection-door';
   const [permission, requestPermission] = useCameraPermissions();
   const [isFlashOn, setIsFlashOn] = useState(false);
   const [photo, setPhoto] = useState(null);
@@ -41,7 +42,7 @@ const CameraScreen = ({ navigation, route }) => {
       ownedPhoto.current = null;
       deletePhotoFile(abandoned?.uri);
     };
-  }, [isFocused, deliveryId]);
+  }, [isFocused, deliveryId, source, expectedScheduledTime]);
 
   useEffect(() => {
     if (!isFocused || !permission?.granted || !canBindCamera(deliveryId, offlineSyncService.getAccountId())) return;
@@ -67,6 +68,8 @@ const CameraScreen = ({ navigation, route }) => {
     let saved;
     setIsCapturing(true);
     try {
+      await ensureProofStorageSpace();
+      if (!isCurrent()) return;
       const bind = canBindCamera(deliveryId, actorId);
       const position = bind ? foregroundPosition(locationPermission.current, Location.Accuracy.High) : null;
       const started = Date.now();
@@ -74,27 +77,16 @@ const CameraScreen = ({ navigation, route }) => {
       const finished = Date.now();
       if (!isCurrent()) return;
       setCompressing(true);
-      compressed = await ImageManipulator.manipulateAsync(
-        raw.uri,
-        raw.width > 1200 ? [{ resize: { width: 1200 } }] : [],
-        { compress: 0.75, format: ImageManipulator.SaveFormat.JPEG, base64: false }
-      );
+      compressed = await compressToTarget(raw.uri, { ...defaultCompressDeps(), sourceWidth: raw.width });
       if (!isCurrent()) return;
-      saved = await persistProofPhoto(compressed.uri);
-      if (!isCurrent()) return;
-      // Await the local gallery operation before allowing retake to remove its
-      // source file. No full-resolution or base64 copy is kept in JS state.
-      try {
-        const mediaPermission = await MediaLibrary.requestPermissionsAsync();
-        if (mediaPermission.granted && isCurrent()) await MediaLibrary.saveToLibraryAsync(saved.uri);
-      } catch (error) {
-        logger.warn('Could not save delivery photo to gallery:', error?.message || error);
-      }
+      saved = await persistProofPhoto(compressed.uri, { expectedBytes: compressed.bytes });
       if (!isCurrent()) return;
       if (deliveryId) {
-        const evidence = cameraEvidence({ orderId: deliveryId, actorId, exif: raw.exif, started, finished, position: await position });
+        const evidence = cameraEvidence({ orderId: deliveryId, actorId, exif: raw.exif, started, finished, position: await position, collectionDoor: door });
         if (!isCurrent()) return;
-        saved = { ...saved, capture: { orderId: deliveryId, actorId, session, evidence } };
+        if (door && (!(evidence.cameraBinding || evidence.cameraCaptureInterval) || !expectedScheduledTime)) throw new Error('The visit or camera time could not be confirmed. Reopen this stop and retake the door photo.');
+        saved = { ...saved, capture: { orderId: deliveryId, actorId, session, evidence,
+          ...(door && {purpose:source, expectedScheduledTime}) } };
       }
       ownedPhoto.current = saved;
       setIsCameraReady(false);
@@ -103,7 +95,8 @@ const CameraScreen = ({ navigation, route }) => {
     } catch (error) {
       if (isCurrent()) {
         logger.error('Error capturing / compressing photo:', error);
-        Alert.alert('Error', `Failed to capture photo${error?.message ? `: ${error.message}` : ''}. If you're on a call, try again after it ends.`);
+        Alert.alert(error?.code === 'LOW_STORAGE' ? 'Phone storage is low' : 'Photo not saved',
+          error?.message || 'Could not save this photo. Try again.');
       }
     } finally {
       await Promise.all([deletePhotoFile(raw?.uri), deletePhotoFile(compressed?.uri), deletePhotoFile(saved?.uri)]);
@@ -157,14 +150,10 @@ const CameraScreen = ({ navigation, route }) => {
       }
       if (generation.current !== cameraGeneration || !sameOwner()) return;
     }
-    navigation.navigate({
-      name: 'DeliveryDetails',
-      params: {
-        capturedPhoto: photo,
-        photoSource: source,
-      },
-      merge: true,
-    });
+    navigation.popTo('DeliveryDetails', {
+      capturedPhoto: photo,
+      photoSource: source,
+    }, { merge: true });
   };
 
   // ── Permission states ──────────────────────────────────────────────────────
@@ -224,7 +213,7 @@ const CameraScreen = ({ navigation, route }) => {
       {/* Camera fills the whole screen — no pointerEvents manipulation */}
       <CameraView
         ref={cameraRef}
-        style={StyleSheet.absoluteFillObject}
+        style={StyleSheet.absoluteFill}
         facing="back"
         pictureSize={Platform.OS === 'android' ? '1600x1200' : undefined}
         enableTorch={isFlashOn}
@@ -242,7 +231,7 @@ const CameraScreen = ({ navigation, route }) => {
       />
 
       {/* UI overlay sits OUTSIDE <Camera> — normal touch handling */}
-      <View style={[StyleSheet.absoluteFillObject, styles.overlay]}>
+      <View style={[StyleSheet.absoluteFill, styles.overlay]}>
         {/* Header */}
         <View style={styles.header}>
           <TouchableOpacity style={styles.iconBtn} onPress={() => navigation.goBack()}>
@@ -259,12 +248,13 @@ const CameraScreen = ({ navigation, route }) => {
 
         {/* Capture button */}
         <View style={styles.captureArea}>
+          {door && <Text style={styles.readyText}>Photograph the customer’s door or pickup location.</Text>}
           {!isCameraReady && (
             <Text style={styles.readyText}>Camera initializing...</Text>
           )}
           <TouchableOpacity
             style={[styles.captureBtn, isBusy && styles.captureBtnBusy]}
-            accessibilityLabel="Take delivery photo"
+            accessibilityLabel={door ? 'Take door photo' : 'Take delivery photo'}
             onPress={handleCapture}
             activeOpacity={0.7}
             disabled={isBusy || !isCameraReady}

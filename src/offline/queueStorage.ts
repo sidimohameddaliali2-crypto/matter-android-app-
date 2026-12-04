@@ -1,11 +1,22 @@
 import type { OfflineRepository } from './repository';
 import type { LegacyQueueItem, OutboxItem, OutboxStatus } from './types';
+import { isLegacyQueueKind } from './legacyKinds';
 
 export type QueueStorage = {
   read(key: string): Promise<LegacyQueueItem[]>;
   write(key: string, queue: LegacyQueueItem[]): Promise<void>;
   remove(key: string): Promise<void>;
+  keys(): Promise<string[]>;
 };
+
+const invalidQueue = () => new Error('Saved offline actions could not be read safely. Your original data was kept.');
+export function validateQueueItems(value: unknown): LegacyQueueItem[] {
+  if (!Array.isArray(value) || value.some(item => !item || typeof item !== 'object' || Array.isArray(item) ||
+      typeof item.id !== 'string' || !item.id || !isLegacyQueueKind(item.action) ||
+      typeof item.deliveryId !== 'string' || !item.data || typeof item.data !== 'object' || Array.isArray(item.data))) throw invalidQueue();
+  if (new Set(value.map(item => item.id)).size !== value.length) throw invalidQueue();
+  return value;
+}
 
 function asStatus(status: unknown): OutboxStatus {
   if (status === 'syncing' || status === 'synced' || status === 'failed' || status === 'pending') return status;
@@ -27,19 +38,24 @@ function toRow(accountKey: string, item: LegacyQueueItem, ordinal: number): Outb
 }
 
 export function createOutboxQueueStorage(repo: OfflineRepository): QueueStorage {
+  const read = async (key: string) => {
+    const rows = await repo.listAccountOutbox(key);
+    const queue = validateQueueItems(rows.map(row => row.payload.item));
+    if (rows.some((row, i) => row.payload.accountKey !== key || row.clientId !== queue[i].id ||
+      row.kind !== queue[i].action || row.resourceId !== queue[i].deliveryId)) throw invalidQueue();
+    return queue;
+  };
   return {
-    async read(key) {
-      const rows = await repo.listAccountOutbox(key);
-      return rows.map(row => row.payload.item as LegacyQueueItem).filter(item => item && item.id);
-    },
+    read,
     async write(key, queue) {
-      const rows = (Array.isArray(queue) ? queue : [])
-        .filter(item => item && item.id && item.action)
-        .map((item, ordinal) => toRow(key, item, ordinal));
+      const rows = validateQueueItems(queue).map((item, ordinal) => toRow(key, item, ordinal));
+      await read(key);
       await repo.replaceAccountOutbox(key, rows);
     },
     async remove(key) {
+      await read(key);
       await repo.replaceAccountOutbox(key, []);
     },
+    keys: () => repo.listAccountOutboxKeys(),
   };
 }
