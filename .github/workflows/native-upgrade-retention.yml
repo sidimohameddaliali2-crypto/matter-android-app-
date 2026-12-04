@@ -1,0 +1,96 @@
+name: Native in-place upgrade retention
+
+on:
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: Same-run supported QA APK artifact
+        required: true
+        type: string
+      source-sha:
+        description: Exact candidate commit used by the caller and APK build
+        required: true
+        type: string
+      backend-ref:
+        description: Exact reviewed disposable backend fixture commit
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  upgrade:
+    if: github.repository == 'sidimohameddaliali2-crypto/matter-android-app-' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CI: '1'
+      EXPO_NO_TELEMETRY: '1'
+      SOURCE_SHA: ${{ inputs.source-sha }}
+      BACKEND_SHA: ${{ inputs.backend-ref }}
+      APK_ARTIFACT: ${{ inputs.artifact-name }}
+      NATIVE_RESULTS_DIR: ${{ github.workspace }}/native-upgrade-results
+    steps:
+      - name: Validate exact candidate artifact identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$BACKEND_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SOURCE_SHA" == "$GITHUB_SHA" ]]
+          [[ "$APK_ARTIFACT" == "matter-qa-apk-$SOURCE_SHA" ]]
+          mkdir -p "$NATIVE_RESULTS_DIR"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.source-sha }}
+          path: mobile
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: sidimohameddaliali2-crypto/matter-admin-app
+          ref: ${{ inputs.backend-ref }}
+          path: backend
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Download the exact same-run candidate APK
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: candidate-apk
+      - name: Download the retained original checkpoint APK
+        # Fixed source79ee458/merge dc60da76, artifact15831733746. Python
+        # independently verifies the exact APK checksum and actual signer.
+        # An expired/missing baseline must fail; never build or substitute one.
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: matter-qa-apk-dc60da76de6ccc37595039631d8f5028284ebd46
+          run-id: 47318195476
+          repository: sidimohameddaliali2-crypto/matter-android-app-
+          github-token: ${{ github.token }}
+          path: baseline-apk
+      - name: Validate upgrade identities and preservation assertions
+        run: |
+          python3 -B mobile/scripts/test-native-driver-recovery.py
+          python3 -B mobile/scripts/test-native-upgrade-retention.py
+      - name: Install isolated backend dependencies
+        working-directory: backend/server
+        run: npm ci --no-audit --no-fund
+      - name: Exercise actual in-place APK upgrade with pending evidence
+        shell: bash
+        env:
+          NATIVE_BACKEND_DIR: ${{ github.workspace }}/backend
+          NATIVE_ARTIFACT_DIR: ${{ github.workspace }}/candidate-apk
+          NATIVE_BASELINE_ARTIFACT_DIR: ${{ github.workspace }}/baseline-apk
+          NATIVE_JOURNEY_MODE: upgrade
+        run: bash mobile/.github/scripts/native-driver-recovery.sh
+      - name: Retain both identities and native upgrade evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-upgrade-${{ inputs.source-sha }}-attempt-${{ github.run_attempt }}
+          path: native-upgrade-results/
+          if-no-files-found: error
+          retention-days: 14

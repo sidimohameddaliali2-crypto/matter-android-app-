@@ -1,4 +1,4 @@
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { offlineSyncService } from './offlineSyncService';
 import api from './api';
@@ -6,7 +6,7 @@ import { deliveryService } from './deliveryService';
 import { MemoryOfflineRepository } from '../offline/memoryRepository';
 import { createOutboxQueueStorage } from '../offline/queueStorage';
 import { persistProofPhoto, deletePhotoFile, acceptProofPhoto, restoreProofPhoto, releaseProofPhoto } from './photoStorage';
-jest.mock('expo-file-system', () => ({
+jest.mock('expo-file-system/legacy', () => ({
   documentDirectory: 'file://documents/', makeDirectoryAsync: jest.fn(),
   copyAsync: jest.fn(), deleteAsync: jest.fn(), getInfoAsync: jest.fn(),
 }));

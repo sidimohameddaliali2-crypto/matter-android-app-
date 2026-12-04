@@ -230,9 +230,19 @@ class Journey:
         (self.results / 'journey.json').write_text(json.dumps(self.report, indent=2) + '\n')
 
     def adb(self, *args, timeout=20, check=True, binary=False):
-        result = subprocess.run(['adb', '-s', SERIAL, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                timeout=timeout, check=False)
+        secret_input = args[:3] == ('shell', 'input', 'text')
+        try:
+            result = subprocess.run(['adb', '-s', SERIAL, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            if secret_input:
+                raise RuntimeError('adb shell input text [REDACTED] timed out; input values withheld.') from None
+            raise
         if check and result.returncode:
+            if secret_input:
+                # Native-tool errors may echo their argv in stderr too. Retain
+                # only the operation and status, including for synthetic input.
+                raise RuntimeError(f'adb shell input text [REDACTED] failed (exit {result.returncode}); input values withheld.')
             raise RuntimeError('adb ' + ' '.join(args[:4]) + ': ' + result.stderr.decode(errors='replace')[-600:])
         return result.stdout if binary else result.stdout.decode(errors='replace').strip()
 

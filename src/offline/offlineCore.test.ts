@@ -7,6 +7,11 @@ import { createClientId, rfc4122v4 } from './uuid';
 import { migrateDatabase, MIGRATION_V1, SqliteOfflineRepository, type SqlDatabase } from './db';
 import type { OutboxItem } from './types';
 
+// This suite checks DSN parsing, not the native crash reporter. SDK 8 starts
+// a navigation cleanup timer at import; keep native telemetry outside this
+// storage/config unit boundary. Metro and the APK still compile the real SDK.
+jest.mock('@sentry/react-native', () => ({ init: jest.fn() }));
+
 const item = (clientId: string, kind = 'note'): OutboxItem => ({
   clientId,
   kind,

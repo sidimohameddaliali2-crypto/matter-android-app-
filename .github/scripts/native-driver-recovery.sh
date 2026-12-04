@@ -12,6 +12,12 @@ native_stage=source_and_sdk_identity
 # Record a precise stage/line/exit code, without printing environment values
 # or commands that could later contain credentials. EXIT retains diagnostics.
 trap 'native_exit=$?; printf "{\"stage\":\"%s\",\"line\":%s,\"exitCode\":%s}\n" "$native_stage" "$LINENO" "$native_exit" > "$results/failure.json"; printf "Native recovery failed at stage %s (line %s, exit %s).\n" "$native_stage" "$LINENO" "$native_exit" >&2; exit "$native_exit"' ERR
+journey_mode=${NATIVE_JOURNEY_MODE:-recovery}
+case "$journey_mode" in
+  recovery) ;;
+  upgrade) [[ -d "${NATIVE_BASELINE_ARTIFACT_DIR:-}" ]] ;;
+  *) printf '%s\n' 'Unknown native journey entry point; refusing to run.' >&2; exit 2 ;;
+esac
 [[ -n "$sdk_root" && -d "$sdk_root" ]]
 [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$BACKEND_SHA" =~ ^[0-9a-f]{40}$ ]]
 [[ $(git -C "$mobile_root" rev-parse HEAD) == "$SOURCE_SHA" ]]
@@ -27,6 +33,7 @@ cleanup() {
   if [[ -n "$emulator_pid" ]]; then
     timeout 15 adb logcat -d -v threadtime > "$results/logcat.txt" 2>&1 || true
     timeout 15 adb shell dumpsys meminfo com.matterapp.online.qa > "$results/meminfo-final.txt" 2>&1 || true
+    timeout 15 adb shell cat /proc/meminfo > "$results/emulator-meminfo-final.txt" 2>&1 || true
     timeout 15 adb shell dumpsys connectivity > "$results/connectivity-final.txt" 2>&1 || true
     timeout 15 adb emu kill >/dev/null 2>&1 || true
     kill "$emulator_pid" 2>/dev/null || true
@@ -53,8 +60,13 @@ native_stage=create_and_discover_avd
 source "$mobile_root/.github/scripts/native-avd.sh"
 prepare_native_avd "$system_image" "$results"
 native_stage=boot_emulator
+# The API36 Google16KiB image killed both Gboard and a foreground QA process
+# during first boot at2048MiB. Use4096MiB consistently for this software gate;
+# retain diagnostics rather than treating emulator RAM as a fleet acceptance.
+cat /proc/meminfo > "$results/host-meminfo-before-boot.txt"
+printf '%s\n' '{"emulatorMemoryMiB":4096,"cores":2,"scope":"hosted API36 fixture, not a physical-phone RAM threshold"}' > "$results/emulator-resources.json"
 emulator -avd matter-native-recovery -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
-  -gpu swiftshader_indirect -memory 2048 -cores 2 -camera-back none -camera-front none > "$results/emulator.log" 2>&1 &
+  -gpu swiftshader_indirect -memory 4096 -cores 2 -camera-back none -camera-front none > "$results/emulator.log" 2>&1 &
 emulator_pid=$!
 timeout 180 adb wait-for-device
 for attempt in {1..90}; do
@@ -68,6 +80,8 @@ adb root > "$results/adb-root.txt"
 timeout 30 adb wait-for-device
 [[ $(adb shell id -u | tr -d '\r') == 0 ]]
 [[ $(adb shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]]
+adb shell cat /proc/meminfo > "$results/emulator-meminfo-after-boot.txt"
+cat /proc/meminfo > "$results/host-meminfo-after-boot.txt"
 adb shell getconf PAGE_SIZE > "$results/android-page-size.txt"
 adb shell getprop ro.build.fingerprint > "$results/android-image-fingerprint.txt"
 [[ $(tr -d '\r\n' < "$results/android-page-size.txt") == 16384 ]]
@@ -116,6 +130,26 @@ done
 curl --max-time 3 --fail --silent http://127.0.0.1:4011/__fixture__/info >/dev/null
 
 native_stage=native_app_recovery_journey
+if [[ "$journey_mode" == upgrade ]]; then
+  python3 "$mobile_root/scripts/native-upgrade-retention.py" \
+    --apk-dir "$artifact_dir" --baseline-dir "$NATIVE_BASELINE_ARTIFACT_DIR" --results "$results" \
+    --aapt "$sdk_root/build-tools/36.1.0/aapt" --apksigner "$sdk_root/build-tools/36.1.0/apksigner" \
+    --source-sha "$SOURCE_SHA" --backend-sha "$BACKEND_SHA"
+  native_stage=verify_complete_upgrade_receipt
+  python3 - "$results/journey.json" <<'PY'
+import json, sys
+report=json.load(open(sys.argv[1]))
+assert report['status']=='passed' and report['skipped']==0
+assert len(report['steps'])==14 and all(step['status']=='passed' for step in report['steps'])
+assert report['baseline']['apkSha256']=='affed7e3bd75e097595ce754c54c0f7d66bb360d5b9d3f4a498ac66af82be387'
+assert report['baseline']['signerSha256']==report['candidate']['signerSha256']
+assert report['baselineReadSyntheticPhoto'] and report['baselineReadSyntheticGps']
+assert report['candidateRecoveredPendingEvidence'] and report['sameApplicationUid']
+assert report['receipt']['noBagTimelineCount']==report['receipt']['photoReceiptCount']==report['receipt']['gpsReceiptCount']==report['receipt']['manualHistoryCount']==1
+assert report['receipt']['warehouseReceiptCreated'] is False and report['receipt']['refundCreated'] is False
+PY
+  exit 0
+fi
 python3 "$mobile_root/scripts/native-driver-recovery.py" \
   --apk-dir "$artifact_dir" --results "$results" \
   --aapt "$sdk_root/build-tools/36.1.0/aapt" --source-sha "$SOURCE_SHA" --backend-sha "$BACKEND_SHA"

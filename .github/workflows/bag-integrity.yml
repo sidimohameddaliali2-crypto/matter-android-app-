@@ -25,7 +25,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
-      - run: npm ci --legacy-peer-deps --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
+      - name: Verify reviewed build-pattern dependency callers
+        run: node --test scripts/verify-build-patterns.cjs
       - run: npm run typecheck
       - name: Driver flows with external requests disabled
         run: node --require ./scripts/test-deny-network.cjs node_modules/jest/bin/jest.js --ci --runInBand --no-watchman
@@ -51,8 +53,8 @@ jobs:
           java-version: '17'
       - uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools platforms;android-36 build-tools;36.1.0'
-      - run: npm ci --legacy-peer-deps --no-audit --no-fund
+          packages: 'platform-tools platforms;android-37 build-tools;37.0.0'
+      - run: npm ci --no-audit --no-fund
       - name: Generate the actual Android project
         run: npx --no-install expo prebuild --platform android --no-install
       - name: Restore Gradle build dependencies
@@ -65,6 +67,22 @@ jobs:
         working-directory: android
         # QA supports arm64 phones and the hosted x86_64 emulator. Production keeps all ABIs.
         run: ./gradlew :app:writeMatterReleaseDependencies :app:assembleRelease --no-daemon --max-workers=2 --build-cache -PreactNativeArchitectures=arm64-v8a,x86_64
+      - name: Retain Android floor and QA signing evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          apks=(android/app/build/outputs/apk/release/*.apk)
+          [[ ${#apks[@]} == 1 && -f "${apks[0]}" ]]
+          mkdir -p android/app/build/reports/matter
+          "$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "${apks[0]}" > android/app/build/reports/matter/apk-badging.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          lines = Path('android/app/build/reports/matter/apk-badging.txt').read_text().splitlines()
+          assert "sdkVersion:'24'" in lines, 'Android 7 / API 24 must remain supported'
+          assert "targetSdkVersion:'36'" in lines, 'The reviewed Android target must remain API 36'
+          assert any(line.startswith("package: name='com.matterapp.online.qa'") for line in lines), 'This must be the isolated QA package'
+          PY
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "${apks[0]}" > android/app/build/reports/matter/apk-signing.txt
       - name: Verify actual APK supports 16 KiB native page layouts
         shell: bash
         run: |
@@ -74,7 +92,7 @@ jobs:
           [[ ${#apks[@]} == 1 && -f "${apks[0]}" ]]
           python3 scripts/check-android-native-alignment.py "${apks[0]}" \
             --require-abi arm64-v8a --require-abi x86_64 \
-            --zipalign "$ANDROID_HOME/build-tools/36.1.0/zipalign" \
+            --zipalign "$ANDROID_HOME/build-tools/37.0.0/zipalign" \
             --json-output native-alignment-results/apk-layout.json
       - name: Verify selected and packaged release HTTP dependencies
         shell: bash
@@ -115,4 +133,24 @@ jobs:
     with:
       artifact-name: matter-qa-apk-${{ github.sha }}
       source-sha: ${{ github.sha }}
-      backend-ref: 1fa36d5a906366a5f90cd7e47c38003a2504576e
+      backend-ref: 2a1c5d706a939244a73721a28c52d54694493987
+  native-api24:
+    needs: android-apk
+    uses: ./.github/workflows/native-driver-api24.yml
+    with:
+      artifact-name: matter-qa-apk-${{ github.sha }}
+      source-sha: ${{ github.sha }}
+      backend-ref: 2a1c5d706a939244a73721a28c52d54694493987
+  native-upgrade:
+    # One-time SDK58 migration gate. Future upgrade PRs require a newly
+    # reviewed retained baseline instead of depending on an expired artifact.
+    if: github.event_name == 'pull_request' && github.event.pull_request.number == 6
+    needs: android-apk
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/native-upgrade-retention.yml
+    with:
+      artifact-name: matter-qa-apk-${{ github.sha }}
+      source-sha: ${{ github.sha }}
+      backend-ref: 2a1c5d706a939244a73721a28c52d54694493987

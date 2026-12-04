@@ -1,4 +1,4 @@
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
 
 // Preserve room for database commits and photo processing. Never make space
 // by deleting a photograph or route point that the server has not acknowledged.

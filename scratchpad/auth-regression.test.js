@@ -38,33 +38,33 @@ beforeEach(async () => {
 afterEach(() => jest.restoreAllMocks());
 
 test('fresh install shows logged out', async () => {
-  render(<AuthProvider><Probe /></AuthProvider>);
+  await render(<AuthProvider><Probe /></AuthProvider>);
   await waitFor(() => expect(screen.getByText('logged out')).toBeTruthy());
   expect(authService.getMe).not.toHaveBeenCalled();
 });
 test('direct me envelope restores stored session', async () => {
   await AsyncStorage.setItem('token', 'test-token');
   authService.getMe.mockResolvedValue({ user: { id: 'a' }, driverProfile: { id: 'a' } });
-  render(<AuthProvider><Probe /></AuthProvider>);
+  await render(<AuthProvider><Probe /></AuthProvider>);
   await waitFor(() => expect(screen.getByText('logged in')).toBeTruthy());
 });
 test('network outage preserves existing login token', async () => {
   await AsyncStorage.setItem('token', 'test-token');
   authService.getMe.mockRejectedValue(new Error('Network error'));
-  render(<AuthProvider><Probe /></AuthProvider>);
+  await render(<AuthProvider><Probe /></AuthProvider>);
   await waitFor(() => expect(screen.getByText('logged out')).toBeTruthy());
   expect(await AsyncStorage.getItem('token')).toBe('test-token');
 });
 test('wrapped me response restores user', async () => {
   await AsyncStorage.setItem('token', 'test-token');
   authService.getMe.mockResolvedValue({ success: true, data: { user: { id: 'a' }, driverProfile: { id: 'a' } } });
-  render(<AuthProvider><Probe /></AuthProvider>);
+  await render(<AuthProvider><Probe /></AuthProvider>);
   await waitFor(() => expect(screen.getByText('logged in')).toBeTruthy());
   expect(await AsyncStorage.getItem('token')).toBe('test-token');
 });
 test('login accepts wrapped envelope and stores token', async () => {
   authService.login.mockResolvedValue({ success: true, data: { token: 'new-token', user: { id: 'a' }, driverProfile: { id: 'a' } } });
-  render(<AuthProvider><Probe /></AuthProvider>);
+  await render(<AuthProvider><Probe /></AuthProvider>);
   await waitFor(() => expect(screen.getByText('logged out')).toBeTruthy());
   await act(async () => context.login('test', 'test'));
   expect(screen.getByText('logged in')).toBeTruthy();
@@ -74,7 +74,7 @@ test('replacing a login invalidates the old queue before saving the new credenti
   await AsyncStorage.setItem('token', 'test-token');
   authService.getMe.mockResolvedValue({ user: { id: 'a' } });
   authService.login.mockResolvedValue({ data: { token: 'new-token', user: { id: 'b' } } });
-  render(<AuthProvider><Probe /></AuthProvider>);
+  await render(<AuthProvider><Probe /></AuthProvider>);
   await screen.findByText('logged in');
   const previousGeneration = offlineSyncService.getSessionGeneration();
   const realMultiSet = AsyncStorage.multiSet.getMockImplementation();
@@ -96,7 +96,7 @@ test('logout clears customer deliveries and inbox while isolating saved work', a
   await offlineSyncService.addToSyncQueue('private-a', 'completeDelivery', {});
   await AsyncStorage.setItem('token', 'test-token');
   authService.getMe.mockResolvedValue({ user: { id: 'a' } });
-  render(<Provider store={store}><AuthProvider><Probe /></AuthProvider></Provider>);
+  await render(<Provider store={store}><AuthProvider><Probe /></AuthProvider></Provider>);
   await waitFor(() => expect(screen.getByText('logged in')).toBeTruthy());
   await act(async () => context.logout());
   expect(screen.getByText('logged out')).toBeTruthy();
@@ -109,7 +109,7 @@ test('logout clears customer deliveries and inbox while isolating saved work', a
 });
 test('notification taps record inbox item and navigate to delivery', async () => {
   const store = configureStore({ reducer: { notifications: notificationsReducer } });
-  render(<Provider store={store}><PushProbe /></Provider>);
+  await render(<Provider store={store}><PushProbe /></Provider>);
   const handler = notificationService.addNotificationResponseListener.mock.calls[0][0];
   await act(async () => handler({ notification: { request: { identifier: 'one', content: { title: 'Assigned', data: { type: 'delivery_created', deliveryId: 'a' } } } } }));
   expect(store.getState().notifications.items[0].read).toBe(true);
@@ -117,7 +117,7 @@ test('notification taps record inbox item and navigate to delivery', async () =>
 });
 test('removed delivery notification records item without navigating', async () => {
   const store = configureStore({ reducer: { notifications: notificationsReducer } });
-  render(<Provider store={store}><PushProbe /></Provider>);
+  await render(<Provider store={store}><PushProbe /></Provider>);
   const handler = notificationService.addNotificationResponseListener.mock.calls[0][0];
   await act(async () => handler({ notification: { request: { identifier: 'one', content: { data: { type: 'delivery_removed', deliveryId: 'a' } } } } }));
   expect(store.getState().notifications.items).toHaveLength(1);
@@ -126,10 +126,10 @@ test('removed delivery notification records item without navigating', async () =
 test('old cold-start notification is handled once across launches', async () => {
   Notifications.getLastNotificationResponseAsync.mockResolvedValue({ notification: { request: { identifier: 'old', content: { data: { type: 'delivery_created', deliveryId: 'a' } } } } });
   const store = configureStore({ reducer: { notifications: notificationsReducer } });
-  const first = render(<Provider store={store}><PushProbe /></Provider>);
+  const first = await render(<Provider store={store}><PushProbe /></Provider>);
   await act(async () => checkColdStart());
-  first.unmount();
-  render(<Provider store={store}><PushProbe /></Provider>);
+  await first.unmount();
+  await render(<Provider store={store}><PushProbe /></Provider>);
   await act(async () => checkColdStart());
   expect(navigate).toHaveBeenCalledTimes(1);
 });
@@ -138,7 +138,7 @@ test('cached session restores offline access for its original account', async ()
   await AsyncStorage.setItem('token', 'test-token');
   await AsyncStorage.setItem('authSession', JSON.stringify({ token: 'test-token', user: { id: 'driver-a' }, driverProfile: { id: 'driver-a' } }));
   authService.getMe.mockRejectedValue(new Error('offline'));
-  render(<AuthProvider><Probe /></AuthProvider>);
+  await render(<AuthProvider><Probe /></AuthProvider>);
   await waitFor(() => expect(screen.getByText('logged in')).toBeTruthy());
   expect(context.user.id).toBe('driver-a');
   expect(await AsyncStorage.getItem('token')).toBe('test-token');
@@ -147,7 +147,7 @@ test('cached session with a different token is not restored', async () => {
   await AsyncStorage.setItem('token', 'new-token');
   await AsyncStorage.setItem('authSession', JSON.stringify({ token: 'old-token', user: { id: 'driver-a' } }));
   authService.getMe.mockRejectedValue(new Error('offline'));
-  render(<AuthProvider><Probe /></AuthProvider>);
+  await render(<AuthProvider><Probe /></AuthProvider>);
   await waitFor(() => expect(screen.getByText('logged out')).toBeTruthy());
   expect(await AsyncStorage.getItem('token')).toBe('new-token');
 });
@@ -157,7 +157,7 @@ test('saved login unlocks local work while the network check is still pending', 
   await AsyncStorage.setItem('authSession', JSON.stringify({ token: 'test-token', user: { id: 'driver-a' } }));
   let finish;
   authService.getMe.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
-  render(<AuthProvider><Probe /></AuthProvider>);
+  await render(<AuthProvider><Probe /></AuthProvider>);
   await screen.findByText('logged in');
   expect(context.user.id).toBe('driver-a');
   expect(finish).toBeInstanceOf(Function);
@@ -174,10 +174,10 @@ test.each(['verified', 'cached'])('logout during %s restore cannot republish the
     await configure(id);
     await new Promise(resolve => { release = resolve; });
   });
-  render(<AuthProvider><Probe /></AuthProvider>);
+  await render(<AuthProvider><Probe /></AuthProvider>);
   await waitFor(() => expect(release).toBeInstanceOf(Function));
   let leaving;
-  act(() => { leaving = context.logout(); });
+  await act(() => { leaving = context.logout(); });
   await act(async () => { release(); await leaving; });
   expect(screen.getByText('logged out')).toBeTruthy();
   expect(offlineSyncService.getAccountId()).toBeNull();
@@ -189,7 +189,7 @@ test('a server 403 invalidates a cached login rather than restoring unauthorized
   await AsyncStorage.setItem('token', 'test-token');
   await AsyncStorage.setItem('authSession', JSON.stringify({ token: 'test-token', user: { id: 'driver-a' } }));
   authService.getMe.mockRejectedValue({ response: { status: 403 } });
-  render(<AuthProvider><Probe /></AuthProvider>);
+  await render(<AuthProvider><Probe /></AuthProvider>);
   await screen.findByText('logged out');
   expect(offlineSyncService.getAccountId()).toBeNull();
   expect(await AsyncStorage.getItem('authSession')).toBeNull();

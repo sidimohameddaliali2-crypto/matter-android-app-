@@ -1,6 +1,7 @@
 // App.js
 import 'react-native-gesture-handler';
 import React from 'react';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { NavigationContainer } from '@react-navigation/native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { Provider } from 'react-redux';
@@ -30,12 +31,14 @@ const AppContent = () => {
   const checkColdStartNotification = usePushNotificationDeepLink();
 
   return (
-    <SafeAreaProvider>
-      <NavigationContainer ref={navigationRef} onReady={checkColdStartNotification}>
-        <StatusBar style="light" />
-        <AppNavigator />
-      </NavigationContainer>
-    </SafeAreaProvider>
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <SafeAreaProvider>
+        <NavigationContainer ref={navigationRef} onReady={checkColdStartNotification}>
+          <StatusBar style="light" />
+          <AppNavigator />
+        </NavigationContainer>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 };
 

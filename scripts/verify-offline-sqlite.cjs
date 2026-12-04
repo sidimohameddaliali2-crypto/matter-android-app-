@@ -27,7 +27,7 @@ function load(file) {
   function importModule(name) {
     if (name === 'expo-sqlite') return {};
     if (name === 'expo-crypto') return { randomUUID: () => `synthetic-id-${++sequence}` };
-    if (name === 'expo-file-system') return { getFreeDiskStorageAsync: async () => 1024 * 1024 * 1024 };
+    if (name === 'expo-file-system/legacy') return { getFreeDiskStorageAsync: async () => 1024 * 1024 * 1024 };
     if (name.endsWith('/driverSession')) return { readDriverSession: async () => session };
     if (name.endsWith('/photoPipeline')) return { uploadNextPendingPhoto: async () => 'empty' };
     if (name.endsWith('/services/api')) return { __esModule: true, default: {

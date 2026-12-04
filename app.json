@@ -3,7 +3,6 @@
     "name": "Delivery Driver",
     "slug": "delivery-driver",
     "version": "1.0.5",
-    "newArchEnabled": false,
     "orientation": "portrait",
     "icon": "./assets/matter-icon.png",
     "userInterfaceStyle": "light",
@@ -81,9 +80,10 @@
         "expo-build-properties",
         {
           "android": {
-            "compileSdkVersion": 36,
+            "minSdkVersion": 24,
+            "compileSdkVersion": 37,
             "targetSdkVersion": 36,
-            "buildToolsVersion": "36.1.0"
+            "buildToolsVersion": "37.0.0"
           }
         }
       ],
@@ -98,8 +98,8 @@
       "expo-asset",
       "expo-font",
       "./plugins/withAndroidLinkingQueries.js",
-      "./plugins/withAndroidBuildCompatibility.js",
-      "./plugins/withCameraMemoryFix.js",
+      "./plugins/withAndroidReleaseChecks.js",
+      "./plugins/withCameraLifecycle.js",
       [
         "@sentry/react-native/expo",
         {
