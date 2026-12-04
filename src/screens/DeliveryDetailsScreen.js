@@ -152,7 +152,8 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   const pendingCompletion = photoScope !== null && recovery?.scope === photoScope && recovery.pendingCompletion;
   const awaitingRemotePhoto = !deliveryPhoto && refreshedOrder !== deliveryId;
   const queuedSubmission = syncQueue.slice().reverse().find(item => item.deliveryId === deliveryId && item.action !== 'returnBag');
-  const latestSubmission = queuedSubmission || (observedSubmission?.scope === photoScope && observedSubmission.item);
+  const latestSubmission = queuedSubmission || (observedSubmission?.scope === photoScope && observedSubmission.item) ||
+    (recovery?.scope === photoScope && recovery.submission);
   useEffect(() => {
     if (queuedSubmission) setObservedSubmission({ scope: photoScope, item: queuedSubmission });
   }, [queuedSubmission, photoScope]);
@@ -162,9 +163,20 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   }, [latestSubmission?.id, latestSubmission?.status, latestSubmission?.retryable, initialDelivery?.status]);
 
   useEffect(() => {
+    // A reopened saved completion renders its receipt immediately. Keep that
+    // receipt as the screen step too, so an acknowledgement cannot drop the
+    // driver back into an editable, apparently unfinished stop. A collection
+    // review still returns to correction through collection-offline below.
+    if (!pendingCompletion || step === 'done' || !latestSubmission || !hasPendingCompletion([latestSubmission], deliveryId)) return;
+    setDoneMode(latestSubmission.data?.noBagsAvailable === true ? 'no-bags-offline'
+      : isBagCollectionStop(displayedDelivery) ? 'collection-offline' : 'delivered-offline');
+    setStep('done');
+  }, [pendingCompletion, step, latestSubmission?.id, latestSubmission?.status, deliveryId, displayedDelivery?.type, displayedDelivery?.taskType]);
+
+  useEffect(() => {
     if (latestSubmission?.status !== 'synced' || step !== 'done') return;
     const failed = latestSubmission.action === 'updateStatus' && latestSubmission.data?.status === 'cancelled';
-    setDoneMode(failed ? 'failed' : latestSubmission.bagUnderReview ? 'delivered-review' : 'delivered');
+    setDoneMode(latestSubmission.data?.noBagsAvailable === true ? 'no-bags' : failed ? 'failed' : latestSubmission.bagUnderReview ? 'delivered-review' : 'delivered');
   }, [latestSubmission?.id, latestSubmission?.status, step]);
 
 
@@ -179,7 +191,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
         setCameraSelection({ orderId: deliveryId, session, photo });
       }
       setRecovery({ scope: photoScope, pendingCompletion: hasPendingCompletion(queue, deliveryId),
-        review: latestReview(queue, deliveryId) });
+        review: latestReview(queue, deliveryId), submission: queue.slice().reverse().find(item => item.deliveryId === deliveryId && item.action !== 'returnBag') });
     }).catch(() => {
       if (active) setRecovery({ scope: photoScope, failed: true });
     });
@@ -586,6 +598,37 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
     }
   };
 
+  const handleReportNoBags = () => {
+    if (displayedDelivery?.type !== 'Collection' || submitting || pendingSubmission.current || pendingCompletion || checkingPhoto) return;
+    const expectedSession = offlineSyncService.getSessionGeneration();
+    Alert.alert('No bags available?', 'Confirm that you checked this collection location and no bags were available to collect.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Confirm no bags', onPress: async () => {
+        if (currentOrder.current !== deliveryId || expectedSession !== offlineSyncService.getSessionGeneration() || pendingSubmission.current) return;
+        const submission = {};
+        pendingSubmission.current = submission;
+        setSubmitting(true);
+        try {
+          const result = await dispatch(completeDelivery({ deliveryId, stopType: 'Collection', noBagsAvailable: true,
+            expectedScheduledTime: displayedDelivery.scheduledTime, background: true,
+            proof: { type: 'bag_collection', timestamp: new Date().toISOString(), notes: 'Driver checked the collection location and reported no bags available.' },
+          })).unwrap();
+          // Any previously accepted JPEG or disputed scan keeps its owner. This
+          // explicit attempt contains no invented label, image or pickup.
+          if (currentOrder.current !== deliveryId || expectedSession !== offlineSyncService.getSessionGeneration()) return;
+          setDoneMode(result?.queued ? 'no-bags-offline' : 'no-bags');
+          setStep('done');
+        } catch (error) {
+          if (currentOrder.current === deliveryId && expectedSession === offlineSyncService.getSessionGeneration()) {
+            Alert.alert('Report not saved', typeof error === 'string' ? error : error?.message || 'Please try again.');
+          }
+        } finally {
+          if (pendingSubmission.current === submission) { pendingSubmission.current = null; setSubmitting(false); }
+        }
+      } },
+    ]);
+  };
+
   const handleRetryDelivery = async () => {
     if (retrying) return;
     setRetrying(true);
@@ -628,9 +671,9 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   const getNextStep = () => {
     if (delivery?.displayStatus === 'delivered') {
       return {
-        title: 'Delivery Complete',
-        description: 'This delivery has been completed',
-        buttonText: 'Delivered',
+        title: isCollectionStop ? 'Collection closed' : 'Delivery Complete',
+        description: isCollectionStop ? delivery?.collectionDetails?.noBagsAvailable ? 'No bags were available at this stop' : 'This collection stop has been completed' : 'This delivery has been completed',
+        buttonText: isCollectionStop ? 'Collection closed' : 'Delivered',
         onPress: null,
         icon: 'checkmark-circle',
         color: colors.lime,
@@ -762,6 +805,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   // ── STEP: DONE — confirmation after completing or failing a stop ──
   const collectionNeedsCorrection = review && doneMode === 'collection-offline';
   if ((step === 'done' && !collectionNeedsCorrection) || pendingCompletion) {
+    const noBagsDone = latestSubmission?.data?.noBagsAvailable === true || doneMode.startsWith('no-bags');
     const failedDone = !pendingCompletion && (doneMode === 'failed' || doneMode === 'failed-offline');
     const blocked = latestSubmission?.status === 'failed' && latestSubmission.retryable === false;
     const waitingAuth = latestSubmission?.status === 'waiting_auth';
@@ -777,13 +821,13 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
           </Text>
         </View>
         <Text className="text-2xl font-black text-matterText text-center">
-          {blocked ? 'Needs attention' : failedDone ? (offline ? 'Report saved' : 'Reported failed') : isCollectionStop ? (offline ? 'Collection pending sync' : 'Collection recorded') : offline ? 'Delivery saved' : 'Delivered'}
+          {blocked ? 'Needs attention' : noBagsDone ? (offline ? 'No-bag report saved' : 'No bags available') : failedDone ? (offline ? 'Report saved' : 'Reported failed') : isCollectionStop ? (offline ? 'Collection pending sync' : 'Collection recorded') : offline ? 'Delivery saved' : 'Delivered'}
         </Text>
         <Text className="text-sm text-matterMuted text-center mt-2">
-          {customerName} · {blocked ? 'saved evidence needs correction' : offline ? 'proof saved on this device' : failedDone ? 'ops notified, stop moved to Failed' : 'proof submitted'}
+          {customerName} · {blocked ? 'saved evidence needs correction' : offline ? 'proof saved on this device' : noBagsDone ? 'checked location, no pickup' : failedDone ? 'ops notified, stop moved to Failed' : 'proof submitted'}
         </Text>
         <Text className="text-xs font-bold mt-2" style={{ color: offline ? colors.blue : colors.lime }}>
-          {blocked ? latestSubmission.error : waitingAuth ? "Sign in again to send this saved action." : offline ? "Saved on this phone. Waiting for server confirmation." : doneMode === 'delivered-review' ? 'Food delivery saved. Bag submitted for review.' : 'Synced to ops'}
+          {blocked ? latestSubmission.error : waitingAuth ? "Sign in again to send this saved action." : offline ? "Saved on this phone. Waiting for server confirmation." : noBagsDone ? 'Server confirmed the no-bag report. No pickup was recorded.' : doneMode === 'delivered-review' ? 'Food delivery saved. Bag submitted for review.' : 'Synced to ops'}
         </Text>
         <TouchableOpacity
           className="rounded-full px-10 py-4 mt-7 bg-matterBlue"
@@ -1011,6 +1055,13 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
                 </>
               )}
             </TouchableOpacity>
+
+            {displayedDelivery?.type === 'Collection' && delivery?.displayStatus !== 'delivered' && (
+              <TouchableOpacity accessibilityRole="button" className="items-center py-4"
+                onPress={handleReportNoBags} disabled={submitting || checkingPhoto || pendingCompletion || recovery?.failed}>
+                <Text className="text-matterBlue font-bold">No bags available</Text>
+              </TouchableOpacity>
+            )}
 
             {!nextStep.disabled && (
               <TouchableOpacity

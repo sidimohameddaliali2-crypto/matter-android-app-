@@ -59,6 +59,7 @@ function adapter(db) {
 const { SqliteOfflineRepository, MIGRATION_V1 } = load(path.join(root, 'src/offline/db.ts'));
 const { ingestLocations } = load(path.join(root, 'src/location/gpsIngest.ts'));
 const { flush, resetSyncStateForTests, GPS_RETENTION_MS } = load(path.join(root, 'src/offline/syncEngine.ts'));
+const { createOutboxQueueStorage } = load(path.join(root, 'src/offline/queueStorage.ts'));
 
 function action(id, accountKey, status = 'pending') {
   return { clientId: id, kind: 'completeDelivery', resourceId: id, payload: { accountKey, ordinal: Number(id.slice(1)) || 0, data: { status: 'delivered' } },
@@ -107,6 +108,26 @@ async function verify(temp) {
   assert.equal((await repo.getNextPendingPhoto(session.ownerKey)).clientId, 'pending-photo');
   assert.deepEqual((await repo.listAccountOutbox('account-a')).map(row => row.clientId), ['a1']);
   assert.deepEqual((await repo.listAccountOutbox('account-b')).map(row => row.clientId), ['b1']);
+
+  // A partially corrupt saved payload is an error, not an empty queue. Neither
+  // enqueue replacement nor cleanup may erase the original row.
+  const queueStorage=createOutboxQueueStorage(repo);
+  const preservationKey='delivery_sync_queue:preservation';
+  const preserved={id:'preserved',action:'returnBag',deliveryId:'BAG-0001',data:{bagId:'BAG-0001'},timestamp:'2026-12-01T00:00:00Z',status:'pending'};
+  await queueStorage.write(preservationKey,[preserved]);
+  db.prepare("UPDATE outbox SET payload=json_set(payload,'$.item',NULL) WHERE client_id=?").run('preserved');
+  const corruptBefore=db.prepare('SELECT * FROM outbox WHERE client_id=?').get('preserved');
+  await assert.rejects(queueStorage.read(preservationKey),/original data was kept/);
+  await assert.rejects(queueStorage.write(preservationKey,[]),/original data was kept/);
+  await assert.rejects(queueStorage.remove(preservationKey),/original data was kept/);
+  assert.deepEqual(db.prepare('SELECT * FROM outbox WHERE client_id=?').get('preserved'),corruptBefore);
+
+  const fullKey='delivery_sync_queue:full';
+  await queueStorage.write(fullKey,[{...preserved,id:'full-old'}]);
+  db.exec("CREATE TEMP TRIGGER simulate_full BEFORE INSERT ON outbox WHEN NEW.client_id='full-new' BEGIN SELECT RAISE(ABORT,'database or disk is full'); END");
+  await assert.rejects(queueStorage.write(fullKey,[{...preserved,id:'full-old',status:'synced'},{...preserved,id:'full-new'}]),/disk is full/);
+  assert.equal((await queueStorage.read(fullKey))[0].status,'pending','failed transaction rolls back earlier status updates');
+  db.exec('DROP TRIGGER simulate_full');
   // A conflicting ID from another account rolls back without damaging either queue.
   await assert.rejects(repo.replaceAccountOutbox('account-a', [action('b1', 'account-a')]), /UNIQUE/);
   assert.deepEqual((await repo.listAccountOutbox('account-a')).map(row => row.clientId), ['a1']);
@@ -129,7 +150,8 @@ async function verify(temp) {
   assert.equal((await repo.getLatestGpsPoint(session.ownerKey)).clientId, 'fresh');
   db.close();
   return { migratedFrom: 1, migratedTo: 3, originalPoints: 350, acknowledgedAndPruned: 350, retainedForeign: 1,
-    retainedUnattributed: 1, retainedFresh: 1, historyBatchRequests: calls, persistedPhotoAndAccountQueues: true, rollbackIsolated: true };
+    retainedUnattributed: 1, retainedFresh: 1, historyBatchRequests: calls, persistedPhotoAndAccountQueues: true, rollbackIsolated: true,
+    corruptQueuePreserved:true, failedStorageWriteRolledBack:true };
 }
 
 // Compare the former delete/reinsert algorithm with current delta writes using

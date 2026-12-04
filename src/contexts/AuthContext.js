@@ -139,18 +139,11 @@ export const AuthProvider = ({ children }) => {
     try {
       logger.log('🔑 AuthContext: Starting login process...');
       const response = await authService.login(email, password);
-      logger.log('📦 AuthContext: Got response:', response);
 
       // The API returns data nested in response.data
       const { token, user, driverProfile } = response.data || response;
       if (!token || !user || !(user.id || user._id)) throw new Error('Login response is incomplete');
       if (version !== sessionVersion.current) throw new Error('Sign-in cancelled because the session changed.');
-
-      logger.log('🔍 Extracted token:', !!token);
-      logger.log('🔍 User data:', JSON.stringify(user, null, 2));
-      logger.log('🔍 Driver Profile data:', JSON.stringify(driverProfile, null, 2));
-      logger.log('🔍 Driver Profile ID:', driverProfile?.id);
-      logger.log('🔍 Driver Profile fields:', Object.keys(driverProfile || {}));
 
       // Invalidate in-flight queue replay before publishing the new token.
       await mutateAuth(async () => {

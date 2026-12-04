@@ -1,6 +1,6 @@
 import * as FileSystem from 'expo-file-system';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { account, generation, keyForAccount, locked, readQueue } from './deliveryQueueStorage';
+import { account, generation, keyForAccount, locked, readQueue, visitStoredQueues } from './deliveryQueueStorage';
 import { createClientId } from '../offline/uuid';
 import { ensureProofStorageSpace } from '../offline/storageHealth';
 
@@ -89,17 +89,53 @@ async function queuedUploadOwns(uri, orderId) {
   return queue.some(item => (!orderId || item.deliveryId === orderId) && queuePhotoUri(item) === uri);
 }
 
+async function photoOwnership() {
+  const queued=new Set(),pending=new Set(),selections=new Map();
+  await visitStoredQueues(queue=>{
+    for(const item of queue){
+      const uri=queuePhotoUri(item);
+      if(uri){queued.add(uri);if(item.status!=='synced'||item.collectionOpen)pending.add(uri);}
+    }
+  });
+  const keys=(await AsyncStorage.getAllKeys()).filter(key=>key.startsWith('delivery_photo_selection:'));
+  for(const key of keys){
+    const raw=await AsyncStorage.getItem(key);
+    if(raw===null)continue;
+    let selection;
+    try{selection=JSON.parse(raw);}catch{throw new Error('Saved photo ownership could not be checked. Original files were kept.');}
+    if(!validName(selection?.fileName))throw new Error('Saved photo ownership could not be checked. Original files were kept.');
+    selections.set(key,directory+selection.fileName);
+  }
+  return {queued,pending,selections};
+}
+
+async function photoHasOtherOwner(uri,ownSelectionKey){
+  const ownership=await photoOwnership();
+  return ownership.queued.has(uri)||[...ownership.selections].some(([key,value])=>key!==ownSelectionKey&&value===uri);
+}
+
 // Called under the queue lock before acknowledged rows are removed. If disk
 // cleanup fails, the synced rows remain and can retry without another POST.
 export async function releaseSyncedPhotos(queue, owner) {
-  const pendingPhotos = new Set(queue.filter(item => item.status !== 'synced').map(queuePhotoUri));
-  for (const item of queue) {
+  const eligible=queue.filter(item=>item.status==='synced'&&managedFileName(queuePhotoUri(item)));
+  if(!eligible.length)return;
+  // A URI may survive in a legacy queue or draft belonging to another login.
+  // Read every reference before deleting any file; unreadable metadata blocks
+  // cleanup rather than converting unknown ownership into permission to erase.
+  const ownership=await photoOwnership();
+  const deleted=new Set();
+  for (const item of eligible) {
     const uri = queuePhotoUri(item);
     const fileName = managedFileName(uri);
-    if (item.status !== 'synced' || !fileName || pendingPhotos.has(uri)) continue;
     const record = await readSelection(owner, item.deliveryId);
-    if (record?.fileName === fileName) await AsyncStorage.removeItem(keyFor(owner, item.deliveryId));
+    const selectionKey=keyFor(owner,item.deliveryId);
+    if (record?.fileName === fileName) {
+      await AsyncStorage.removeItem(selectionKey);
+      ownership.selections.delete(selectionKey);
+    }
+    if(ownership.pending.has(uri)||[...ownership.selections.values()].includes(uri)||deleted.has(uri))continue;
     await FileSystem.deleteAsync(uri, { idempotent: true });
+    deleted.add(uri);
   }
 }
 
@@ -114,7 +150,7 @@ export function acceptProofPhoto(photo) {
     const previous = await readSelection(actorId, orderId);
     const replacedUri = previous && previous.fileName !== fileName && directory + previous.fileName;
     // A crash after enqueue and before release can leave both references.
-    const removePrevious = replacedUri && !await queuedUploadOwns(replacedUri);
+    const removePrevious = replacedUri && !await photoHasOtherOwner(replacedUri,keyFor(actorId,orderId));
     if (!sameSession(actorId, session)) throw new Error('Driver changed before saving the photo.');
     await AsyncStorage.setItem(keyFor(actorId, orderId), JSON.stringify({
       version: 1, actorId, orderId, fileName, evidence,
@@ -149,7 +185,7 @@ export function releaseProofPhoto(photo, { keepFile = false } = {}) {
     if (!actorId || !orderId || !sameSession(actorId, session)) return;
     const record = await readSelection(actorId, orderId);
     if (!record || directory + record.fileName !== photo.uri) return;
-    const removeFile = !keepFile && !await queuedUploadOwns(photo.uri);
+    const removeFile = !keepFile && !await photoHasOtherOwner(photo.uri,keyFor(actorId,orderId));
     if (!sameSession(actorId, session)) return;
     await AsyncStorage.removeItem(keyFor(actorId, orderId));
     if (removeFile) await deletePhotoFile(photo.uri);

@@ -135,6 +135,10 @@ export const completeDelivery = createAsyncThunk(
   async ({ deliveryId, proof, photo, photoUrl, bagId, location, stopType, expectedScheduledTime, noBagsAvailable, background = false }, { rejectWithValue }) => {
     const session = offlineSyncService.getSessionGeneration();
     try {
+      if (noBagsAvailable === true && stopType !== 'Collection') throw new Error('No-bag reports are only available for Collection stops.');
+      if (noBagsAvailable === true && (bagId || proof?.scannedBags?.length || proof?.bagAcquisitions?.length)) {
+        throw new Error('A no-bag report cannot include collected bag labels. Keep the original scan for review.');
+      }
       const payload = { status: 'delivered', proof, ...(photo && { photo }), ...(photoUrl && { photoUrl }),
         ...(bagId && { bagId }), ...(location && { location }), ...(stopType && { stopType }),
         ...(expectedScheduledTime && { expectedScheduledTime }), ...(noBagsAvailable === true && { noBagsAvailable: true }),

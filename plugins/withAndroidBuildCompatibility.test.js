@@ -1,4 +1,4 @@
-const { patchProjectBuildGradle, patchWrapperProperties, patchDevMenuBuildGradle } = require('./withAndroidBuildCompatibility');
+const { patchProjectBuildGradle, patchWrapperProperties, patchDevMenuBuildGradle, patchNativePageCompatibility, patchCameraBarcodeDependency } = require('./withAndroidBuildCompatibility');
 
 test('pins API 36 compatible AGP without changing other build dependencies', () => {
   const source = `buildscript {
@@ -46,4 +46,30 @@ dependencies { implementation 'com.facebook.react:react-android' }`;
   expect(patched).toContain("dependencies { implementation 'com.facebook.react:react-android' }");
   expect(patchDevMenuBuildGradle(patched)).toBe(patched);
   expect(() => patchDevMenuBuildGradle('new upstream implementation')).toThrow('asset tasks changed');
+});
+
+test('configures every source-built Android module before DSL finalization without dropping existing linker flags', () => {
+  const source = "apply plugin: 'com.facebook.react.rootproject'\n";
+  const patched = patchNativePageCompatibility(source);
+  expect(patched).toContain(source.trim());
+  expect(patched).toContain("['com.android.application', 'com.android.library']");
+  expect(patched).toContain("getByName('androidComponents').finalizeDsl");
+  expect(patched).toContain("androidDsl.ndkVersion = '27.1.12297006'");
+  expect(patched).toContain('-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON');
+  expect(patched).toContain('-Wl,-z,max-page-size=16384');
+  expect(patched).toContain('-Wl,-z,common-page-size=16384');
+  expect(patched).toContain('existing.substring(prefix.length())');
+  expect(patched).toContain("excludes.add('**/libcrsqlite.so')");
+  expect(patched).not.toContain('libexpo-sqlite.so');
+  expect(patchNativePageCompatibility(patched)).toBe(patched);
+  expect(() => patchNativePageCompatibility('// BEGIN Matter Expo 52 / RN 0.77 native page compatibility')).toThrow('block changed');
+});
+
+test('uses the 16 KiB-capable bundled barcode model and fails closed on dependency drift', () => {
+  const source = 'implementation "com.google.mlkit:barcode-scanning:17.2.0"\nimplementation "androidx.camera:camera-core:1.4.1"';
+  const patched = patchCameraBarcodeDependency(source);
+  expect(patched).toBe(source.replace('barcode-scanning:17.2.0', 'barcode-scanning:17.3.0'));
+  expect(patched).not.toContain('play-services-mlkit');
+  expect(patchCameraBarcodeDependency(patched)).toBe(patched);
+  expect(() => patchCameraBarcodeDependency(source.replace('17.2.0', '19.0.0'))).toThrow('dependency changed');
 });

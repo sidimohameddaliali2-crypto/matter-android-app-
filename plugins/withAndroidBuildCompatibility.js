@@ -2,7 +2,7 @@ const fs = require('fs/promises');
 const path = require('path');
 const { withDangerousMod, withProjectBuildGradle } = require('@expo/config-plugins');
 
-// Expo 52 / RN 0.76 otherwise resolve AGP 8.6, which supports API 35.
+// Expo 52's template otherwise resolves an AGP version intended for API 35.
 // The app already targets API 36. Keep that target and use its compatible
 // build toolchain; do not hide the mismatch with suppressUnsupportedCompileSdk.
 // https://developer.android.com/build/releases/agp-8-10-0-release-notes
@@ -10,6 +10,53 @@ const AGP_VERSION = '8.10.1';
 const GRADLE_VERSION = '8.11.1';
 // Official binary distribution checksum: https://gradle.org/release-checksums/
 const GRADLE_SHA256 = 'f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6';
+const NDK_VERSION = '27.1.12297006';
+const PAGE_SIZE_START = '// BEGIN Matter Expo 52 / RN 0.77 native page compatibility';
+const PAGE_SIZE_END = '// END Matter Expo 52 / RN 0.77 native page compatibility';
+
+// RN 0.77 supplies aligned RN/Hermes/Fresco/fbjni prebuilts. Source-built
+// Expo/Reanimated/screens libraries still need r27's opt-in linker settings.
+// https://developer.android.com/guide/practices/page-sizes
+const PAGE_SIZE_GRADLE = `${PAGE_SIZE_START}
+subprojects { nativeProject ->
+    ['com.android.application', 'com.android.library'].each { androidPlugin ->
+        nativeProject.plugins.withId(androidPlugin) {
+            nativeProject.extensions.getByName('androidComponents').finalizeDsl { androidDsl ->
+                // Match Expo's official ReactNative77CompatPlugin toolchain.
+                androidDsl.ndkVersion = '${NDK_VERSION}'
+                def cmakeArgs = androidDsl.defaultConfig.externalNativeBuild.cmake.arguments
+                def flexible = '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'
+                if (!cmakeArgs.contains(flexible)) cmakeArgs.add(flexible)
+                def prefix = '-DCMAKE_SHARED_LINKER_FLAGS='
+                def existing = cmakeArgs.find { it.startsWith(prefix) }
+                def flags = existing == null ? '' : existing.substring(prefix.length())
+                if (existing != null) cmakeArgs.remove(existing)
+                ['-Wl,-z,max-page-size=16384', '-Wl,-z,common-page-size=16384'].each { flag ->
+                    if (!flags.contains(flag)) flags = (flags + ' ' + flag).trim()
+                }
+                cmakeArgs.add(prefix + flags)
+                if (androidPlugin == 'com.android.application') {
+                    // The app uses ordinary SQLite only, never enableCRSQLite.
+                    // Remove the unused deprecated 4 KiB extension, not SQLite.
+                    androidDsl.packaging.jniLibs.excludes.add('**/libcrsqlite.so')
+                }
+            }
+        }
+    }
+}
+${PAGE_SIZE_END}`;
+
+function patchNativePageCompatibility(source) {
+  const start = source.indexOf(PAGE_SIZE_START);
+  const end = source.indexOf(PAGE_SIZE_END);
+  if (start !== -1 || end !== -1) {
+    if (start === -1 || end < start || source.indexOf(PAGE_SIZE_START, start + 1) !== -1) {
+      throw new Error('Native page compatibility block changed. Review the Expo 52 build plugin.');
+    }
+    return source.slice(0, start) + PAGE_SIZE_GRADLE + source.slice(end + PAGE_SIZE_END.length);
+  }
+  return source.trimEnd() + '\n\n' + PAGE_SIZE_GRADLE + '\n';
+}
 
 function patchProjectBuildGradle(source) {
   const declaration = /classpath\((['"])com\.android\.tools\.build:gradle(?::([^'"]+))?\1\)/g;
@@ -54,16 +101,31 @@ tasks.matching { it.name in ['packageDebugAssets', 'packageReleaseWithDevMenuAss
   return source.replace(original, replacement);
 }
 
+function patchCameraBarcodeDependency(source) {
+  const dependency = /com\.google\.mlkit:barcode-scanning:([\d.]+)/g;
+  const matches = [...source.matchAll(dependency)];
+  if (matches.length !== 1 || !['17.2.0', '17.3.0'].includes(matches[0][1])) {
+    throw new Error('Expo camera barcode dependency changed. Review its bundled 16 KiB library before building.');
+  }
+  // Keep the bundled barcode model available offline. The thin Play Services
+  // dependency is not a replacement. ML Kit 17.3.0 adds 16 KiB native support.
+  // https://developers.google.com/ml-kit/release-notes#august_7_2024
+  return source.replace(dependency, 'com.google.mlkit:barcode-scanning:17.3.0');
+}
+
 module.exports = config => {
   if (config.sdkVersion && !config.sdkVersion.startsWith('52.')) {
     throw new Error('Remove the Expo 52 Android build compatibility plugin when upgrading Expo, then verify the new native toolchain.');
   }
   config = withProjectBuildGradle(config, mod => {
     if (mod.modResults.language !== 'groovy') throw new Error('Review Android build compatibility for the new Gradle script format.');
-    mod.modResults.contents = patchProjectBuildGradle(mod.modResults.contents);
+    mod.modResults.contents = patchNativePageCompatibility(patchProjectBuildGradle(mod.modResults.contents));
     return mod;
   });
   return withDangerousMod(config, ['android', async mod => {
+    const rnManifest = require.resolve('react-native/package.json', { paths: [mod.modRequest.projectRoot] });
+    const reactNative = JSON.parse(await fs.readFile(rnManifest, 'utf8'));
+    if (reactNative.version !== '0.77.3') throw new Error('Native page compatibility was verified with React Native 0.77.3. Review this plugin before changing React Native.');
     const file = path.join(mod.modRequest.platformProjectRoot, 'gradle/wrapper/gradle-wrapper.properties');
     const source = await fs.readFile(file, 'utf8');
     const updated = patchWrapperProperties(source);
@@ -78,12 +140,22 @@ module.exports = config => {
     const devMenuSource = await fs.readFile(devMenuGradle, 'utf8');
     const devMenuUpdated = patchDevMenuBuildGradle(devMenuSource);
     if (devMenuSource !== devMenuUpdated) await fs.writeFile(devMenuGradle, devMenuUpdated);
+    const cameraManifest = require.resolve('expo-camera/package.json', { paths: [mod.modRequest.projectRoot] });
+    const camera = JSON.parse(await fs.readFile(cameraManifest, 'utf8'));
+    if (camera.version !== '16.0.18') throw new Error('Expo camera changed. Review the bundled barcode compatibility patch.');
+    const cameraGradle = path.join(path.dirname(cameraManifest), 'android/build.gradle');
+    const cameraSource = await fs.readFile(cameraGradle, 'utf8');
+    const cameraUpdated = patchCameraBarcodeDependency(cameraSource);
+    if (cameraSource !== cameraUpdated) await fs.writeFile(cameraGradle, cameraUpdated);
     return mod;
   }]);
 };
 module.exports.patchProjectBuildGradle = patchProjectBuildGradle;
 module.exports.patchWrapperProperties = patchWrapperProperties;
 module.exports.patchDevMenuBuildGradle = patchDevMenuBuildGradle;
+module.exports.patchNativePageCompatibility = patchNativePageCompatibility;
+module.exports.patchCameraBarcodeDependency = patchCameraBarcodeDependency;
 module.exports.AGP_VERSION = AGP_VERSION;
 module.exports.GRADLE_VERSION = GRADLE_VERSION;
+module.exports.NDK_VERSION = NDK_VERSION;
 

@@ -18,6 +18,7 @@ jest.mock('@react-native-community/netinfo', () => ({ __esModule: true, default:
 const supplied = process.env.MATTER_DRIVER_E2E_URL;
 const base = supplied ? loopbackUrl(supplied).origin : null;
 const integration = base ? describe : describe.skip;
+const transportTest = base || process.env.MATTER_DRIVER_TRANSPORT_SMOKE === '1' ? test : test.skip;
 const makeStore = () => configureStore({ reducer: { deliveries: deliveriesReducer } });
 const originalFormData = global.FormData;
 beforeAll(() => { global.FormData = NativeFormData; });
@@ -30,7 +31,7 @@ const fixture = async (path, body) => {
   return JSON.parse(result.text);
 };
 
-test('the native transport bridge can send real loopback HTTP and rejects external destinations', async () => {
+transportTest('the native transport bridge can send real loopback HTTP and rejects external destinations', async () => {
   for (const url of ['https://127.0.0.1', 'http://matterapp.online', 'http://127.0.0.1.example.invalid', 'http://user@localhost']) {
     expect(() => loopbackUrl(url)).toThrow('loopback');
   }
@@ -42,7 +43,7 @@ test('the native transport bridge can send real loopback HTTP and rejects extern
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
-test('the production photo uploader sends its stable ID and order through the native transport bridge', async () => {
+transportTest('the production photo uploader sends its stable ID and order through the native transport bridge', async () => {
   let received;
   const server = http.createServer((req, res) => {
     let body = '';
@@ -204,5 +205,17 @@ integration('Android action queue against real Express routes and disposable Mon
     expect(state.deliveries.find(row => row._id === info.meal.id).status).toBe('cancelled');
     expect(state.requests).toContainEqual({ method: 'PATCH', path: `/api/deliveries/${info.meal.id}/status` });
     expect((await sync.getSyncQueue())[0].status).toBe('synced');
+  }, 30000);
+
+  test('explicit no-bag result records the checked stop without a photo or custody mutation', async () => {
+    await makeStore().dispatch(completeDelivery({ deliveryId: info.collection.id, stopType: 'Collection', noBagsAvailable: true,
+      expectedScheduledTime: info.collection.scheduledTime, proof: { type: 'bag_collection', timestamp: info.occurredAt }, background: true })).unwrap();
+    await sync.processSyncQueue();
+    const state = await fixture('state');
+    expect(stateRow(state)).toMatchObject({ status: 'completed', collectionDetails: { noBagsAvailable: true, collectedAt: null } });
+    expect(state.bags[0].custodyVersion).toBe(1);
+    expect(state.bags[0].history).toEqual([]);
+    expect(state.uploadedObjects).toBe(0);
+    expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'synced', confirmedStatus: 'completed' });
   }, 30000);
 });

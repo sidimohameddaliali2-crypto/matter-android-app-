@@ -69,10 +69,17 @@ TaskManager.defineTask<{ locations?: LocationSample[] }>(RUN_LOCATION_TASK, asyn
 });
 
 async function stopTracking(store: OfflineRepository): Promise<void> {
-  await store.setMeta(ACTIVE_RUN_META, null);
-  if (typeof Location.hasStartedLocationUpdatesAsync === 'function' &&
-      await Location.hasStartedLocationUpdatesAsync(RUN_LOCATION_TASK)) {
-    await Location.stopLocationUpdatesAsync(RUN_LOCATION_TASK);
+  let storageError: unknown;
+  try { await store.setMeta(ACTIVE_RUN_META, null); } catch (error) { storageError=error; }
+  // A full database must not leave the native foreground service consuming
+  // power after the driver stops or signs out. Still surface the failed save.
+  try {
+    if (typeof Location.hasStartedLocationUpdatesAsync === 'function' &&
+        await Location.hasStartedLocationUpdatesAsync(RUN_LOCATION_TASK)) {
+      await Location.stopLocationUpdatesAsync(RUN_LOCATION_TASK);
+    }
+  } finally {
+    if(storageError)throw storageError;
   }
 }
 

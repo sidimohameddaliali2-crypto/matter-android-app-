@@ -97,6 +97,14 @@ test('storage failure sends nothing and never claims the collection was saved', 
   expect(await sync.getSyncQueue()).toEqual([]);
 });
 
+test('a full disk before replay stops the sender without losing or transmitting the saved action', async () => {
+  const saved = await sync.addToSyncQueue(evidence.bagId, 'returnBag', evidence);
+  AsyncStorage.setItem.mockRejectedValueOnce(new Error('disk full'));
+  await expect(sync.processSyncQueue({ automatic: true })).rejects.toThrow('disk full');
+  expect(api.patch).not.toHaveBeenCalled();
+  expect((await sync.getSyncQueue())[0]).toMatchObject({ id: saved.id, status: 'pending', data: evidence });
+});
+
 test('401 waits for successful original-owner login, then sends the original event once', async () => {
   await store().dispatch(returnBag({ ...evidence, background: true })).unwrap();
   api.patch.mockRejectedValueOnce(error(401)).mockResolvedValue({ data: { success: true } });
@@ -189,6 +197,33 @@ test('canonical Collection sends original capture, labels and time to /collect w
   const payload = api.post.mock.calls[0][1];
   expect(payload.eventId).toBe(payload.operationId);
   expect((await sync.getSyncQueue())[0].confirmedStatus).toBe('collected');
+});
+
+test('an explicit no-bag attempt retries its original time and receipt without invented photo or pickup', async () => {
+  const timestamp = '2026-12-04T02:10:00.000Z';
+  await store().dispatch(completeDelivery({ deliveryId: 'collection-a', stopType: 'Collection', noBagsAvailable: true,
+    expectedScheduledTime: '2026-12-03T03:00:00Z', proof: { type: 'bag_collection', timestamp }, background: true })).unwrap();
+  expect(api.post).not.toHaveBeenCalled();
+  api.post.mockRejectedValueOnce(error(500)).mockResolvedValue({ data: { success: true, data: { delivery: { status: 'completed' } } } });
+  await sync.processSyncQueue();
+  await sync.processSyncQueue();
+  expect(api.post).toHaveBeenCalledTimes(2);
+  const payload = api.post.mock.calls[0][1];
+  expect(payload).toMatchObject({ noBagsAvailable: true, occurredAt: timestamp, expectedScheduledTime: '2026-12-03T03:00:00Z',
+    bagIds: [], scannedBags: [], bagAcquisitions: [], eventId: expect.any(String) });
+  expect(payload.photoUrl).toBeUndefined();
+  expect(payload.proof.cameraBinding).toBeUndefined();
+  expect(api.post.mock.calls[1][1]).toEqual(payload);
+  expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'synced', confirmedStatus: 'completed' });
+});
+
+test.each([
+  { stopType: 'Task' }, { stopType: 'Delivery' },
+  { stopType: 'Collection', proof: { scannedBags: ['BAG_0042'] } },
+])('incompatible no-bag input is rejected before any local or server mutation: %j', async data => {
+  await expect(store().dispatch(completeDelivery({ deliveryId: 'a', noBagsAvailable: true, background: true, ...data })).unwrap()).rejects.toMatch(/no-bag|No-bag/);
+  expect(await sync.getSyncQueue()).toEqual([]);
+  expect(api.post).not.toHaveBeenCalled();
 });
 
 test('unsubmitted bag scans survive reload under their original owner with their original event IDs', async () => {

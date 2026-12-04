@@ -21,7 +21,7 @@ const errorStatus = error => error?.response?.status || error?.status;
 const operationIdFor = item => item.operationId || item.id;
 const confirmedStatus = (item, receipt) => receipt?.data?.delivery?.status || receipt?.data?.status || receipt?.delivery?.status ||
   (item.action === 'updateStatus' ? item.data.status : ['completeDelivery', 'completeDeliveryWithPhoto'].includes(item.action)
-    ? item.data.stopType === 'Collection' ? 'collected' : 'delivered' : null);
+    ? item.data.stopType === 'Collection' ? item.data.noBagsAvailable === true ? 'completed' : 'collected' : 'delivered' : null);
 function retryAt(error, attempts) {
   const raw = error?.response?.headers?.['retry-after'];
   const seconds = Number(raw);
@@ -150,6 +150,7 @@ export const offlineSyncService = {
         if ((automatic || item.lastErrorStatus === 429) && Date.parse(item.nextAttemptAt || '') > Date.now()) { waitingResources.add(item.deliveryId); continue; }
         attempted += 1;
         try { await this.syncItem(item, key, currentGeneration); } catch (error) {
+          if (error?.queueStorageFailure) throw error;
           waitingResources.add(item.deliveryId);
           // One dead connection is enough evidence. Keep the remaining batch on disk.
           if (!errorStatus(error) || errorStatus(error) === 401) break;
@@ -219,6 +220,7 @@ export const offlineSyncService = {
       }
       return response.data;
     } catch (error) {
+      if (error?.queueStorageFailure) throw error;
       const review = bagReviewResponse(error);
       if (review && ['returnBag', 'completeDelivery', 'completeDeliveryWithPhoto'].includes(item.action)) {
         if (item.action === 'returnBag') {
@@ -258,7 +260,7 @@ export const offlineSyncService = {
       if (lastErrorStatus !== undefined) item.lastErrorStatus = lastErrorStatus;
       item.lastAttempt = new Date().toISOString();
       await writeQueue(key, queue);
-    });
+    }).catch(error => { throw Object.assign(error, { queueStorageFailure: true }); });
   },
   async getSyncStatus(deliveryId) {
     const items = (await this.getSyncQueue()).filter(item => item.deliveryId === deliveryId);

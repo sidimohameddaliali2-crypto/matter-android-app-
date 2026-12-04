@@ -8,6 +8,8 @@ After a successful login and worklist download, the original driver can reopen t
 
 A locally saved action is not a server-confirmed delivery. Pending, waiting for login, held for review and confirmed outcomes remain distinct. Reconnecting or foregrounding the app starts the original account's queue; the driver does not have to repeatedly open Deliveries. A 401 keeps the action for that driver's next successful login. A 403 or bag conflict remains visible for correction or review. No account may submit another account's proof or queue.
 
+An actual `Collection` stop also offers **No bags available**, after the driver confirms checking the location. It records the original attempt time without inventing a scan, photo or custody movement. The screen distinguishes a saved offline report from server-confirmed completion without pickup. Existing accepted proof remains available, and a contradictory bag list cannot be submitted as a no-bag outcome.
+
 ## Storage and replay
 
 - `worklistCache` keeps driver/date-scoped worklists and server acknowledgement receipts. A stale request cannot undo a newer acknowledgement, even after confirmed queue rows are removed.
@@ -16,12 +18,15 @@ A locally saved action is not a server-confirmed delivery. Pending, waiting for 
 - `EXPO_PUBLIC_OFFLINE_SQLITE=1` selects SQLite for initial action migration. Release default remains the legacy adapter when unset. A device that has migrated continues using SQLite after a flag-off update. Migration verifies the copy before removing the legacy data. Both adapters are regression-tested.
 - SQLite uses WAL and versioned migrations. Status updates write only changed rows. Pending action and GPS queries use owner/status indexes. The disk verification script exercises actual SQLite close/reopen, migration, partial acknowledgement and account isolation.
 - Original actions, photos and GPS with no known owner remain local for reconciliation. They are never automatically attributed to the next person who logs in.
+- An unreadable or malformed queue blocks writes and retains its original data. Storage errors must never turn a corrupt queue into an empty queue or allow an unsaved action to be transmitted.
 
 ## Photos
 
 The actual Camera screen uses bounded JPEG compression, with at most three passes and a 400 KiB output cap. It copies the accepted photo into private persistent storage and verifies the copy before accepting it. Capture time, actor/order binding and original GPS observation remain attached to that photo. The server upload uses its stable client ID and assigned order ID; a lost response returns the same object URL on retry. Reusing the identity with changed bytes, order or content type fails visibly.
 
 The app no longer saves every capture and retake to the public gallery. Cleanup removes only eligible acknowledged/orphaned files; it does not discard pending proof. Cache targets are 150 MiB and 300 files. At less than 20 MiB of free storage, new capture is refused with a clear message while existing work is retained. These limits are protections, not measurements of peak native camera RAM. Declared camera provenance is not device attestation.
+
+Cleanup checks references from every saved account and legacy draft before deleting a file. If those references cannot be read, cleanup stops. An account switch during upload retains the original file and prevents completion under the next account.
 
 ## GPS and navigation
 
@@ -62,7 +67,13 @@ node scripts/verify-offline-sqlite.cjs --benchmark
 
 Jest exercises real screen/service logic with native camera/location/storage adapters replaced where necessary. It cannot prove native behavior. The SQLite script uses Node 22 or newer and a real temporary database file, not the memory repository.
 
+The default network-denied run explicitly skips the separate HTTP fixture suite. The paired backend's **Driver mobile and server contract** workflow starts disposable MongoDB and the real Express routes, then runs all mobile fixture cases with `MATTER_DRIVER_E2E_URL=http://127.0.0.1:4011`. That job fails if any fixture case is skipped. It tests native-adapter doubles over real HTTP and database transactions; its S3 object store is also isolated.
+
 GitHub Actions also generates the native Android project and compiles a standalone APK. Its separate package is `com.matterapp.online.qa` and its name is Matter QA. `MATTER_TEST_BUILD=1` requires an explicit test API URL and rejects the live Matter host. The default CI URL is a loopback synthetic fixture, so the artifact is not a production release or an immediately usable cloud-device connection. Configure an authorized isolated staging endpoint before a remote phone trial. No production signing or publishing occurs in this workflow.
+
+The dependent **Native driver recovery** job consumes that exact APK and a pinned backend checkout on a disposable hosted Android 16 emulator. It uses the official 16 KiB system image, requires the device to report 16,384-byte pages, and disables page-size compatibility fallback. It signs in through the real HTTP API, caches work, disconnects the API and network, restarts without clearing data, records an explicit no-bag attempt, restarts again, reconnects and checks the server acknowledgement. The stopped app's actual SQLite event ID and attempt time must match the single server receipt. The job retains screenshots, native logs, memory diagnostics and the original-versus-receipt clocks. Its synthetic server uses real MongoDB transactions and an isolated object-store adapter. This is a bounded native recovery journey, not a physical-camera or battery test.
+
+Native compatibility uses Expo 52's [supported React Native 0.77 option](https://expo.dev/changelog/2025-01-21-react-native-0.77), with React Native 0.77.3 and its matching companion libraries. The guarded build plugin keeps the existing API 36 target, selects compatible Gradle/NDK settings, enables 16 KiB linking, updates the bundled ML Kit scanner and excludes the unused deprecated CRSQLite extension. Ordinary SQLite and the offline scanner model remain available. The APK gate checks actual native-library and ZIP alignment before accepting the artifact, using [Android's page-size requirements](https://developer.android.com/guide/practices/page-sizes). SDK 52's Expo Go does not run React Native 0.77; use the standalone QA build for this candidate.
 
 ## Controlled performance evidence
 

@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { validateQueueItems } from '../offline/queueStorage';
 
 export let account = null;
 export let generation = 0;
@@ -47,7 +48,7 @@ export function adoptStorageAdapter(adapter) {
 export async function readQueue(key) {
   const storage = await selectStorage();
   const queue = storage ? await storage.read(key) : JSON.parse((await AsyncStorage.getItem(key)) ?? '[]');
-  if (!Array.isArray(queue)) throw new Error('Invalid offline queue. Saved actions have not been overwritten.');
+  validateQueueItems(queue);
   // Older versions marked an open collection synced. Recover surviving
   // entries before photo ownership and queue cleanup inspect their status.
   return queue.map(item => item.status === 'synced' && item.collectionOpen
@@ -55,8 +56,24 @@ export async function readQueue(key) {
 }
 
 export async function writeQueue(key, queue) {
+  validateQueueItems(queue);
   const storage = await selectStorage();
   return storage ? storage.write(key, queue) : AsyncStorage.setItem(key, JSON.stringify(queue));
+}
+
+// Called under the storage lock for file cleanup. Inspect one saved account at
+// a time, including unscoped legacy copies, without adopting their ownership.
+export async function visitStoredQueues(visitor) {
+  const storage = await selectStorage();
+  if (storage) {
+    if (typeof storage.keys !== 'function') throw new Error('Saved photo ownership could not be checked. Original files were kept.');
+    for (const key of await storage.keys()) await visitor(validateQueueItems(await storage.read(key)), key);
+  }
+  const keys = (await AsyncStorage.getAllKeys()).filter(key => key === 'delivery_sync_queue' || key.startsWith('delivery_sync_queue:'));
+  for (const key of keys) {
+    const raw = await AsyncStorage.getItem(key);
+    if (raw !== null) await visitor(validateQueueItems(JSON.parse(raw)), key);
+  }
 }
 
 export async function removeQueue(key) {

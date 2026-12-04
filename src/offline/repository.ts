@@ -14,6 +14,7 @@ export interface OfflineRepository {
   listReadyOutbox(nowIso: string, limit: number): Promise<OutboxItem[]>;
   replaceAccountOutbox(accountKey: string, rows: OutboxItem[]): Promise<void>;
   hasAccountOutbox(): Promise<boolean>;
+  listAccountOutboxKeys(): Promise<string[]>;
   listAccountOutbox(accountKey: string): Promise<OutboxItem[]>;
   requeueStaleSyncing(): Promise<number>;
   replaceRunStops(runId: string, stops: Array<{ deliveryId: string; payload: unknown }>, fetchedAt: string): Promise<void>;

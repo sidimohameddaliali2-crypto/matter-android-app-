@@ -32,6 +32,18 @@ beforeEach(async () => {
 });
 afterEach(() => setRepositoryForTests(null));
 
+test('a full database cannot prevent stopping the native location service', async () => {
+  await startRun('run', owner('a'), repo);
+  const saved=await repo.getMeta(ACTIVE_RUN_META);
+  const failure=jest.spyOn(repo,'setMeta').mockRejectedValueOnce(new Error('disk full'));
+  await expect(endRun(repo)).rejects.toThrow('disk full');
+  expect(mockNativeActive).toBe(false);
+  expect(await repo.getMeta(ACTIVE_RUN_META)).toBe(saved);
+  failure.mockRestore();
+  await endRun(repo);
+  expect(await repo.getMeta(ACTIVE_RUN_META)).toBeNull();
+});
+
 test('a rejected native start does not survive as an active run or resume at next launch', async () => {
   (Location.startLocationUpdatesAsync as jest.Mock).mockRejectedValueOnce(new Error('native start failed'));
   await expect(startRun('run', owner('a'), repo)).rejects.toThrow('native start failed');

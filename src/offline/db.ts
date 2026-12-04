@@ -157,12 +157,13 @@ function mapGps(row: GpsRow): GpsPoint {
 }
 
 function mapOutbox(row: OutboxRow): OutboxItem {
-  let payload: Record<string, unknown> = {};
+  let payload: Record<string, unknown>;
   try {
     const parsed = JSON.parse(row.payload) as unknown;
-    if (parsed && typeof parsed === 'object') payload = parsed as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid payload');
+    payload = parsed as Record<string, unknown>;
   } catch {
-    payload = {};
+    throw new Error('Saved offline actions could not be read safely. Your original data was kept.');
   }
   return {
     clientId: row.client_id,
@@ -338,6 +339,15 @@ export class SqliteOfflineRepository implements OfflineRepository {
        AND json_type(payload, '$.accountKey') = 'text' LIMIT 1`
     );
     return row != null;
+  }
+
+  async listAccountOutboxKeys(): Promise<string[]> {
+    const rows = await this.db.getAllAsync<{ account_key: unknown }>(
+      `SELECT DISTINCT json_extract(payload, '$.accountKey') AS account_key FROM outbox WHERE kind IN (${LEGACY_KIND_SQL})`);
+    if (rows.some(row => typeof row.account_key !== 'string' || !row.account_key)) {
+      throw new Error('Saved photo ownership could not be checked. Original files were kept.');
+    }
+    return rows.map(row => row.account_key as string);
   }
 
   async listAccountOutbox(accountKey: string): Promise<OutboxItem[]> {

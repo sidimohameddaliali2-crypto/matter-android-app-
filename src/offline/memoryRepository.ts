@@ -100,6 +100,12 @@ export class MemoryOfflineRepository implements OfflineRepository {
     return [...this.outbox.values()].some(row => isLegacyQueueKind(row.kind) && typeof row.payload.accountKey === 'string');
   }
 
+  async listAccountOutboxKeys(): Promise<string[]> {
+    const keys = [...this.outbox.values()].filter(row => isLegacyQueueKind(row.kind)).map(row => row.payload.accountKey);
+    if (keys.some(key => typeof key !== 'string' || !key)) throw new Error('Saved photo ownership could not be checked. Original files were kept.');
+    return [...new Set(keys as string[])];
+  }
+
   async listAccountOutbox(accountKey: string): Promise<OutboxItem[]> {
     return [...this.outbox.values()]
       .filter(row => isLegacyQueueKind(row.kind) && row.payload.accountKey === accountKey)

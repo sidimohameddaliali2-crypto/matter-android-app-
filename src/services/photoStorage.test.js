@@ -2,6 +2,7 @@ import * as FileSystem from 'expo-file-system';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { offlineSyncService } from './offlineSyncService';
 import api from './api';
+import { deliveryService } from './deliveryService';
 import { MemoryOfflineRepository } from '../offline/memoryRepository';
 import { createOutboxQueueStorage } from '../offline/queueStorage';
 import { persistProofPhoto, deletePhotoFile, acceptProofPhoto, restoreProofPhoto, releaseProofPhoto } from './photoStorage';
@@ -204,4 +205,78 @@ test('pruning acknowledged uploads preserves a newer draft, other pending refere
   await offlineSyncService.clearSyncedItems();
   expect(FileSystem.deleteAsync.mock.calls).toEqual([[old.uri, { idempotent: true }]]);
   await expect(restoreProofPhoto(actorId, orderId)).resolves.toEqual(next);
+});
+
+test.each(['AsyncStorage','SQLite'])('%s: acknowledging one account never deletes a managed photo still queued by another account',async storage=>{
+  if(storage==='SQLite')await offlineSyncService.adoptStorageAdapter(createOutboxQueueStorage(new MemoryOfflineRepository()));
+  const original=photo('shared-owner');await acceptProofPhoto(original);
+  const accepted=await offlineSyncService.addToSyncQueue(orderId,'completeDeliveryWithPhoto',{photo:{uri:original.uri},photoUrl:'https://example.test/accepted.jpg'});
+  await offlineSyncService.updateSyncItemStatus(accepted.id,'synced');
+  await offlineSyncService.configureAccount(otherId);
+  const pending=await offlineSyncService.addToSyncQueue('another-stop','completeDeliveryWithPhoto',{photo:{uri:original.uri}});
+  await offlineSyncService.configureAccount(actorId);
+  await offlineSyncService.clearSyncedItems();
+  expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
+  expect(await restoreProofPhoto(actorId,orderId)).toBeNull();
+  await offlineSyncService.configureAccount(otherId);
+  expect(await offlineSyncService.getSyncQueue()).toEqual([pending]);
+});
+
+test('unreadable ownership in another account blocks cleanup without deleting proof or receipts',async()=>{
+  const original=photo('retain-corruption');await acceptProofPhoto(original);
+  const accepted=await offlineSyncService.addToSyncQueue(orderId,'completeDeliveryWithPhoto',{photo:{uri:original.uri},photoUrl:'https://example.test/accepted.jpg'});
+  await offlineSyncService.updateSyncItemStatus(accepted.id,'synced');
+  const foreignKey='delivery_sync_queue:'+otherId;
+  await AsyncStorage.setItem(foreignKey,'{corrupt');
+  await expect(offlineSyncService.clearSyncedItems()).rejects.toThrow();
+  expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
+  expect(await AsyncStorage.getItem(foreignKey)).toBe('{corrupt');
+  expect((await offlineSyncService.getSyncQueue())[0]).toMatchObject({status:'synced',data:{photoUrl:'https://example.test/accepted.jpg'}});
+});
+
+test('a surviving draft in a different account keeps a shared JPEG after acknowledgement',async()=>{
+  const original=photo('shared-draft');await acceptProofPhoto(original);
+  const accepted=await offlineSyncService.addToSyncQueue(orderId,'completeDeliveryWithPhoto',{photo:original.uri,photoUrl:'https://example.test/accepted.jpg'});
+  await offlineSyncService.updateSyncItemStatus(accepted.id,'synced');
+  const otherSelection='delivery_photo_selection:'+JSON.stringify([otherId,'other-order']);
+  await AsyncStorage.setItem(otherSelection,JSON.stringify({version:1,actorId:otherId,orderId:'other-order',fileName:'shared-draft.jpg',evidence:{}}));
+  await offlineSyncService.clearSyncedItems();
+  expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
+  await offlineSyncService.configureAccount(otherId);
+  expect((await restoreProofPhoto(otherId,'other-order')).uri).toBe(original.uri);
+});
+
+test('a queue rewrite failure after acknowledgement leaves pending proof and durable receipts untouched',async()=>{
+  const sent=photo('accepted-receipt'),pending=photo('pending-receipt');
+  const accepted=await offlineSyncService.addToSyncQueue(orderId,'completeDeliveryWithPhoto',{photo:sent.uri,photoUrl:'https://example.test/accepted.jpg'});
+  await offlineSyncService.updateSyncItemStatus(accepted.id,'synced');
+  const waiting=await offlineSyncService.addToSyncQueue(otherId,'completeDeliveryWithPhoto',{photo:pending.uri});
+  AsyncStorage.setItem.mockRejectedValueOnce(new Error('disk full'));
+  await expect(offlineSyncService.clearSyncedItems()).rejects.toThrow('disk full');
+  expect(FileSystem.deleteAsync.mock.calls.some(([uri])=>uri===pending.uri)).toBe(false);
+  expect(await offlineSyncService.getSyncQueue()).toEqual([expect.objectContaining({id:accepted.id,status:'synced',data:expect.objectContaining({photoUrl:'https://example.test/accepted.jpg'})}),waiting]);
+});
+
+test('an account switch during upload keeps the original file and retries only with its owner credentials',async()=>{
+  const original=photo('inflight-owner');await acceptProofPhoto(original);
+  const queued=await offlineSyncService.addToSyncQueue(orderId,'completeDeliveryWithPhoto',{photo:original,proof:evidence});
+  await AsyncStorage.setItem('token','token-original-a');
+  let started,release;
+  const began=new Promise(resolve=>{started=resolve;});
+  const upload=jest.spyOn(deliveryService,'uploadPhoto').mockImplementationOnce(()=>{started();return new Promise(resolve=>{release=resolve;});})
+    .mockResolvedValue('https://example.test/original-receipt.jpg');
+  const complete=jest.spyOn(api,'post').mockResolvedValue({data:{success:true}});
+  try{
+    const processing=offlineSyncService.processSyncQueue();await began;
+    await offlineSyncService.configureAccount(otherId);await AsyncStorage.setItem('token','token-b');
+    release('https://example.test/original-receipt.jpg');await processing;
+    expect(await offlineSyncService.getSyncQueue()).toEqual([]);expect(complete).not.toHaveBeenCalled();expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
+    await offlineSyncService.configureAccount(actorId);await AsyncStorage.setItem('token','token-returned-a');
+    expect((await offlineSyncService.getSyncQueue())[0]).toMatchObject({id:queued.id,status:'syncing',data:{photo:{uri:original.uri}}});
+    await offlineSyncService.processSyncQueue();
+    expect(upload.mock.calls.map(([input,token])=>[input.clientId,token])).toEqual([['proof:inflight-owner','token-original-a'],['proof:inflight-owner','token-returned-a']]);
+    expect(complete).toHaveBeenCalledTimes(1);expect(complete.mock.calls[0][2].headers.Authorization).toBe('Bearer token-returned-a');
+    await offlineSyncService.clearSyncedItems();
+    expect(FileSystem.deleteAsync).toHaveBeenCalledWith(original.uri,{idempotent:true});
+  }finally{upload.mockRestore();complete.mockRestore();}
 });

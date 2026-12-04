@@ -55,12 +55,45 @@ jobs:
       - run: npm ci --legacy-peer-deps --no-audit --no-fund
       - name: Generate the actual Android project
         run: npx --no-install expo prebuild --platform android --no-install
+      - name: Restore Gradle build dependencies
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+        with:
+          cache-provider: basic
+          # Reuse this PR's cache on subsequent QA builds; forks only read it.
+          cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
       - name: Compile standalone test APK
         working-directory: android
-        run: ./gradlew :app:assembleRelease --no-daemon --max-workers=2
+        # QA supports arm64 phones and the hosted x86_64 emulator. Production keeps all ABIs.
+        run: ./gradlew :app:assembleRelease --no-daemon --max-workers=2 --build-cache -PreactNativeArchitectures=arm64-v8a,x86_64
+      - name: Verify actual APK supports 16 KiB native page layouts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/test-android-native-alignment.py
+          apks=(android/app/build/outputs/apk/release/*.apk)
+          [[ ${#apks[@]} == 1 && -f "${apks[0]}" ]]
+          python3 scripts/check-android-native-alignment.py "${apks[0]}" \
+            --require-abi arm64-v8a --require-abi x86_64 \
+            --zipalign "$ANDROID_HOME/build-tools/36.1.0/zipalign" \
+            --json-output native-alignment-results/apk-layout.json
+      - name: Retain native layout evidence, including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-alignment-${{ github.sha }}
+          path: native-alignment-results/
+          if-no-files-found: ignore
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         with:
           name: matter-qa-apk-${{ github.sha }}
           path: android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 14
+  native-recovery:
+    needs: android-apk
+    uses: ./.github/workflows/native-driver-recovery.yml
+    with:
+      artifact-name: matter-qa-apk-${{ github.sha }}
+      source-sha: ${{ github.sha }}
+      backend-ref: 282353c39c11d1b18d697b49f0d7523df598ec19

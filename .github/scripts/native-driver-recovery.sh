@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Disposable hosted emulator only. Reuses the caller's APK; never builds or
+# installs the production package, loads .env files, or contacts a live API.
+set -euo pipefail
+mobile_root=$(cd "$(dirname "$0")/../.." && pwd)
+backend_root=${NATIVE_BACKEND_DIR:?Provide the reviewed backend checkout}
+artifact_dir=${NATIVE_ARTIFACT_DIR:?Provide the same-run QA APK artifact directory}
+results=${NATIVE_RESULTS_DIR:?Provide the diagnostics directory}
+sdk_root=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}
+[[ -n "$sdk_root" && -d "$sdk_root" ]]
+[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$BACKEND_SHA" =~ ^[0-9a-f]{40}$ ]]
+[[ $(git -C "$mobile_root" rev-parse HEAD) == "$SOURCE_SHA" ]]
+[[ $(git -C "$backend_root" rev-parse HEAD) == "$BACKEND_SHA" ]]
+mkdir -p "$results"
+export PATH="$sdk_root/platform-tools:$sdk_root/emulator:$sdk_root/cmdline-tools/latest/bin:$PATH"
+export ANDROID_SERIAL=emulator-5554
+container_id=''
+fixture_pid=''
+emulator_pid=''
+cleanup() {
+  local result=$?
+  trap - EXIT
+  if [[ -n "$emulator_pid" ]]; then
+    timeout 15 adb logcat -d -v threadtime > "$results/logcat.txt" 2>&1 || true
+    timeout 15 adb shell dumpsys meminfo com.matterapp.online.qa > "$results/meminfo-final.txt" 2>&1 || true
+    timeout 15 adb shell dumpsys connectivity > "$results/connectivity-final.txt" 2>&1 || true
+    timeout 15 adb emu kill >/dev/null 2>&1 || true
+    kill "$emulator_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$fixture_pid" ]]; then kill "$fixture_pid" 2>/dev/null || true; fi
+  if [[ -n "$container_id" ]]; then
+    docker logs "$container_id" > "$results/mongo.log" 2>&1 || true
+    docker rm -fv "$container_id" >/dev/null 2>&1 || true
+  fi
+  exit "$result"
+}
+trap cleanup EXIT
+
+# The API and image identifiers are fixed; SDK package revisions and APK hash
+# are retained below so an emulator-image refresh is visible in the evidence.
+system_image='system-images;android-36;google_apis_ps16k;x86_64'
+timeout 480 sdkmanager --install 'platform-tools' 'emulator' 'build-tools;36.1.0' "$system_image" > "$results/sdk-install.log" 2>&1
+sdkmanager --list_installed > "$results/sdk-packages.txt"
+[[ -c /dev/kvm ]]
+printf '%s\n' 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+sudo udevadm control --reload-rules
+sudo udevadm trigger --name-match=kvm
+[[ -r /dev/kvm && -w /dev/kvm ]]
+emulator -accel-check > "$results/acceleration.txt" 2>&1
+timeout 60 avdmanager create avd --force --name matter-native-recovery --package "$system_image" --device pixel_2 <<< no > "$results/avd-create.log" 2>&1
+emulator -avd matter-native-recovery -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
+  -gpu swiftshader_indirect -memory 2048 -cores 2 -camera-back none -camera-front none > "$results/emulator.log" 2>&1 &
+emulator_pid=$!
+timeout 180 adb wait-for-device
+for attempt in {1..90}; do
+  if [[ $(timeout 10 adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]; then break; fi
+  kill -0 "$emulator_pid"
+  sleep 2
+done
+[[ $(timeout 10 adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]
+adb root > "$results/adb-root.txt"
+timeout 30 adb wait-for-device
+[[ $(adb shell id -u | tr -d '\r') == 0 ]]
+[[ $(adb shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]]
+adb shell getconf PAGE_SIZE > "$results/android-page-size.txt"
+adb shell getprop ro.build.fingerprint > "$results/android-image-fingerprint.txt"
+[[ $(tr -d '\r\n' < "$results/android-page-size.txt") == 16384 ]]
+# Test real 16 KiB compatibility, without Android's per-app compatibility mode
+# masking incompatible native libraries in the target-36 QA build.
+adb shell setprop bionic.linker.16kb.app_compat.enabled false
+adb shell setprop pm.16kb.app_compat.disabled true
+[[ $(adb shell getprop bionic.linker.16kb.app_compat.enabled | tr -d '\r') == false ]]
+[[ $(adb shell getprop pm.16kb.app_compat.disabled | tr -d '\r') == true ]]
+adb shell settings put global window_animation_scale 0
+adb shell settings put global transition_animation_scale 0
+adb shell settings put global animator_duration_scale 0
+adb shell settings put system screen_off_timeout 1800000
+adb shell input keyevent 82
+adb shell wm size 1080x1920
+adb shell wm density 320
+
+# Match the existing actual-HTTP fixtures: a fresh, loopback-only Mongo replica.
+# It is deleted on exit and the fixture additionally uses a random database.
+mongo_image='mongo:7.0@sha256:41e8195b2791692695e1dc9bd21cd51d0a3af05fff8ace9304a5c1acf94f1ae1'
+container_id=$(docker run -d -p 127.0.0.1:27017:27017 "$mongo_image" --bind_ip_all --replSet reporting)
+mongo() { timeout 15 docker exec "$container_id" mongosh --quiet --eval "$1"; }
+for attempt in {1..30}; do
+  if mongo 'quit(db.adminCommand({ping:1}).ok === 1 ? 0 : 1)' >/dev/null 2>&1; then break; fi
+  sleep 2
+done
+mongo 'quit(rs.initiate({_id:"reporting",members:[{_id:0,host:"127.0.0.1:27017"}]}).ok === 1 ? 0 : 1)' > "$results/mongo-init.txt"
+for attempt in {1..30}; do
+  if mongo 'quit(db.hello().isWritablePrimary ? 0 : 1)' >/dev/null 2>&1; then break; fi
+  sleep 2
+done
+mongo 'const h=db.hello(); const names=db.adminCommand({listDatabases:1,nameOnly:true}).databases.map(x=>x.name); quit(h.setName==="reporting" && h.isWritablePrimary && names.every(n=>["admin","config","local"].includes(n)) ? 0 : 1)'
+docker image inspect "$mongo_image" --format '{{json .RepoDigests}}' > "$results/mongo-image.txt"
+(
+  cd "$backend_root/server"
+  NODE_ENV=test REPORTING_TEST_MONGO_URI='mongodb://127.0.0.1:27017/driver_reports_ci?directConnection=true' \
+    DRIVER_FIXTURE_PORT=4011 node --require ./testing/loopback-only.cjs scripts/driver-sync-fixture.js
+) > "$results/fixture.log" 2>&1 &
+fixture_pid=$!
+for attempt in {1..45}; do
+  if curl --max-time 2 --fail --silent http://127.0.0.1:4011/__fixture__/info >/dev/null; then break; fi
+  kill -0 "$fixture_pid"
+  sleep 1
+done
+curl --max-time 3 --fail --silent http://127.0.0.1:4011/__fixture__/info >/dev/null
+
+python3 "$mobile_root/scripts/native-driver-recovery.py" \
+  --apk-dir "$artifact_dir" --results "$results" \
+  --aapt "$sdk_root/build-tools/36.1.0/aapt" --source-sha "$SOURCE_SHA" --backend-sha "$BACKEND_SHA"
+# A successful command with no complete journey receipt must still fail the job.
+python3 - "$results/journey.json" <<'PY'
+import json, sys
+report=json.load(open(sys.argv[1]))
+assert report['status']=='passed' and report['skipped']==0
+assert len(report['steps'])==10 and all(step['status']=='passed' for step in report['steps'])
+assert report['receipt']['timelineCount']==1
+PY

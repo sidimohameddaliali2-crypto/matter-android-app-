@@ -21,6 +21,8 @@ import { deliveryService } from '../src/services/deliveryService';
 import { bagService } from '../src/services/bagService';
 import { offlineSyncService } from '../src/services/offlineSyncService';
 import { createActionSyncScheduler } from '../src/services/actionSyncScheduler';
+import { acceptProofPhoto, restoreProofPhoto } from '../src/services/photoStorage';
+import { loadBagDraft } from '../src/services/bagReturnDraft';
 jest.mock('@react-native-community/netinfo', () => ({ __esModule: true, default: { addEventListener: jest.fn(() => () => {}) } }));
 
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Ionicons' }));
@@ -177,6 +179,7 @@ test('storage failure displays error and does not claim offline success', async 
 });
 test('return bags: manual entry deduplicates and calls return API', async () => {
   setup(<BagReturnScreen />);
+  await act(async () => { await loadBagDraft(offlineSyncService.getAccountId()); });
   await waitFor(() => expect(screen.queryByText('Loading saved scans…')).toBeNull());
   fireEvent.press(screen.getByText('Scan Bag QR Code'));
   fireEvent.changeText(screen.getByPlaceholderText('Printed bag ID'), 'BAG_0042');
@@ -191,6 +194,7 @@ test('return bags: manual entry deduplicates and calls return API', async () => 
 test('return bags: a QR held in view adds one bag silently and scanning can continue', async () => {
   jest.useFakeTimers().setSystemTime(new Date(today));
   setup(<BagReturnScreen />);
+  await act(async () => { await loadBagDraft(offlineSyncService.getAccountId()); });
   await waitFor(() => expect(screen.queryByText('Loading saved scans…')).toBeNull());
   fireEvent.press(screen.getByText('Scan Bag QR Code'));
   const scan = data => fireEvent(screen.UNSAFE_getByType('CameraView'), 'barcodeScanned', { type: 'qr', data });
@@ -262,6 +266,7 @@ test('failed stop retry changes status to pending', async () => {
 test('offline bag return removes saved item and does not offer duplicate retry', async () => {
   bagService.returnBag.mockRejectedValue(new Error('offline'));
   setup(<BagReturnScreen />);
+  await act(async () => { await loadBagDraft(offlineSyncService.getAccountId()); });
   await waitFor(() => expect(screen.queryByText('Loading saved scans…')).toBeNull());
   fireEvent.press(screen.getByText('Scan Bag QR Code'));
   fireEvent.changeText(screen.getByPlaceholderText('Printed bag ID'), 'BAG_0042');
@@ -697,6 +702,87 @@ test('collection job under review stays open and sends the scanned bag in the co
   expect((await offlineSyncService.getSyncQueue())[0]).toMatchObject({ ...review, status: 'collection_closed', collectionOpen: false });
 });
 
+test('explicit no-bag confirmation saves locally first and preserves the previously accepted photo', async () => {
+  mockAutoSyncEnabled = false;
+  const collection = { ...delivery, type: 'Collection' };
+  deliveryService.getDelivery.mockResolvedValue(collection);
+  FileSystem.getInfoAsync.mockResolvedValue({ exists: true, size: 800 });
+  const photo = { uri: 'file://documents/delivery-photos/original.jpg', clientId: 'original-photo',
+    capture: { actorId: 'driver', orderId: 'a', session: offlineSyncService.getSessionGeneration(), evidence: {} } };
+  await acceptProofPhoto(photo);
+  const store = setup(<DeliveryDetailsScreen navigation={nav()} route={{ params: { deliveryId: 'a', delivery: collection } }} />, [collection]);
+  await waitFor(() => expect(screen.getByText('Continue to QR scan and submit delivery proof')).toBeTruthy());
+  fireEvent.press(screen.getByText('No bags available'));
+  expect(Alert.alert).toHaveBeenCalledWith('No bags available?', expect.stringContaining('checked this collection location'), expect.any(Array));
+  expect(await offlineSyncService.getSyncQueue()).toEqual([]);
+  const confirm = Alert.alert.mock.calls.at(-1)[2].find(button => button.text === 'Confirm no bags');
+  await act(async () => { await Promise.all([confirm.onPress(), confirm.onPress()]); });
+  expect(screen.getByText('No-bag report saved')).toBeTruthy();
+  expect(screen.getByText('Saved on this phone. Waiting for server confirmation.')).toBeTruthy();
+  const [saved] = await offlineSyncService.getSyncQueue();
+  expect(await offlineSyncService.getSyncQueue()).toHaveLength(1);
+  expect(saved).toMatchObject({ status: 'pending', action: 'completeDelivery', data: {
+    noBagsAvailable: true, stopType: 'Collection', expectedScheduledTime: collection.scheduledTime,
+    proof: { type: 'bag_collection', timestamp: expect.any(String) },
+  } });
+  expect(saved.data.photo).toBeUndefined();
+  expect(saved.data.photoUrl).toBeUndefined();
+  expect(saved.data.proof.bagAcquisitions).toBeUndefined();
+  expect(deliveryService.uploadPhoto).not.toHaveBeenCalled();
+  expect((await restoreProofPhoto('driver', 'a')).uri).toBe(photo.uri);
+  deliveryService.completeDelivery.mockResolvedValue({ success: true, data: { delivery: { status: 'completed' } } });
+  await act(async () => { await store.dispatch(require('../src/store/deliveriesSlice').processSyncQueue()).unwrap(); });
+  await waitFor(() => expect(screen.getByText('Server confirmed the no-bag report. No pickup was recorded.')).toBeTruthy());
+  expect(deliveryService.completeDelivery.mock.calls[0][1]).toMatchObject({ noBagsAvailable: true, occurredAt: saved.data.proof.timestamp,
+    operationId: saved.operationId, bagIds: [], scannedBags: [], bagAcquisitions: [] });
+  expect((await restoreProofPhoto('driver', 'a')).uri).toBe(photo.uri);
+  expect(FileSystem.deleteAsync).not.toHaveBeenCalledWith(photo.uri, expect.anything());
+});
+
+test.each(['Delivery', 'Task', 'Bag Collection'])('the explicit no-bag result does not change %s workflow semantics', async type => {
+  const stop = { ...delivery, type };
+  deliveryService.getDelivery.mockResolvedValue(stop);
+  setup(<DeliveryDetailsScreen navigation={nav()} route={{ params: { deliveryId: 'a', delivery: stop } }} />, [stop]);
+  await waitFor(() => expect(deliveryService.getDelivery).toHaveBeenCalled());
+  expect(screen.queryByText('No bags available')).toBeNull();
+});
+
+test('a reopened saved no-bag attempt remains on its confirmation screen when the server acknowledges it', async () => {
+  mockAutoSyncEnabled = false;
+  const collection = { ...delivery, type: 'Collection' };
+  deliveryService.getDelivery.mockResolvedValue(collection);
+  const saved = await offlineSyncService.addToSyncQueue('a', 'completeDelivery', {
+    stopType: 'Collection', noBagsAvailable: true, expectedScheduledTime: collection.scheduledTime,
+    proof: { type: 'bag_collection', timestamp: today },
+  });
+  const store = setup(<DeliveryDetailsScreen navigation={nav()} route={{ params: { deliveryId: 'a', delivery: collection } }} />, [collection]);
+  await waitFor(() => expect(screen.getByText('No-bag report saved')).toBeTruthy());
+  expect(screen.getByText('Saved on this phone. Waiting for server confirmation.')).toBeTruthy();
+  deliveryService.completeDelivery.mockResolvedValue({ success: true, data: { delivery: { status: 'completed' } } });
+  await act(async () => { await store.dispatch(require('../src/store/deliveriesSlice').processSyncQueue()).unwrap(); });
+  await waitFor(() => expect(screen.getByText('Server confirmed the no-bag report. No pickup was recorded.')).toBeTruthy());
+  expect(screen.queryByText('Saved on this phone. Waiting for server confirmation.')).toBeNull();
+  expect(deliveryService.completeDelivery.mock.calls[0][1]).toMatchObject({ eventId: saved.operationId, occurredAt: today, noBagsAvailable: true });
+});
+
+test('a reopened pending collection goes to correction when its saved scan is rejected for review', async () => {
+  mockAutoSyncEnabled = false;
+  const collection = { ...delivery, type: 'Collection', deliveryPhoto: 'https://test.invalid/saved.jpg' };
+  deliveryService.getDelivery.mockResolvedValue(collection);
+  await offlineSyncService.addToSyncQueue('a', 'completeDelivery', {
+    stopType: 'Collection', expectedScheduledTime: collection.scheduledTime, photoUrl: collection.deliveryPhoto,
+    proof: { type: 'bag_collection', timestamp: today, scannedBags: ['BAG_0042'],
+      bagAcquisitions: [{ orderId: 'a', bagId: 'BAG_0042', method: 'qr', scannedAt: today }] },
+  });
+  const store = setup(<DeliveryDetailsScreen navigation={nav()} route={{ params: { deliveryId: 'a', delivery: collection } }} />, [collection]);
+  await waitFor(() => expect(screen.getByText('Collection pending sync')).toBeTruthy());
+  deliveryService.completeDelivery.mockRejectedValue({ response: { status: 409, data: { bagExceptions: [{ subjectKey: 'collection:review' }] } } });
+  await act(async () => { await store.dispatch(require('../src/store/deliveriesSlice').processSyncQueue()).unwrap(); });
+  await waitFor(() => expect(screen.getByText('Scan corrected bag label')).toBeTruthy());
+  expect(screen.queryByText('Collection recorded')).toBeNull();
+  expect(screen.queryByText('Synced to ops')).toBeNull();
+});
+
 test('the driver can rescan a corrected label using the disputed photo after reopening the collection', async () => {
   const navigation = nav();
   const collection = { ...delivery, type: 'Collection', deliveryPhoto: 'https://test.invalid/older.jpg' };
@@ -723,6 +809,7 @@ test('the driver can rescan a corrected label using the disputed photo after reo
 test('standalone review receipt is reported once and removed from return list', async () => {
   bagService.returnBag.mockRejectedValue({ response: { status: 409, data: { bagExceptions: [{ subjectKey: 'return:label' }] } } });
   setup(<BagReturnScreen />);
+  await act(async () => { await loadBagDraft(offlineSyncService.getAccountId()); });
   await waitFor(() => expect(screen.queryByText('Loading saved scans…')).toBeNull());
   fireEvent.press(screen.getByText('Scan Bag QR Code'));
   fireEvent.changeText(screen.getByPlaceholderText('Printed bag ID'), 'BAG_1234');
@@ -742,9 +829,12 @@ test('handover requires explicit physical acceptance and refreshes from the serv
   setup(<PendingHandovers />);
   await waitFor(() => expect(screen.getByText('I received BAG-0042')).toBeTruthy());
   expect(bagService.acceptHandover).not.toHaveBeenCalled();
-  fireEvent.press(screen.getByText('I received BAG-0042'));
+  // fireEvent returns this async handler's promise. Await the acceptance and
+  // roster refresh inside act so no state update races the next assertion.
+  await act(async () => { await fireEvent.press(screen.getByText('I received BAG-0042')); });
   await waitFor(() => expect(screen.queryByText('I received BAG-0042')).toBeNull());
   expect(bagService.acceptHandover).toHaveBeenCalledWith(bag);
+  expect(bagService.pendingHandovers).toHaveBeenCalledTimes(2);
 });
 
 test('photo-only completion sends food proof and makes no bag assertion', async () => {
