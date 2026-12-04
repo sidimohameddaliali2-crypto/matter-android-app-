@@ -17,7 +17,7 @@ import type { PhotoRecord } from './types';
 jest.mock('expo-file-system', () => ({
   UploadType: {MULTIPART: 1},
   File: class {
-    constructor(readonly uri: string) {}
+    constructor(value: string) { Object.assign(this, {uri: value}); }
     upload() { throw new Error('Provide the synthetic native file uploader.'); }
   },
 }));
