@@ -650,6 +650,42 @@ class ManualRecoveryAssertions(unittest.TestCase):
 
 
 class NativeAvdDirectoryGuards(unittest.TestCase):
+    def test_closed_root_transport_rechecks_the_target_and_retries_at_most_once(self):
+        helper = Path(__file__).resolve().parents[1] / '.github/scripts/native-avd.sh'
+        shell = """
+set -uo pipefail
+source "$1"
+timeout() { shift; "$@"; }
+adb() {
+  [[ "$1 $2" == '-s emulator-5554' ]] || return 8
+  shift 2
+  case "$*" in
+    'shell getprop ro.kernel.qemu') echo "$QEMU" ;;
+    'shell getprop sys.boot_completed') echo 1 ;;
+    'shell id -u') echo "$OBSERVED_UID" ;;
+    'wait-for-device') return 0 ;;
+    root)
+      echo root >> "$OUT/calls"
+      if [[ $(wc -l < "$OUT/calls") -eq 1 ]]; then echo "$ROOT_ERROR" >&2; return 1; fi
+      return 0 ;;
+    *) return 9 ;;
+  esac
+}
+root_paired_emulator "$OUT"
+"""
+        closed = 'adb: unable to connect for root: closed'
+        cases = [(closed, '2000', '1', 0, 2), (closed, '0', '1', 0, 1), (closed, '999', '1', 1, 1),
+                 ('root not permitted', '2000', '1', 1, 1), (closed, '2000', '0', 1, 0)]
+        for error, uid, qemu, status, calls in cases:
+            with self.subTest(uid=uid, qemu=qemu, error=error), tempfile.TemporaryDirectory() as directory:
+                env = {**os.environ, 'ANDROID_SERIAL': 'emulator-5554', 'OUT': directory, 'ROOT_ERROR': error,
+                       'OBSERVED_UID': uid, 'QEMU': qemu}
+                result = subprocess.run(['bash', '-c', shell, 'paired-root-test', str(helper)],
+                                        env=env, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, status, result.stderr)
+                log = Path(directory) / 'calls'
+                self.assertEqual(len(log.read_text().splitlines()) if log.exists() else 0, calls)
+
     def run_setup(self, mode='success'):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

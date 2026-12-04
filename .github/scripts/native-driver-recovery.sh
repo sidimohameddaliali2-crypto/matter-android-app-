@@ -82,7 +82,11 @@ for attempt in {1..90}; do
 done
 [[ $(timeout 10 adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]
 native_stage=rooted_emulator_and_page_size
-adb root > "$results/adb-root.txt"
+if [[ ${PAIRED_COLLECTIONS_BROWSER:-0} == 1 ]]; then
+  root_paired_emulator "$results"
+else
+  adb root > "$results/adb-root.txt"
+fi
 timeout 30 adb wait-for-device
 [[ $(adb shell id -u | tr -d '\r') == 0 ]]
 [[ $(adb shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]]
