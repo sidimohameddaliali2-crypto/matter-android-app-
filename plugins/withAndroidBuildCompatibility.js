@@ -49,13 +49,26 @@ ${PAGE_SIZE_END}`;
 function patchNativePageCompatibility(source) {
   const start = source.indexOf(PAGE_SIZE_START);
   const end = source.indexOf(PAGE_SIZE_END);
+  let withoutPreviousBlock = source;
   if (start !== -1 || end !== -1) {
-    if (start === -1 || end < start || source.indexOf(PAGE_SIZE_START, start + 1) !== -1) {
+    if (start === -1 || end < start || source.indexOf(PAGE_SIZE_START, start + 1) !== -1 || source.indexOf(PAGE_SIZE_END, end + 1) !== -1) {
       throw new Error('Native page compatibility block changed. Review the Expo 52 build plugin.');
     }
+    withoutPreviousBlock = source.slice(0, start) + source.slice(end + PAGE_SIZE_END.length);
+  }
+  const rootPlugin = /^[ \t]*apply plugin:[ \t]*(['"])com\.facebook\.react\.rootproject\1[ \t]*$/gm;
+  const roots = [...withoutPreviousBlock.matchAll(rootPlugin)];
+  if (roots.length !== 1) {
+    throw new Error('React Native root plugin declaration changed. Review native page compatibility before building.');
+  }
+  const originalRootIndex = source.indexOf(roots[0][0]);
+  if (start !== -1 && start < originalRootIndex) {
     return source.slice(0, start) + PAGE_SIZE_GRADLE + source.slice(end + PAGE_SIZE_END.length);
   }
-  return source.trimEnd() + '\n\n' + PAGE_SIZE_GRADLE + '\n';
+  // RN's rootproject plugin uses evaluationDependsOn(':app'), which evaluates
+  // the app immediately. Register all finalizeDsl hooks BEFORE applying it;
+  // an appended hook silently misses the app's packaging configuration.
+  return withoutPreviousBlock.trimEnd().replace(rootPlugin, `${PAGE_SIZE_GRADLE}\n\n$&`) + '\n';
 }
 
 function patchProjectBuildGradle(source) {

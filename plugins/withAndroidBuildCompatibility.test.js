@@ -61,8 +61,31 @@ test('configures every source-built Android module before DSL finalization witho
   expect(patched).toContain('existing.substring(prefix.length())');
   expect(patched).toContain("excludes.add('**/libcrsqlite.so')");
   expect(patched).not.toContain('libexpo-sqlite.so');
+  expect(patched.indexOf("getByName('androidComponents').finalizeDsl")).toBeLessThan(patched.indexOf(source.trim()));
   expect(patchNativePageCompatibility(patched)).toBe(patched);
   expect(() => patchNativePageCompatibility('// BEGIN Matter Expo 52 / RN 0.77 native page compatibility')).toThrow('block changed');
+});
+
+test('moves an existing late compatibility block before React Native eagerly evaluates the app', () => {
+  const rootPlugin = 'apply plugin: "com.facebook.react.rootproject"';
+  const base = `buildscript { dependencies { classpath('com.facebook.react:react-native-gradle-plugin') } }\n\n${rootPlugin}\n\nallprojects { repositories { google() } }\n`;
+  const initial = patchNativePageCompatibility(base);
+  const block = initial.slice(initial.indexOf('// BEGIN'), initial.indexOf('// END') + '// END Matter Expo 52 / RN 0.77 native page compatibility'.length);
+  const late = base + '\n' + block + '\n';
+  const corrected = patchNativePageCompatibility(late);
+  expect(corrected.indexOf("excludes.add('**/libcrsqlite.so')")).toBeLessThan(corrected.indexOf(rootPlugin));
+  expect(corrected.match(/BEGIN Matter/g)).toHaveLength(1);
+  expect(corrected).toContain("allprojects { repositories { google() } }");
+  expect(corrected).toContain("classpath('com.facebook.react:react-native-gradle-plugin')");
+  expect(patchNativePageCompatibility(corrected)).toBe(corrected);
+});
+
+test('fails closed when the eager root plugin or marker structure changes', () => {
+  expect(() => patchNativePageCompatibility('allprojects { repositories { google() } }')).toThrow('root plugin declaration changed');
+  const rootPlugin = "apply plugin: 'com.facebook.react.rootproject'\n";
+  expect(() => patchNativePageCompatibility(rootPlugin.repeat(2))).toThrow('root plugin declaration changed');
+  const patched = patchNativePageCompatibility(rootPlugin);
+  expect(() => patchNativePageCompatibility(patched + '// END Matter Expo 52 / RN 0.77 native page compatibility')).toThrow('block changed');
 });
 
 test('uses the 16 KiB-capable bundled barcode model and fails closed on dependency drift', () => {
