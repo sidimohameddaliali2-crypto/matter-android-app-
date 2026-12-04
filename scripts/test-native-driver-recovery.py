@@ -172,48 +172,55 @@ class NativeHarnessGuards(unittest.TestCase):
             self.assertEqual(len(names), 16)
             self.assertEqual(names[-2:], ['manual_acknowledgement_survives_restart', 'paired_multi_bag'])
 
-    def test_paired_journey_handles_distinct_verified_location_dialogs_at_capture_submission_and_restart(self):
-        def location_prompt(package='com.google.android.gms', message=None):
+    def test_paired_location_accuracy_uses_one_focused_emulator_choice_and_requires_enabled_location(self):
+        def prompt(package='com.google.android.gms', message=None):
             root = ET.Element('hierarchy')
-            ET.SubElement(root, 'node', {'package': package, 'resource-id': 'com.google.android.gms:id/message',
+            ET.SubElement(root, 'node', {'package': package, 'resource-id': package + ':id/message',
                 'text': message or 'For a better experience, your device will need to use Location Accuracy '})
-            ET.SubElement(root, 'node', {'package': package, 'resource-id': 'android:id/button2', 'text': 'No thanks',
+            for detail in ('Device location', 'Location Accuracy, which provides more accurate location for apps and services.'):
+                ET.SubElement(root, 'node', {'package': package, 'resource-id': package + ':id/text', 'text': detail})
+            ET.SubElement(root, 'node', {'package': package, 'resource-id': 'android:id/button1', 'text': 'Turn on',
                 'class': 'android.widget.Button', 'enabled': 'true', 'clickable': 'true', 'bounds': '[10,10][80,40]'})
             return root
 
-        def camera_button(label):
+        def app(label):
             root = ET.Element('hierarchy')
             ET.SubElement(root, 'node', {'package': native.PACKAGE, 'content-desc': label,
                 'enabled': 'true', 'clickable': 'true', 'bounds': '[80,80][160,140]'})
             return root
 
+        focus = '  mCurrentFocus=Window{abc u0 com.google.android.gms/com.google.android.location.settings.LocationSettingsCheckerActivity}'
         with tempfile.TemporaryDirectory() as directory:
             journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
             journey.report['steps'].append({'name': 'paired_multi_bag', 'status': 'running'})
-            # A foreign package and a different Google dialog must receive no taps.
-            frames = [camera_button('Take delivery photo'), location_prompt('another.app'),
-                      location_prompt(message='A different optional service'), location_prompt(), location_prompt(),
-                      camera_button('Use Photo'), camera_button('Enter QR Code Manually'),
-                      location_prompt(), camera_button(native.PENDING_TEXT),
-                      location_prompt(), camera_button('Dashboard'), camera_button('Validated labels: 2')]
+            frames = [app('Take delivery photo'), prompt('another.app'), prompt(message='Different settings'),
+                      prompt(), prompt(), prompt(), prompt(), app('Use Photo'), app('Enter QR Code Manually')]
             with patch.object(journey, 'read_tree', side_effect=frames), patch.object(journey, 'tap_node') as tap, \
+                 patch.object(journey, 'adb', side_effect=['1', 'mCurrentFocus=null', '1', focus, 'true']) as adb, \
                  patch.object(native.time, 'sleep'):
                 journey.capture_paired_photo()
-                journey.wait_text(native.PENDING_TEXT, exact=True)
-                journey.wait_text('Dashboard', exact=True)
-                journey.wait_text('Validated labels: 2', exact=True)
-            self.assertEqual([(c.args[0].get('package'), native.labels(c.args[0])) for c in tap.call_args_list], [
-                (native.PACKAGE, ['Take delivery photo']), ('com.google.android.gms', ['No thanks']),
-                (native.PACKAGE, ['Use Photo']), ('com.google.android.gms', ['No thanks']),
-                ('com.google.android.gms', ['No thanks'])])
-            self.assertEqual(journey.report['pairedLocationAccuracyDeclines'], 3)
-            # Other steps and failure diagnostics only inspect the dialog.
-            for step in ({'name': 'native_login_and_cached_work', 'status': 'running'},
-                         {'name': 'paired_multi_bag', 'status': 'failed'}):
-                journey.report['steps'][-1] = step
-                with patch.object(journey, 'read_tree', return_value=location_prompt()), patch.object(journey, 'tap_node') as tap:
-                    self.assertIsNotNone(native.location_accuracy_decline(journey.tree()))
-                    tap.assert_not_called()
+                self.assertEqual([native.labels(c.args[0]) for c in tap.call_args_list],
+                                 [['Take delivery photo'], ['Turn on'], ['Use Photo']])
+                adb.assert_called_with('shell', 'cmd', 'location', 'is-location-enabled', '--user', '0')
+            self.assertEqual(journey.report['pairedEmulatorLocation'], {'choice': 'Turn on', 'deviceLocationEnabled': True})
+            with patch.object(journey, 'read_tree', return_value=prompt()), patch.object(journey, 'tap_node') as tap:
+                with self.assertRaisesRegex(AssertionError, 'requested Location Accuracy again'):
+                    journey.tree()
+                for step in ({'name': 'native_login_and_cached_work', 'status': 'running'},
+                             {'name': 'paired_multi_bag', 'status': 'failed'}):
+                    journey.report['steps'][-1] = step
+                    self.assertIsNotNone(native.location_accuracy_turn_on(journey.tree()))
+                tap.assert_not_called()
+            journey.report['steps'][-1] = {'name': 'paired_multi_bag', 'status': 'running'}
+            del journey.report['pairedEmulatorLocation']
+            with patch.object(journey, 'read_tree', return_value=prompt()), patch.object(journey, 'tap_node') as tap, \
+                 patch.object(journey, 'adb', return_value='0'), self.assertRaisesRegex(AssertionError, 'disposable'):
+                journey.tree()
+            tap.assert_not_called()
+            with patch.object(journey, 'read_tree', side_effect=[prompt(), prompt(), app('Use Photo')]), \
+                 patch.object(journey, 'tap_node'), patch.object(journey, 'adb', side_effect=['1', focus, 'false']), \
+                 self.assertRaisesRegex(AssertionError, 'remained disabled'):
+                journey.tree()
 
     def test_incorrect_paired_pickup_stops_before_permission_change_or_ready_marker(self):
         with tempfile.TemporaryDirectory() as directory:

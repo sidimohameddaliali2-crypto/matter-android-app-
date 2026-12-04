@@ -82,17 +82,20 @@ def find_node(root, text, *, exact=False):
     return min(matches, key=lambda item: item[0])[1] if matches else None
 
 
-def location_accuracy_decline(root):
+def location_accuracy_turn_on(root):
     gms = [node for node in root.iter('node') if node.get('package') == 'com.google.android.gms']
     if not any(node.get('resource-id') == 'com.google.android.gms:id/message'
                and node.get('text', '').strip() == 'For a better experience, your device will need to use Location Accuracy'
                for node in gms):
         return None
-    decline = next((node for node in gms if node.get('resource-id') == 'android:id/button2'
-                    and node.get('class') == 'android.widget.Button' and node.get('text') == 'No thanks'
-                    and node.get('enabled') == 'true' and node.get('clickable') == 'true' and bounds(node)), None)
-    require(decline is not None, 'Google Location Accuracy prompt has no identifiable decline button.')
-    return decline
+    details = [node.get('text', '') for node in gms if node.get('resource-id') == 'com.google.android.gms:id/text']
+    require('Device location' in details and any(line.startswith('Location Accuracy, which provides more accurate location')
+                                                for line in details), 'Unexpected settings in the Google Location Accuracy dialog.')
+    buttons = [node for node in gms if node.get('resource-id') == 'android:id/button1'
+               and node.get('class') == 'android.widget.Button' and node.get('text') == 'Turn on'
+               and node.get('enabled') == 'true' and node.get('clickable') == 'true' and bounds(node)]
+    require(len(buttons) == 1, 'The Google Location Accuracy dialog has no unique Turn on button.')
+    return buttons[0]
 
 
 def keyboard_state(input_method, windows):
@@ -272,19 +275,33 @@ class Journey:
         steps = self.report['steps']
         if not steps or steps[-1]['name'] != 'paired_multi_bag' or steps[-1]['status'] != 'running':
             return root
-        # The shutter and Submit pickup make separate foreground location
-        # requests. Handle each distinct dialog once throughout this step.
-        decline = location_accuracy_decline(root)
-        if decline is None:
+        if location_accuracy_turn_on(root) is None:
             return root
-        self.tap_node(decline)
-        self.report['pairedLocationAccuracyDeclines'] = self.report.get('pairedLocationAccuracyDeclines', 0) + 1
-        for _ in range(6):
+        require('pairedEmulatorLocation' not in self.report, 'The emulator requested Location Accuracy again after Turn on.')
+        require(self.adb('shell', 'getprop', 'ro.kernel.qemu') == '1',
+                'Location Accuracy can only be enabled on the disposable paired emulator.')
+        focus = self.adb('shell', 'dumpsys', 'window', timeout=5)
+        if not re.search(r'^\s*mCurrentFocus=Window\{[^}]* u0 com\.google\.android\.gms/'
+                         r'com\.google\.android\.location\.settings\.LocationSettingsCheckerActivity\}', focus, re.M):
+            return root  # The dialog is drawn before Android gives it input focus.
+        fresh = self.read_tree()
+        button = location_accuracy_turn_on(fresh)
+        if button is None:
+            return fresh
+        self.report['pairedEmulatorLocation'] = {'choice': 'Turn on', 'deviceLocationEnabled': False}
+        self.save_report()
+        self.tap_node(button)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
             root = self.read_tree()
-            if location_accuracy_decline(root) is None:
+            if location_accuracy_turn_on(root) is None:
+                enabled = self.adb('shell', 'cmd', 'location', 'is-location-enabled', '--user', '0')
+                require(enabled == 'true', 'Android device location remained disabled after Turn on.')
+                self.report['pairedEmulatorLocation']['deviceLocationEnabled'] = True
+                self.save_report()
                 return root
             time.sleep(0.2)
-        raise AssertionError('Google Location Accuracy dialog remained open after selecting No thanks.')
+        raise AssertionError('The focused emulator Location Accuracy dialog stayed open after Turn on.')
 
     def read_tree(self):
         self.adb('shell', 'uiautomator', 'dump', '/sdcard/matter-qa-window.xml', timeout=15)
