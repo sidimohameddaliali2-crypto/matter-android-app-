@@ -383,12 +383,9 @@ export default function RouteNavigatorScreen({ navigation }) {
   // list (which never actually overlaps with the current activeStop for the
   // same reason).
   //
-  // On DeliveryDetailsScreen's side: completing a delivery only updates its
-  // own local state and navigates to Deliveries > DeliveriesList with
-  // {refresh:true} — it never dispatches anything that touches this
-  // screen's data directly. That refresh re-fetches into the same shared
-  // Redux `deliveries` slice this screen also reads, which is what actually
-  // makes the stop disappear here, whenever that fetch resolves.
+  // Completion updates the shared delivery status. Returning to DeliveriesList
+  // also refreshes the route on focus, so this screen observes the confirmed
+  // server status through the same Redux slice.
   const activeStopIdRef = useRef(null);
   useEffect(() => {
     const currentId = activeStop?.delivery._id ?? null;

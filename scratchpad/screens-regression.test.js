@@ -137,6 +137,23 @@ test('scanned bag completes delivery with remote photo without reupload', async 
   expect(deliveryService.completeDelivery.mock.calls[0][1].proof).not.toHaveProperty('cameraBinding');
   expect(screen.getByText('Synced to ops')).toBeTruthy();
 });
+
+test.each([false, true])('Back to deliveries after completion (offline=%s) returns to the focus-refreshed list once', async offline => {
+  const n = nav();
+  const stop = { ...delivery, deliveryPhoto: 'https://test.invalid/retained-proof.jpg' };
+  deliveryService.getDelivery.mockResolvedValue(stop);
+  if (offline) deliveryService.completeDelivery.mockRejectedValue(new Error('Connection lost'));
+  setup(<DeliveryDetailsScreen navigation={n} route={{ params: { deliveryId: 'a', delivery: stop,
+    scannedBagId: 'BAG_0042', acquisition: { method: 'qr', scannedAt: new Date().toISOString() } } }} />);
+  await waitFor(() => expect(screen.getByText(offline ? 'Saved offline — will sync when back online' : 'Synced to ops')).toBeTruthy());
+  fireEvent.press(screen.getByText('Back to deliveries'));
+  expect(n.navigate).toHaveBeenLastCalledWith('Deliveries', { screen: 'DeliveriesList' });
+  expect(deliveryService.completeDelivery).toHaveBeenCalledTimes(1);
+  expect(deliveryService.uploadPhoto).not.toHaveBeenCalled();
+  const queue = await offlineSyncService.getSyncQueue();
+  expect(queue.filter(item => item.status === 'pending')).toHaveLength(offline ? 1 : 0);
+  if (offline) expect(queue[0].data.photoUrl).toBe(stop.deliveryPhoto);
+});
 test('HTTP 400 displays rejection without claiming offline success', async () => {
   deliveryService.completeDelivery.mockRejectedValue({ response: { status: 400, data: { message: 'Invalid bag' } } });
   setup(<DeliveryDetailsScreen navigation={nav()} route={{ params: { deliveryId: 'a', delivery: { ...delivery, deliveryPhoto: 'https://test.invalid/photo.jpg' }, scannedBagId: 'BAG_0042' } }} />);

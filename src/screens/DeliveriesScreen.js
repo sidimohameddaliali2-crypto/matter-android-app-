@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useMemo, useEffect } from 'react';
+import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -12,7 +12,7 @@ import {
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useDispatch, useSelector } from 'react-redux';
+import { useDispatch, useSelector, useStore } from 'react-redux';
 import { fetchDriverDeliveries, markDeliveryCompleted, processSyncQueue, recordQueuedAction } from '../store/deliveriesSlice';
 import { offlineSyncService } from '../services/offlineSyncService';
 import { isBagCollectionStop as isCollectionItem } from '../services/deliveryParser';
@@ -118,6 +118,14 @@ const DeliveryItem = ({ item, index, onPress }) => {
 
 const DeliveriesScreen = ({ navigation, route }) => {
   const dispatch = useDispatch();
+  const store = useStore();
+  const refreshPass = useRef(null);
+  const listFocused = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const insets = useSafeAreaInsets();
   const { user, driverProfile } = useAuth();
   const { deliveries, loading, showTodayOnly, completedDeliveries, syncQueue, syncError } = useSelector((state) => state.deliveries);
@@ -157,28 +165,54 @@ const DeliveriesScreen = ({ navigation, route }) => {
     prevDeliveryCountRef.current = current;
   }, [deliveries]);
 
-  const loadDeliveries = useCallback(async () => {
-    setRefreshing(true);
+  const loadDeliveries = useCallback(() => {
     const driverId = driverProfile?.id || user?.id || user?._id;
-    try {
-      if (driverId) {
-        await dispatch(fetchDriverDeliveries(driverId)).unwrap();
-      } else {
-        Alert.alert('Error', 'Driver profile not loaded. Please log in again.');
-      }
-    } catch (error) {
-      Alert.alert('Error', error?.message || 'Unable to load deliveries');
-    } finally {
-      if (driverId) {
-        try { await dispatch(processSyncQueue()).unwrap(); } catch { /* Displayed by syncError below. */ }
-      }
-      setRefreshing(false);
+    const session = offlineSyncService.getSessionGeneration();
+    // Focus, an explicit refresh hint and a pull can describe the same refresh.
+    // Share that pass rather than starting requests which invalidate each other.
+    if (refreshPass.current && refreshPass.current.driverId === driverId && refreshPass.current.session === session) {
+      return refreshPass.current.promise;
     }
-  }, [dispatch, driverProfile, user]);
+    const pass = { driverId, session, promise: null };
+    refreshPass.current = pass;
+    const current = () => mounted.current && refreshPass.current === pass &&
+      session === offlineSyncService.getSessionGeneration() &&
+      (!driverId || String(driverId) === offlineSyncService.getAccountId());
+    setRefreshing(true);
+    pass.promise = (async () => {
+      let request;
+      try {
+        if (driverId) {
+          request = dispatch(fetchDriverDeliveries(driverId));
+          await request.unwrap();
+        } else if (current() && listFocused.current) {
+          Alert.alert('Error', 'Driver profile not loaded. Please log in again.');
+        }
+      } catch (error) {
+        // Another foreground recovery fetch may already have won. Its result
+        // owns the list; an obsolete request must not display a failure alert.
+        const latest = store.getState().deliveries.requests?.fetchDriverDeliveries;
+        if (current() && listFocused.current && (!request || request.requestId === latest)) {
+          Alert.alert('Error', typeof error === 'string' ? error : error?.message || 'Unable to load deliveries');
+        }
+      } finally {
+        if (current() && driverId) {
+          try { await dispatch(processSyncQueue()).unwrap(); } catch { /* Displayed by syncError below. */ }
+        }
+        if (refreshPass.current === pass) {
+          refreshPass.current = null;
+          if (mounted.current) setRefreshing(false);
+        }
+      }
+    })();
+    return pass.promise;
+  }, [dispatch, store, driverProfile?.id, user?.id, user?._id]);
 
   useFocusEffect(
     useCallback(() => {
+      listFocused.current = true;
       loadDeliveries();
+      return () => { listFocused.current = false; };
     }, [loadDeliveries])
   );
 

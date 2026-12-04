@@ -679,7 +679,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   const isFailed = delivery?.displayStatus === 'cancelled';
   const backToDeliveries = () => navigation.navigate('Deliveries', {
     screen: 'DeliveriesList',
-    params: { refresh: true },
+    // The list refreshes on focus. A second refresh hint raced that request.
   });
 
   if (loading) {
