@@ -82,6 +82,19 @@ def find_node(root, text, *, exact=False):
     return min(matches, key=lambda item: item[0])[1] if matches else None
 
 
+def location_accuracy_decline(root):
+    gms = [node for node in root.iter('node') if node.get('package') == 'com.google.android.gms']
+    if not any(node.get('resource-id') == 'com.google.android.gms:id/message'
+               and node.get('text', '').strip() == 'For a better experience, your device will need to use Location Accuracy'
+               for node in gms):
+        return None
+    decline = next((node for node in gms if node.get('resource-id') == 'android:id/button2'
+                    and node.get('class') == 'android.widget.Button' and node.get('text') == 'No thanks'
+                    and node.get('enabled') == 'true' and node.get('clickable') == 'true' and bounds(node)), None)
+    require(decline is not None, 'Google Location Accuracy prompt has no identifiable decline button.')
+    return decline
+
+
 def keyboard_state(input_method, windows):
     # InputMethodService.IME_VISIBLE is bit 0x2. These are diagnostics and
     # readiness facts, never permission to send activity navigation keys:
@@ -245,6 +258,25 @@ class Journey:
             return json.load(response)
 
     def tree(self):
+        root = self.read_tree()
+        steps = self.report['steps']
+        if not steps or steps[-1]['name'] != 'paired_multi_bag' or steps[-1]['status'] != 'running':
+            return root
+        # The shutter and Submit pickup make separate foreground location
+        # requests. Handle each distinct dialog once throughout this step.
+        decline = location_accuracy_decline(root)
+        if decline is None:
+            return root
+        self.tap_node(decline)
+        self.report['pairedLocationAccuracyDeclines'] = self.report.get('pairedLocationAccuracyDeclines', 0) + 1
+        for _ in range(6):
+            root = self.read_tree()
+            if location_accuracy_decline(root) is None:
+                return root
+            time.sleep(0.2)
+        raise AssertionError('Google Location Accuracy dialog remained open after selecting No thanks.')
+
+    def read_tree(self):
         self.adb('shell', 'uiautomator', 'dump', '/sdcard/matter-qa-window.xml', timeout=15)
         xml = self.adb('exec-out', 'cat', '/sdcard/matter-qa-window.xml')
         require(xml.lstrip().startswith('<?xml'), 'Android did not produce a UI hierarchy.')
@@ -863,31 +895,16 @@ class Journey:
         self.diagnostic('15-manual-final-confirmed')
 
     def capture_paired_photo(self):
-        declined_location_accuracy = False
         for control in ('Take delivery photo', 'Use Photo'):
             deadline = time.monotonic() + 45
             while time.monotonic() < deadline:
                 root = self.tree()
-                gms = [node for node in root.iter('node') if node.get('package') == 'com.google.android.gms']
-                prompt = any(node.get('resource-id') == 'com.google.android.gms:id/message'
-                             and node.get('text', '').strip() == 'For a better experience, your device will need to use Location Accuracy'
-                             for node in gms)
-                if prompt:
-                    decline = next((node for node in gms if node.get('resource-id') == 'android:id/button2'
-                                    and node.get('class') == 'android.widget.Button' and node.get('text') == 'No thanks'
-                                    and node.get('enabled') == 'true' and node.get('clickable') == 'true' and bounds(node)), None)
-                    require(decline is not None, 'Google Location Accuracy prompt has no identifiable decline button.')
-                    if not declined_location_accuracy:
-                        self.tap_node(decline)
-                        declined_location_accuracy = True
-                        self.report['pairedCameraLocationAccuracy'] = 'Optional enhancement declined on emulator'
-                else:
-                    button = find_node(root, control, exact=True)
-                    if button is not None and button.get('package') == PACKAGE:
-                        self.tap_node(button)
-                        break
-                    if find_node(root, 'Photo not saved', exact=True) is not None:
-                        raise AssertionError('The installed app reported that the camera photo could not be saved.')
+                button = find_node(root, control, exact=True)
+                if button is not None and button.get('package') == PACKAGE:
+                    self.tap_node(button)
+                    break
+                if find_node(root, 'Photo not saved', exact=True) is not None:
+                    raise AssertionError('The installed app reported that the camera photo could not be saved.')
                 time.sleep(0.2)
             else:
                 raise AssertionError(f'Camera proof stopped before the installed app presented {control!r}.')
@@ -990,6 +1007,7 @@ class Journey:
             require(not (details.get('syncReview') or {}).get('eventId'), 'Original evidence was retained for review; this pickup has no success receipt.')
             if details.get('completionReceipt', {}).get('eventId'):
                 break
+            self.tree()  # Handle a repeated location dialog after foreground recovery.
             time.sleep(1)
         receipt = details.get('completionReceipt', {})
         require(result['status'] == 'collected' and receipt.get('eventId') == operation_id and receipt.get('actor') == owner
