@@ -1,30 +1,14 @@
 ﻿import AsyncStorage from '@react-native-async-storage/async-storage';
 import api from './api';
 import { deliveryService } from './deliveryService';
+import { completionRequestForServer } from './cameraProof';
+import { account, generation, configureAccount, keyForAccount, locked, readQueue } from './deliveryQueueStorage';
+import { releaseSyncedPhotos } from './photoStorage';
 import { isBagCollectionStop } from './deliveryParser';
 import { toBagResourceId, bagReviewResponse, hasBagExceptions } from '../utils/bagId';
 
-let storageLock = Promise.resolve();
-let account = null;
-let generation = 0;
 const processors = new Map();
 let sequence = 0;
-const keyForAccount = () => account ? `delivery_sync_queue:${account}` : 'delivery_sync_queue';
-// Serialize every read/modify/write, including clearing and status updates.
-const locked = operation => {
-  const result = storageLock.then(operation);
-  storageLock = result.catch(() => {});
-  return result;
-};
-const readQueue = async key => {
-  const raw = await AsyncStorage.getItem(key);
-  const queue = raw ? JSON.parse(raw) : [];
-  if (!Array.isArray(queue)) throw new Error('Invalid offline queue. Saved actions have not been overwritten.');
-  // Older versions marked an open collection synced. Recover any entries
-  // that survived cleanup, even when the old app did not save the receipt.
-  return queue.map(item => item.status === 'synced' && item.collectionOpen
-    ? { ...item, status: 'needs_review', retryable: false } : item);
-};
 const collectionReview = receipt => ({
   status: 'needs_review', collectionOpen: true, bagUnderReview: true, retryable: false, reviewReceipt: receipt,
 });
@@ -37,9 +21,10 @@ export const isRetryableError = error => {
 // Old queues recorded a typed label as QR-verified. Deliver the original
 // label for review without inventing a new acquisition time or method.
 const completionForReplay = data => {
-  const proof = data.proof;
-  if (!(data.bagId || proof?.bagId) || !proof || proof.bagAcquisitions?.length) return data;
-  return { ...data, proof: {
+  const request = completionRequestForServer(data);
+  const proof = request.proof;
+  if (!(data.bagId || proof?.bagId) || !proof || proof.bagAcquisitions?.length) return request;
+  return { ...request, proof: {
     ...proof, verified: false,
     type: proof.type === 'qr_and_photo' ? 'photo_only' : proof.type,
     deliveryMethod: proof.deliveryMethod === 'qr_verified' ? 'photo_only' : proof.deliveryMethod,
@@ -51,15 +36,8 @@ export const offlineSyncService = {
   SYNC_QUEUE_KEY: 'delivery_sync_queue',
   MAX_SYNC_RETRIES: 5,
   getSessionGeneration: () => generation,
-  // Keep unsent work for its owner. Retain the old unscoped queue without
-  // assigning it to an arbitrary login, since its owner cannot be determined.
-  async configureAccount(id) {
-    const nextAccount = id ? String(id) : null;
-    if (nextAccount === account) { await storageLock; return; }
-    account = nextAccount;
-    generation += 1;
-    await storageLock;
-  },
+  getAccountId: () => account,
+  configureAccount,
   async addToSyncQueue(deliveryId, action, data, expectedGeneration = generation, reviewReceipt = null) {
     const key = keyForAccount();
     const normalized = action === 'returnBag' ? { ...data, bagId: toBagResourceId(data.bagId) } : data;
@@ -112,6 +90,10 @@ export const offlineSyncService = {
       const token = await AsyncStorage.getItem('token');
       const options = token ? { headers: { Authorization: `Bearer ${token}` } } : undefined;
       if (currentGeneration !== generation) return;
+      const binding = item.data?.proof?.cameraBinding;
+      if (binding && (binding.orderId !== item.deliveryId || binding.actorId !== account)) {
+        throw Object.assign(new Error('Photo belongs to another delivery or account.'), { retryable: false });
+      }
       let response;
       switch (item.action) {
         case 'completeDelivery': {
@@ -129,6 +111,7 @@ export const offlineSyncService = {
             if (saved) saved.data.photoUrl = photoUrl;
             await AsyncStorage.setItem(key, JSON.stringify(queue));
           });
+          if (currentGeneration !== generation) return;
           const payload = {
             status: 'delivered',
             proof: { ...proof, images: photoUrl ? [photoUrl] : (proof?.images || []), photoUrl: photoUrl || proof?.photoUrl || null },
@@ -205,7 +188,12 @@ export const offlineSyncService = {
   },
   async clearSyncedItems() {
     const key = keyForAccount();
-    return locked(async () => AsyncStorage.setItem(key, JSON.stringify((await readQueue(key)).filter(item => item.status !== 'synced'))));
+    const owner = account;
+    return locked(async () => {
+      const queue = await readQueue(key);
+      if (owner) await releaseSyncedPhotos(queue, owner);
+      await AsyncStorage.setItem(key, JSON.stringify(queue.filter(item => item.status !== 'synced')));
+    });
   },
   async clearAll() {
     const key = keyForAccount();

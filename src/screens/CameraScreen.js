@@ -4,37 +4,50 @@ import { View, Text, TouchableOpacity, Alert, Image, ActivityIndicator, StyleShe
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImageManipulator from 'expo-image-manipulator';
 import * as MediaLibrary from 'expo-media-library';
+import * as Location from 'expo-location';
 import { Ionicons } from '@expo/vector-icons';
 import logger from '../utils/logger';
 import { useIsFocused } from '@react-navigation/native';
-import { persistProofPhoto, deletePhotoFile } from '../services/photoStorage';
+import { persistProofPhoto, acceptProofPhoto, deletePhotoFile } from '../services/photoStorage';
+import { offlineSyncService } from '../services/offlineSyncService';
+import { cameraEvidence, canBindCamera, foregroundPosition } from '../services/cameraProof';
 
 const CameraScreen = ({ navigation, route }) => {
-  const { source } = route.params || {};
+  const { source, deliveryId } = route.params || {};
   const [permission, requestPermission] = useCameraPermissions();
   const [isFlashOn, setIsFlashOn] = useState(false);
   const [photo, setPhoto] = useState(null);
   const [compressing, setCompressing] = useState(false);
   const [isCapturing, setIsCapturing] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [isCameraReady, setIsCameraReady] = useState(false);
   const cameraRef = useRef(null);
   const isFocused = useIsFocused();
   const captureLock = useRef(false);
   const generation = useRef(0);
   const ownedPhoto = useRef(null);
+  const acceptingPhoto = useRef(null);
+  const locationPermission = useRef(null);
 
   useEffect(() => {
     setIsCameraReady(false);
     setPhoto(null);
     setCompressing(false);
     setIsCapturing(false);
+    setConfirming(false);
     return () => {
       generation.current += 1;
       const abandoned = ownedPhoto.current;
       ownedPhoto.current = null;
       deletePhotoFile(abandoned?.uri);
     };
-  }, [isFocused]);
+  }, [isFocused, deliveryId]);
+
+  useEffect(() => {
+    if (!isFocused || !permission?.granted || !canBindCamera(deliveryId, offlineSyncService.getAccountId())) return;
+    locationPermission.current = Location.requestForegroundPermissionsAsync().catch(() => null);
+    return () => { locationPermission.current = null; };
+  }, [isFocused, deliveryId, permission?.granted]);
 
   useEffect(() => {
     if (permission && !permission.granted && permission.canAskAgain) {
@@ -46,13 +59,19 @@ const CameraScreen = ({ navigation, route }) => {
     if (!isFocused || !cameraRef.current || !isCameraReady || captureLock.current) return;
     captureLock.current = true;
     const captureGeneration = generation.current;
-    const isCurrent = () => captureGeneration === generation.current;
+    const session = offlineSyncService.getSessionGeneration();
+    const actorId = offlineSyncService.getAccountId();
+    const isCurrent = () => captureGeneration === generation.current && session === offlineSyncService.getSessionGeneration();
     let raw;
     let compressed;
     let saved;
     setIsCapturing(true);
     try {
-      raw = await cameraRef.current.takePictureAsync({ quality: 1, base64: false, skipProcessing: true });
+      const bind = canBindCamera(deliveryId, actorId);
+      const position = bind ? foregroundPosition(locationPermission.current, Location.Accuracy.High) : null;
+      const started = Date.now();
+      raw = await cameraRef.current.takePictureAsync({ quality: 1, base64: false, skipProcessing: true, exif: bind });
+      const finished = Date.now();
       if (!isCurrent()) return;
       setCompressing(true);
       compressed = await ImageManipulator.manipulateAsync(
@@ -72,6 +91,11 @@ const CameraScreen = ({ navigation, route }) => {
         logger.warn('Could not save delivery photo to gallery:', error?.message || error);
       }
       if (!isCurrent()) return;
+      if (deliveryId) {
+        const evidence = cameraEvidence({ orderId: deliveryId, actorId, exif: raw.exif, started, finished, position: await position });
+        if (!isCurrent()) return;
+        saved = { ...saved, capture: { orderId: deliveryId, actorId, session, evidence } };
+      }
       ownedPhoto.current = saved;
       setIsCameraReady(false);
       setPhoto(saved);
@@ -84,7 +108,7 @@ const CameraScreen = ({ navigation, route }) => {
     } finally {
       await Promise.all([deletePhotoFile(raw?.uri), deletePhotoFile(compressed?.uri), deletePhotoFile(saved?.uri)]);
       captureLock.current = false;
-      if (isCurrent()) {
+      if (captureGeneration === generation.current) {
         setCompressing(false);
         setIsCapturing(false);
       }
@@ -92,6 +116,7 @@ const CameraScreen = ({ navigation, route }) => {
   };
 
   const handleRetake = () => {
+    if (acceptingPhoto.current) return;
     const discarded = ownedPhoto.current;
     ownedPhoto.current = null;
     setIsCameraReady(false);
@@ -101,9 +126,37 @@ const CameraScreen = ({ navigation, route }) => {
 
   const toggleFlash = () => setIsFlashOn((prev) => !prev);
 
-  const handleConfirm = () => {
-    if (!photo) return;
-    ownedPhoto.current = null; // DeliveryDetails/offline queue now owns this file.
+  const handleConfirm = async () => {
+    if (!photo || ownedPhoto.current !== photo || acceptingPhoto.current) return;
+    const capture = photo.capture;
+    const sameOwner = () => capture?.actorId === offlineSyncService.getAccountId() &&
+      capture?.session === offlineSyncService.getSessionGeneration();
+    if (capture && (!sameOwner() || capture.orderId !== deliveryId)) {
+      handleRetake();
+      return;
+    }
+    // While the metadata commit is pending, a blur must not unlink the JPEG.
+    ownedPhoto.current = null;
+    if (capture) {
+      const cameraGeneration = generation.current;
+      acceptingPhoto.current = photo;
+      setConfirming(true);
+      try {
+        await acceptProofPhoto(photo);
+      } catch {
+        if (generation.current === cameraGeneration && sameOwner()) {
+          ownedPhoto.current = photo;
+          Alert.alert('Photo not saved', 'Keep this photo open and tap Use Photo to try again.');
+        } else {
+          await deletePhotoFile(photo.uri);
+        }
+        return;
+      } finally {
+        acceptingPhoto.current = null;
+        if (generation.current === cameraGeneration) setConfirming(false);
+      }
+      if (generation.current !== cameraGeneration || !sameOwner()) return;
+    }
     navigation.navigate({
       name: 'DeliveryDetails',
       params: {
@@ -150,11 +203,11 @@ const CameraScreen = ({ navigation, route }) => {
         <Image source={{ uri: previewUri }} style={styles.flex} resizeMode="contain" />
         <View style={styles.reviewBar}>
           <View style={styles.reviewRow}>
-            <TouchableOpacity style={[styles.reviewBtn, { backgroundColor: '#4b5563' }]} onPress={handleRetake}>
+            <TouchableOpacity disabled={confirming} style={[styles.reviewBtn, { backgroundColor: '#4b5563' }]} onPress={handleRetake}>
               <Text style={styles.btnText}>Retake</Text>
             </TouchableOpacity>
-            <TouchableOpacity style={[styles.reviewBtn, { backgroundColor: '#2563eb' }]} onPress={handleConfirm}>
-              <Text style={styles.btnText}>Use Photo</Text>
+            <TouchableOpacity disabled={confirming} style={[styles.reviewBtn, { backgroundColor: '#2563eb' }]} onPress={handleConfirm}>
+              <Text style={styles.btnText}>{confirming ? 'Saving…' : 'Use Photo'}</Text>
             </TouchableOpacity>
           </View>
         </View>

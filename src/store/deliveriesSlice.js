@@ -1,6 +1,7 @@
 import { createSlice, createAsyncThunk } from '@reduxjs/toolkit';
 import { driverService } from '../services/driverService';
 import { deliveryService } from '../services/deliveryService';
+import { completionRequestForServer } from '../services/cameraProof';
 import { bagReviewResponse } from '../utils/bagId';
 import { bagService } from '../services/bagService';
 import { offlineSyncService, isRetryableError } from '../services/offlineSyncService';
@@ -89,7 +90,7 @@ export const completeDelivery = createAsyncThunk(
       ...(bagId && { bagId }), ...(location && { location }),
     };
     try {
-      return await deliveryService.completeDelivery(deliveryId, payload);
+      return await deliveryService.completeDelivery(deliveryId, completionRequestForServer(payload));
     } catch (error) {
       const review = bagReviewResponse(error);
       const action = photo ? 'completeDeliveryWithPhoto' : 'completeDelivery';

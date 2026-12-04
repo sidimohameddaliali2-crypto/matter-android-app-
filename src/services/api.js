@@ -56,7 +56,6 @@ api.interceptors.response.use(
         dataType: typeof response.data,
         isArray: Array.isArray(response.data),
         keys: response.data ? Object.keys(response.data) : [],
-        fullData: JSON.stringify(response.data).substring(0, 500), // First 500 chars
       });
     } else {
       logger.log('📥 API Response:', {
@@ -85,7 +84,7 @@ api.interceptors.response.use(
     }
 
     if (!error.response) {
-      logger.error('Network error:', error);
+      logger.error('Network error:', error.message);
       error.message = 'Network error. Please check your connection.';
       return Promise.reject(error);
     }
