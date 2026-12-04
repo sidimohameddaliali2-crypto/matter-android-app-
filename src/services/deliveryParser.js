@@ -53,6 +53,9 @@ export function parseDeliveryResponse(raw) {
   return { deliveries, meta };
 }
 
+export const isBagCollectionStop = delivery => delivery?.type === 'Collection' ||
+  (delivery?.type === 'Task' && delivery.taskType === 'Bag Collection');
+
 export function attachDisplayStatus(delivery) {
   // Handle both single delivery and array
   if (Array.isArray(delivery)) {
@@ -92,7 +95,8 @@ function normalizeStatus(delivery) {
   }
 
   if (
-    ['delivered', 'delivery_delivered', 'completed', 'complete', 'done'].includes(rawStatus)
+    ['delivered', 'delivery_delivered', 'completed', 'complete', 'done'].includes(rawStatus) ||
+    (rawStatus === 'collected' && isBagCollectionStop(delivery))
   ) {
     return 'delivered';
   }

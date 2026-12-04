@@ -1,12 +1,12 @@
 ﻿// screens/BagReturnScreen.js
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { View, Text, TouchableOpacity, FlatList, Alert, Modal, ActivityIndicator, TextInput, Platform } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useDispatch } from 'react-redux';
 import { returnBag } from '../store/deliveriesSlice';
-import { isBagCode, toBagResourceId } from '../utils/bagId';
+import { isBagCode, toBagResourceId, bagAcquisition, returnEvidence, hasBagExceptions } from '../utils/bagId';
 import { colors } from '../theme/matterTheme';
 
 const BagReturnScreen = () => {
@@ -16,8 +16,9 @@ const BagReturnScreen = () => {
   const [showScanner, setShowScanner] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
-  const [scanLocked, setScanLocked] = useState(false);
-  const [manualCode, setManualCode] = useState('BAG-0');
+  const lastCameraRead = useRef(0);
+  const submitting = useRef(false);
+  const [manualCode, setManualCode] = useState('');
   const [isFlashOn, setIsFlashOn] = useState(false);
 
   useEffect(() => {
@@ -26,7 +27,7 @@ const BagReturnScreen = () => {
     }
   }, [permission]);
 
-  const handleScanBag = (bagData) => {
+  const handleScanBag = (bagData, method) => {
     const raw = (bagData?.data || bagData || '').toString();
 
     if (!isBagCode(raw)) {
@@ -37,37 +38,38 @@ const BagReturnScreen = () => {
     const bagId = toBagResourceId(raw);
 
     if (scannedBags.some((bag) => bag.id === bagId)) {
-      Alert.alert('Already Scanned', `Bag ${bagId} is already in the list.`);
+      if (method === 'manual') {
+        Alert.alert('Already Scanned', `Bag ${bagId} is already in the list.`);
+      }
       return;
     }
 
     const newBag = {
       id: bagId,
-      timestamp: new Date().toISOString(),
+      ...returnEvidence(bagAcquisition(method)),
     };
 
-    setScannedBags((prev) => [...prev, newBag]);
+    setScannedBags(prev => prev.some(bag => bag.id === bagId) ? prev : [...prev, newBag]);
   };
 
   const handleBarcodeScanned = ({ data }) => {
-    if (scanLocked || isProcessing) {
+    const now = Date.now();
+    if (now - lastCameraRead.current < 900 || submitting.current) {
       return;
     }
 
-    setScanLocked(true);
-    handleScanBag(data);
+    lastCameraRead.current = now;
+    handleScanBag(data, 'qr');
 
-    // Small cooldown to prevent duplicate rapid scans of same code.
-    setTimeout(() => setScanLocked(false), 900);
   };
 
   const handleManualSubmit = () => {
     if (!manualCode.trim()) {
-      Alert.alert('Bag ID Required', 'Please enter a bag code like BAG-0.');
+      Alert.alert('Bag ID Required', 'Enter the ID printed on the bag.');
       return;
     }
 
-    handleScanBag(manualCode);
+    handleScanBag(manualCode, 'manual');
   };
 
   const removeBag = (bagId) => {
@@ -79,55 +81,59 @@ const BagReturnScreen = () => {
   };
 
   const handleDone = async () => {
+    if (submitting.current) return;
     if (scannedBags.length === 0) {
       Alert.alert('No Bags', 'Please scan at least one bag before pressing Done.');
       return;
     }
 
+    submitting.current = true;
     setIsProcessing(true);
 
     const successfulIds = [];
     const failedIds = [];
     let queuedCount = 0;
+    let reviewCount = 0;
 
     for (const bag of scannedBags) {
       try {
         const result = await dispatch(
           returnBag({
             bagId: bag.id,
+            eventId: bag.eventId,
+            acquisition: bag.acquisition,
             notes: '',
             photoUrl: null,
           })
         ).unwrap();
 
         if (result?.queued) queuedCount += 1;
+        if (hasBagExceptions(result)) reviewCount += 1;
         successfulIds.push(bag.id);
       } catch (error) {
         failedIds.push(bag.id);
       }
     }
 
+    submitting.current = false;
     setIsProcessing(false);
 
-    if (failedIds.length === 0) {
-      Alert.alert(queuedCount ? 'Saved offline' : 'Success', queuedCount ? `${successfulIds.length - queuedCount} returned; ${queuedCount} saved offline for sync.` : `${successfulIds.length} bag(s) returned successfully.`);
-      setScannedBags([]);
-      return;
-    }
-
-    setScannedBags((prev) => prev.filter((bag) => failedIds.includes(bag.id)));
-
-    Alert.alert(
-      'Partial Success',
-      `${successfulIds.length - queuedCount} bag(s) returned, ${queuedCount} saved offline. ${failedIds.length} failed and remain in the list for retry.`
-    );
+    setScannedBags(prev => prev.filter(bag => failedIds.includes(bag.id)));
+    const collected = successfulIds.length - queuedCount - reviewCount;
+    const message = [
+      collected && `${collected} collected. Warehouse receipt is still required.`,
+      reviewCount && `${reviewCount} submitted for review. Custody unchanged.`,
+      queuedCount && `${queuedCount} saved offline for sync.`,
+      failedIds.length && `${failedIds.length} could not be submitted and remain in the list.`,
+    ].filter(Boolean).join(' ');
+    Alert.alert(queuedCount === scannedBags.length ? 'Saved offline' : 'Bag collection', message);
   };
 
   return (
     <View className="flex-1 bg-matterBg">
       <View className="p-5 bg-matterCard border-b border-matterBorder" style={{ paddingTop: insets.top + 20 }}>
         <Text className="text-xl font-bold text-matterText">Return Bags</Text>
-        <Text className="text-sm text-matterMuted mt-1">Scan multiple bag QR codes, then tap Done to return all.</Text>
+        <Text className="text-sm text-matterMuted mt-1">Record bags collected from customers. The warehouse confirms receipt separately.</Text>
       </View>
 
       <View className="p-5">
@@ -143,7 +149,7 @@ const BagReturnScreen = () => {
 
         <View className="mt-6">
           <View className="flex-row justify-between items-center mb-3">
-            <Text className="text-lg font-bold text-matterText">Scanned Bags ({scannedBags.length})</Text>
+            <Text className="text-lg font-bold text-matterText">Bags to collect ({scannedBags.length})</Text>
             {scannedBags.length > 0 && (
               <TouchableOpacity onPress={clearAll} disabled={isProcessing}>
                 <Text className="text-matterDanger text-sm font-semibold">Clear All</Text>
@@ -157,7 +163,7 @@ const BagReturnScreen = () => {
               <View className="flex-row justify-between items-center p-3 rounded-2xl mb-2 bg-matterCard">
                 <View className="flex-1">
                   <Text className="text-base font-bold text-matterText">{item.id}</Text>
-                  <Text className="text-xs text-matterMuted mt-1">Ready to return</Text>
+                  <Text className="text-xs text-matterMuted mt-1">{item.acquisition.method === 'qr' ? 'Read by camera' : 'Entered manually'}</Text>
                 </View>
                 <TouchableOpacity className="p-2" onPress={() => removeBag(item.id)} disabled={isProcessing}>
                   <Ionicons name="close-circle" size={24} color={colors.danger} />
@@ -234,7 +240,7 @@ const BagReturnScreen = () => {
               style={{ flex: 1 }}
               facing="back"
               enableTorch={isFlashOn}
-              onBarcodeScanned={scanLocked ? undefined : handleBarcodeScanned}
+              onBarcodeScanned={handleBarcodeScanned}
               barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
             >
               <View className="flex-1 bg-black/35 justify-between pt-24 pb-8 px-5">
@@ -259,7 +265,7 @@ const BagReturnScreen = () => {
                     onChangeText={setManualCode}
                     autoCapitalize="characters"
                     autoCorrect={false}
-                    placeholder="BAG-0"
+                    placeholder="Printed bag ID"
                     placeholderTextColor="#9CA3AF"
                     className="bg-matterCard rounded-full px-4 py-3 text-base text-matterText"
                     editable={!isProcessing}

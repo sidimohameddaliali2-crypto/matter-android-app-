@@ -1,15 +1,18 @@
 import React from 'react';
 import { render, fireEvent, act, waitFor } from '@testing-library/react-native';
-import { Platform, TouchableOpacity } from 'react-native';
+import { Alert, Platform, TouchableOpacity } from 'react-native';
 import CameraScreen from './CameraScreen';
 import * as ImageManipulator from 'expo-image-manipulator';
-import { persistProofPhoto, deletePhotoFile } from '../services/photoStorage';
+import { acceptProofPhoto, persistProofPhoto, deletePhotoFile } from '../services/photoStorage';
+import * as Location from 'expo-location';
+import { offlineSyncService } from '../services/offlineSyncService';
 import * as MediaLibrary from 'expo-media-library';
 
 let mockFocused = true;
 const mockCapture = jest.fn();
 jest.mock('@react-navigation/native', () => ({ useIsFocused: () => mockFocused }));
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Ionicons' }));
+jest.mock('expo-location', () => ({ Accuracy: { High: 4 }, requestForegroundPermissionsAsync: jest.fn(), getCurrentPositionAsync: jest.fn() }));
 jest.mock('expo-camera', () => ({
   CameraView: require('react').forwardRef((props, ref) => {
     require('react').useImperativeHandle(ref, () => ({ takePictureAsync: mockCapture }));
@@ -19,11 +22,14 @@ jest.mock('expo-camera', () => ({
 }));
 jest.mock('expo-image-manipulator', () => ({ manipulateAsync: jest.fn(), SaveFormat: { JPEG: 'jpeg' } }));
 jest.mock('expo-media-library', () => ({ requestPermissionsAsync: jest.fn().mockResolvedValue({ granted: false }), saveToLibraryAsync: jest.fn() }));
-jest.mock('../services/photoStorage', () => ({ persistProofPhoto: jest.fn(), deletePhotoFile: jest.fn().mockResolvedValue() }));
+jest.mock('../services/photoStorage', () => ({
+  persistProofPhoto: jest.fn(), acceptProofPhoto: jest.fn(), deletePhotoFile: jest.fn().mockResolvedValue(),
+}));
 jest.mock('../utils/logger', () => ({ __esModule: true, default: { error: jest.fn(), warn: jest.fn() } }));
 
 const props = () => ({ navigation: { navigate: jest.fn(), goBack: jest.fn() }, route: { params: { source: 'complete-delivery' } } });
-beforeEach(() => {
+beforeEach(async () => {
+  await offlineSyncService.configureAccount(null);
   jest.clearAllMocks();
   mockFocused = true;
   Platform.OS = 'android';
@@ -31,6 +37,7 @@ beforeEach(() => {
   mockCapture.mockResolvedValue({ uri: 'file://raw.jpg', width: 1600 });
   ImageManipulator.manipulateAsync.mockResolvedValue({ uri: 'file://compressed.jpg' });
   persistProofPhoto.mockResolvedValue({ uri: 'file://documents/delivery-photos/proof.jpg' });
+  acceptProofPhoto.mockResolvedValue();
 });
 function ready(view) { fireEvent(view.UNSAFE_getByType('CameraView'), 'cameraReady'); }
 
@@ -98,4 +105,94 @@ test('a gallery failure still allows proof confirmation', async () => {
   fireEvent.press(view.getByLabelText('Take delivery photo'));
   await waitFor(() => expect(view.getByText('Use Photo')).toBeTruthy());
   expect(MediaLibrary.saveToLibraryAsync).toHaveBeenCalledWith('file://documents/delivery-photos/proof.jpg');
+});
+
+test('retaking replaces the first clock, location and asset with the second exposure', async () => {
+  const orderId = 'b'.repeat(24);
+  const actorId = 'a'.repeat(24);
+  const p = props();
+  p.route.params.deliveryId = orderId;
+  await offlineSyncService.configureAccount(actorId);
+  Location.requestForegroundPermissionsAsync.mockResolvedValue({ status: 'granted' });
+  const start = Date.UTC(2024, 5, 15, 8, 30, 20);
+  const now = jest.spyOn(Date, 'now').mockReturnValue(start);
+  try {
+    const shot = second => ({ width: 800, uri: 'file://original.jpg', exif: {
+      DateTimeOriginal: '2024:06:15 08:30:' + second, OffsetTimeOriginal: '+00:00',
+    } });
+    const fix = (time, lat) => ({ timestamp: time, coords: { latitude: lat, longitude: -11, accuracy: 7 } });
+    mockCapture.mockResolvedValueOnce(shot(20)).mockResolvedValueOnce(shot(22));
+    Location.getCurrentPositionAsync.mockResolvedValueOnce(fix(start, 11)).mockResolvedValueOnce(fix(start + 2000, 12));
+    persistProofPhoto.mockResolvedValueOnce({ uri: 'file://first.jpg' }).mockResolvedValueOnce({ uri: 'file://second.jpg' });
+    const view = render(<CameraScreen {...p} />);
+    ready(view); fireEvent.press(view.getByLabelText('Take delivery photo'));
+    await waitFor(() => expect(view.getByText('Retake')).toBeTruthy());
+    fireEvent.press(view.getByText('Retake'));
+    expect(deletePhotoFile).toHaveBeenCalledWith('file://first.jpg');
+
+    now.mockReturnValue(start + 2000);
+    ready(view); fireEvent.press(view.getByLabelText('Take delivery photo'));
+    await waitFor(() => expect(view.getByText('Use Photo')).toBeTruthy());
+    await act(async () => fireEvent.press(view.getByText('Use Photo')));
+    const asset = p.navigation.navigate.mock.calls[0][0].params.capturedPhoto;
+    expect(mockCapture).toHaveBeenLastCalledWith(expect.objectContaining({ exif: true, base64: false, skipProcessing: true }));
+    expect(Location.getCurrentPositionAsync).toHaveBeenCalledTimes(2);
+    expect(asset.uri).toBe('file://second.jpg');
+    const capturedAt = new Date(start + 2000).toISOString();
+    expect(asset.capture.evidence).toEqual({ cameraBinding: { orderId, actorId, capturedAt }, photoSource: 'camera',
+      photoCapturedAt: capturedAt, location: { lat: 12, lng: -11 }, handsetFix: { version: 1, observedAt: capturedAt, accuracyMetres: 7 } });
+  } finally { now.mockRestore(); }
+});
+
+test('drops a photo after switching account before confirmation', async () => {
+  const p = props();
+  p.route.params.deliveryId = 'b'.repeat(24);
+  await offlineSyncService.configureAccount('a'.repeat(24));
+  Location.requestForegroundPermissionsAsync.mockResolvedValue({ status: 'denied' });
+  const view = render(<CameraScreen {...p} />);
+  ready(view); fireEvent.press(view.getByLabelText('Take delivery photo'));
+  await waitFor(() => expect(view.getByText('Use Photo')).toBeTruthy());
+  await offlineSyncService.configureAccount('c'.repeat(24));
+  fireEvent.press(view.getByText('Use Photo'));
+  expect(p.navigation.navigate).not.toHaveBeenCalled();
+  expect(deletePhotoFile).toHaveBeenCalledWith('file://documents/delivery-photos/proof.jpg');
+});
+
+test('failed acceptance keeps the same photo available and advances only after a successful retry', async () => {
+  const propsForStop = props();
+  propsForStop.route.params.deliveryId = 'b'.repeat(24);
+  await offlineSyncService.configureAccount('a'.repeat(24));
+  acceptProofPhoto.mockRejectedValueOnce(new Error('storage full'));
+  const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  try {
+    const view = render(<CameraScreen {...propsForStop} />);
+    ready(view);
+    fireEvent.press(view.getByLabelText('Take delivery photo'));
+    await waitFor(() => expect(view.getByText('Use Photo')).toBeTruthy());
+    await act(async () => fireEvent.press(view.getByText('Use Photo')));
+    expect(alert).toHaveBeenCalledWith('Photo not saved', expect.any(String));
+    expect(propsForStop.navigation.navigate).not.toHaveBeenCalled();
+    expect(deletePhotoFile).not.toHaveBeenCalledWith('file://documents/delivery-photos/proof.jpg');
+    await act(async () => fireEvent.press(view.getByText('Use Photo')));
+    expect(acceptProofPhoto.mock.calls[1][0]).toBe(acceptProofPhoto.mock.calls[0][0]);
+    expect(propsForStop.navigation.navigate).toHaveBeenCalledTimes(1);
+  } finally { alert.mockRestore(); }
+});
+
+test('leaving the camera while acceptance commits preserves the file without late navigation', async () => {
+  await offlineSyncService.configureAccount('a'.repeat(24));
+  const p = props();
+  p.route.params.deliveryId = 'b'.repeat(24);
+  let finishSave;
+  acceptProofPhoto.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve; }));
+  const view = render(<CameraScreen {...p} />);
+  ready(view);
+  fireEvent.press(view.getByLabelText('Take delivery photo'));
+  await waitFor(() => expect(view.getByText('Use Photo')).toBeTruthy());
+  fireEvent.press(view.getByText('Use Photo'));
+  expect(p.navigation.navigate).not.toHaveBeenCalled();
+  view.unmount();
+  await act(async () => finishSave());
+  expect(p.navigation.navigate).not.toHaveBeenCalled();
+  expect(deletePhotoFile).not.toHaveBeenCalledWith('file://documents/delivery-photos/proof.jpg');
 });

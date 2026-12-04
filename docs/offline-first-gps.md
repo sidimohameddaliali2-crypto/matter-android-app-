@@ -19,8 +19,8 @@ Cheap Android phones were crashing, losing GPS, and dying before the end of a sh
 - Each flush can send the signed-in driver's newest position to `PUT /drivers/:id/location`. The app records that live update separately from the historical trail. Unacknowledged points stay on the phone, including older points that previous builds skipped. GPS and photos saved by an older build without an owner stay local.
 - Sync runs when the app becomes active, every 60 seconds while a run is active, and after a new outbox or photo enqueue. `@react-native-community/netinfo` is not installed; the timer plus backoff is the offline check.
 - `EXPO_PUBLIC_OFFLINE_SQLITE` controls initial migration of the action queue. Development defaults on and release defaults off. Once migrated, the app continues reading SQLite after a flag-off update. Startup also checks for SQLite-only actions left by an earlier build. Migration verifies copied actions before removing the AsyncStorage copy.
-- Start route prefetches `GET /deliveries/driver/today` through `driverService.getTodayDeliveries` into `run_stops`. `loadCachedStops(runId)` reads them back offline.
-- The offline photo pipeline compresses toward 200–400 KB, copies the image into private document storage, verifies the copy, then queues it for its owner. An interrupted upload retries with the same photo ID. The file is eligible for deletion after the server URL is saved. `CameraScreen` continues to use its existing photo flow.
+- Starting a route prefetches `GET /deliveries/driver/today` into `run_stops`. The cache can be read through `loadCachedStops(runId)`. The navigator does not restore its UI from this cache after a cold start.
+- The offline photo pipeline compresses toward 200–400 KB, copies the image into private document storage, verifies the copy, then queues it for its owner. An interrupted upload retries with the same photo ID. The file is eligible for deletion after the server URL is saved. `CameraScreen` uses the camera-proof flow from PR #4, which preserves its selected photo and hands off ownership to the action queue. Photo recovery, replay cleanup, and collection-review updates all use the selected action queue, including after migration to SQLite.
 
 ## Config
 
@@ -37,7 +37,7 @@ Background location needs a dev-client build. Expo Go will not deliver the foreg
 
 1. Build a dev client with the location plugin flags in `app.json` (background location, foreground service, iOS `UIBackgroundModes: location`).
 2. Start a route. Confirm the “Run in progress” notification. Lock the phone for several minutes and confirm new `gps_points` rows still appear.
-3. Turn on airplane mode mid-run. Complete or fail a stop. Confirm the action is still in the queue and the map can read `loadCachedStops`.
+3. Turn on airplane mode mid-run. Complete or fail a stop. Confirm the action is still in the queue. Restart the app and verify the queued action and its accepted photo are still available to the original driver.
 4. Turn the network back on. Check the newest live position, the retained offline trail and the queued delivery actions. Switch accounts and confirm each account sees and sends its own work. Restore the original account and repeat after a process restart.
 5. Leave a route running for a shift. Target under 15–20% battery for 8 hours. If it is higher, capture a profiler trace before changing intervals.
 6. Test the flag-off update on the same device with an action still queued. Verify the original driver can finish it after restarting. Coordinate any driver pilot after integrating with the version 7 staging build.

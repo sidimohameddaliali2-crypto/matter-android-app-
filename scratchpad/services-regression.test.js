@@ -6,6 +6,8 @@ import { deliveryService } from '../src/services/deliveryService';
 import { bagService } from '../src/services/bagService';
 import { driverService } from '../src/services/driverService';
 import { offlineSyncService as sync } from '../src/services/offlineSyncService';
+import { MemoryOfflineRepository } from '../src/offline/memoryRepository';
+import { createOutboxQueueStorage } from '../src/offline/queueStorage';
 import { parseDeliveryResponse, attachDisplayStatus } from '../src/services/deliveryParser';
 import deliveriesReducer, { completeDelivery, returnBag, processSyncQueue, fetchDriverDeliveries, updateDeliveryStatus } from '../src/store/deliveriesSlice';
 import notificationsReducer, { addNotification, markAllRead } from '../src/store/notificationsSlice';
@@ -26,7 +28,10 @@ beforeEach(async () => {
   await sync.configureAccount(null);
   await AsyncStorage.clear();
 });
-afterEach(() => jest.useRealTimers());
+afterEach(async () => {
+  jest.useRealTimers();
+  await sync.adoptStorageAdapter(null);
+});
 
 describe('Delivery parsing and bag helpers', () => {
   test.each([
@@ -38,11 +43,21 @@ describe('Delivery parsing and bag helpers', () => {
   test('handles missing response', () => expect(parseDeliveryResponse(null).deliveries).toEqual([]));
   test.each(['delivery_failed', 'delivery_cancelled', 'rejected'])('keeps %s out of delivered', status => expect(attachDisplayStatus({ status }).displayStatus).toBe('cancelled'));
   test('out_for_delivery remains pending', () => expect(attachDisplayStatus({ status: 'out_for_delivery' }).displayStatus).toBe('pending'));
+  test.each([
+    [{ type: 'Collection' }, 'delivered'],
+    [{ type: 'Task', taskType: 'Bag Collection' }, 'delivered'],
+    [{ type: 'Delivery' }, 'pending'],
+    [{ type: 'Task', taskType: 'Food Pickup' }, 'pending'],
+  ])('maps collected for the matching stop type %j', (stop, status) => {
+    expect(attachDisplayStatus({ ...stop, status: 'collected' }).displayStatus).toBe(status);
+  });
   test('normalizes scan and resource IDs', () => {
     expect(toBagResourceId(' bag_0042 ')).toBe('BAG-0042');
     expect(toBagScanCode('BAG-0042')).toBe('BAG_0042');
     expect(isBagCode('OTHER-42')).toBe(false);
   });
+  test.each([' BAG-0 ', 'bag_000', 'BAG-0000', 'BAG-A0000', 'BAG-ABC', 'BAG-42', 'BAG-' + '1'.repeat(157)])('rejects invalid physical label %s', code => expect(isBagCode(code)).toBe(false));
+  test.each(['BAG_0001', 'BAG-A0090'])('preserves printed label %s', code => expect(isBagCode(code)).toBe(true));
   test('rejects empty bag suffix', () => expect(isBagCode('BAG-')).toBe(false));
   test('UAE midnight boundary uses UTC+4', () => {
     expect(isSameUAEDay('2026-10-12T20:01:00Z', new Date('2026-10-13T05:00:00Z'))).toBe(true);
@@ -279,5 +294,99 @@ describe('Session isolation and durable recovery', () => {
     const next = await sync.addToSyncQueue('a', 'updateStatus', { status: 'pending' });
     expect(next.id).not.toBe(original.id);
     expect((await sync.getSyncQueue()).map(i => i.data.status)).toEqual(['cancelled', 'pending']);
+  });
+});
+
+describe('Bag custody replay', () => {
+  const review = { response: { status: 409, data: { bagExceptions: [{ subjectKey: 'issue', reason: 'Unknown label' }] } } };
+
+  test('stable return evidence survives ambiguous failure and review ends replay', async () => {
+    const evidence = { acquisition: { method: 'qr', scannedAt: '2026-10-13T05:00:00.000Z' }, eventId: 'capture-1' };
+    api.patch.mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(review);
+    await store().dispatch(returnBag({ bagId: 'BAG_0042', notes: '', ...evidence })).unwrap();
+    await sync.processSyncQueue();
+    await sync.processSyncQueue();
+    expect(api.patch.mock.calls).toHaveLength(2);
+    for (const [path, data] of api.patch.mock.calls) {
+      expect(path).toBe('/bags/BAG-0042/return');
+      expect(data).toEqual(expect.objectContaining({ bagId: 'BAG-0042', ...evidence }));
+    }
+    expect((await sync.getSyncQueue())[0]).toEqual(expect.objectContaining({ status: 'synced', bagUnderReview: true }));
+  });
+
+  test.each(['completeDelivery', 'completeDeliveryWithPhoto'])('old %s submissions keep the ID but lose unsupported QR claims', async action => {
+    api.post.mockResolvedValue({ data: { success: true, bagExceptions: review.response.data.bagExceptions } });
+    await sync.addToSyncQueue('a', action, { bagId: 'BAG_0042', photoUrl: 'https://test.invalid/photo.jpg',
+      proof: { bagId: 'BAG_0042', verified: true, type: 'qr_and_photo', deliveryMethod: 'qr_verified', notes: 'Delivery verified with QR code' } });
+    await sync.processSyncQueue();
+    const payload = api.post.mock.calls[0][1];
+    expect(payload.bagId).toBe('BAG_0042');
+    expect(payload.proof).toEqual(expect.objectContaining({ verified: false, deliveryMethod: 'photo_only', type: 'photo_only' }));
+    expect(payload.proof.bagAcquisitions).toBeUndefined();
+    expect((await sync.getSyncQueue())[0].bagUnderReview).toBe(true);
+  });
+
+  test.each(['AsyncStorage', 'SQLite'])('%s: cleanup, reload and refresh retain a disputed photo collection for its owner', async storage => {
+    if (storage === 'SQLite') {
+      await sync.adoptStorageAdapter(createOutboxQueueStorage(new MemoryOfflineRepository()));
+    }
+    const acquisition = { orderId: 'a', bagId: 'BAG_0042', method: 'qr', scannedAt: '2026-10-13T05:02:00.000Z' };
+    const proof = { type: 'bag_collection', bagAcquisitions: [acquisition], scannedBags: ['BAG_0042'], verified: true };
+    const photo = { uri: 'file:///collection.jpg' };
+    const photoUrl = 'https://test.invalid/photo.jpg';
+    const upload = jest.spyOn(deliveryService, 'uploadPhoto').mockResolvedValue(photoUrl);
+    await sync.configureAccount('driver-a');
+    api.post.mockRejectedValue(review);
+    const original = await sync.addToSyncQueue('a', 'completeDeliveryWithPhoto', { photo, bagId: 'BAG_0042', proof });
+    const initial = store();
+    await initial.dispatch(processSyncQueue()).unwrap();
+    const [held] = initial.getState().deliveries.syncQueue;
+    expect(held).toMatchObject({ id: original.id, status: 'needs_review', retryable: false,
+      collectionOpen: true, bagUnderReview: true, reviewReceipt: review.response.data, data: { photo, photoUrl, proof } });
+    expect(await sync.getSyncQueue()).toEqual([held]);
+    await sync.configureAccount('driver-b');
+    expect(await sync.getSyncQueue()).toEqual([]);
+    await expect(sync.checkCollectionReview(held.id)).rejects.toThrow();
+    await sync.configureAccount('driver-a');
+    const restarted = store();
+    api.get.mockResolvedValue({ data: { deliveries: [{ _id: 'a', status: 'assigned', type: 'Collection' }] } });
+    await restarted.dispatch(fetchDriverDeliveries('driver-a')).unwrap();
+    await restarted.dispatch(processSyncQueue()).unwrap();
+    expect(restarted.getState().deliveries.syncQueue).toEqual([held]);
+    expect(restarted.getState().deliveries.deliveries[0].displayStatus).toBe('pending');
+    expect(api.post).toHaveBeenCalledTimes(1);
+    expect(upload).toHaveBeenCalledTimes(1);
+    upload.mockRestore();
+    expect(api.post.mock.calls[0][1].proof.bagAcquisitions).toEqual([acquisition]);
+    const correction = await sync.addToSyncQueue('a', original.action, { photoUrl, proof: { ...proof, scannedBags: ['BAG_0043'] } });
+    expect(correction.id).not.toBe(held.id);
+    api.get.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ data: { delivery: { _id: 'other', status: 'collected' } } })
+      .mockResolvedValueOnce({ data: { delivery: { _id: 'a', status: 'collected', type: 'Delivery' } } })
+      .mockResolvedValueOnce({ data: { delivery: { _id: 'a', status: 'assigned', type: 'Collection' } } })
+      .mockResolvedValueOnce({ data: { delivery: { _id: 'a', status: 'collected', type: 'Collection' } } });
+    await expect(sync.checkCollectionReview(held.id)).rejects.toThrow('offline');
+    await expect(sync.checkCollectionReview(held.id)).rejects.toThrow('verify');
+    await expect(sync.checkCollectionReview(held.id)).rejects.toThrow('verify');
+    expect(await sync.checkCollectionReview(held.id)).toBeNull();
+    expect(await sync.getSyncQueue()).toEqual([held, correction]);
+    expect(await sync.checkCollectionReview(held.id)).toMatchObject({ ...held, status: 'collection_closed', collectionOpen: false, confirmedCollectionStatus: 'collected' });
+    api.post.mockResolvedValue({ data: { success: true } });
+    await restarted.dispatch(processSyncQueue()).unwrap();
+    expect(await sync.getSyncQueue()).toEqual([expect.objectContaining({ id: held.id, status: 'collection_closed', data: held.data, reviewReceipt: held.reviewReceipt })]);
+    expect(api.post).toHaveBeenCalledTimes(2);
+  });
+
+  test('rescues a persisted open collection from the former synced format without inventing its receipt', async () => {
+    const entry = { id: 'old', deliveryId: 'a', action: 'completeDelivery', status: 'synced', bagUnderReview: true, collectionOpen: true, data: { photoUrl: 'https://test.invalid/old.jpg' } };
+    await AsyncStorage.setItem(sync.SYNC_QUEUE_KEY, JSON.stringify([entry]));
+    await store().dispatch(processSyncQueue()).unwrap();
+    expect(await sync.getSyncQueue()).toEqual([{ ...entry, status: 'needs_review', retryable: false }]);
+    expect(api.post).not.toHaveBeenCalled();
+  });
+
+  test.each([[false, 'accept'], [true, 'accept_transfer']])('accepts handover with original custody version', async (transfer, action) => {
+    api.post.mockResolvedValue({ data: { success: true } });
+    await bagService.acceptHandover({ _id: 'row', bagId: 'BAG-0042', custodyVersion: 4, pendingHandover: { transfer } });
+    expect(api.post).toHaveBeenCalledWith('/bag-operations/movements', expect.objectContaining({ bagId: 'BAG-0042', action, eventId: 'accept:row:4', expectedVersion: 4 }));
   });
 });
