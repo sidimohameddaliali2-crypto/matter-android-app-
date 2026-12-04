@@ -30,12 +30,14 @@ class NativeRecoveryAssertions(unittest.TestCase):
         self.saved = '2026-12-04T09:00:02.000Z'
         self.reconnected = '2026-12-04T09:02:00.000Z'
         self.state = {'deliveries': [{'_id': 'collection-a', 'status': 'completed', 'completedAt': self.attempt,
-                        'collectionDetails': {'noBagsAvailable': True, 'collectedAt': None, 'attemptedAt': self.attempt,
+                        'collectionDetails': {'noBagsAvailable': True, 'collectedPhotoUrl': '/uploads/door.jpg', 'collectedAt': None, 'attemptedAt': self.attempt,
                             'completionReceipt': {'eventId': 'collection:test-event', 'actor': 'driver-a',
                               'noBagsAvailable': True, 'occurredAt': self.attempt, 'receivedAt': '2026-12-04T09:02:01.000Z'}},
+                        'proof': {'photoSource': 'camera'},
                         'timeline': [{'operationId': 'collection:test-event', 'newValues': {'noBagsAvailable': True}}]}],
-                      'bags': copy.deepcopy(self.bags), 'reviews': [], 'photoReceipts': [], 'uploadedObjects': 0,
-                      'requests': [{'method': 'POST', 'path': '/api/deliveries/collection-a/collect'}]}
+                      'bags': copy.deepcopy(self.bags), 'reviews': [], 'photoReceipts': [{'orderId': 'collection-a', 'actor': 'driver-a',
+                          'url': '/uploads/door.jpg', 'clientId': 'photo-1'}], 'uploadedObjects': 1,
+                      'requests': [{'method': 'POST', 'path': '/api/deliveries/collection-a/collect/v3'}]}
 
     def check(self):
         return native.assert_receipt(self.state, self.info, self.bags, self.attempt, self.saved, self.reconnected)
@@ -60,7 +62,7 @@ class NativeRecoveryAssertions(unittest.TestCase):
             self.check()
 
     def test_receipt_must_match_exact_native_sqlite_event_and_clock(self):
-        pending = {'eventId': 'collection:test-event', 'occurredAt': self.attempt}
+        pending = {'eventId': 'collection:test-event', 'occurredAt': self.attempt, 'photoId': 'photo-1'}
         native.assert_receipt(self.state, self.info, self.bags, self.attempt, self.saved, self.reconnected, pending)
         pending['eventId'] = 'collection:another-event'
         with self.assertRaisesRegex(AssertionError, 'exact event ID/time'):
@@ -80,6 +82,12 @@ class NativeRecoveryAssertions(unittest.TestCase):
         self.state['deliveries'][0]['collectionDetails']['collectedAt'] = self.attempt
         with self.assertRaisesRegex(AssertionError, 'pickup'):
             self.check()
+
+    def test_missing_or_foreign_door_photo_fails(self):
+        for receipts in ([], [{**self.state['photoReceipts'][0], 'orderId': 'other-stop'}]):
+            with self.subTest(receipts=receipts), self.assertRaisesRegex(AssertionError, 'door photo|Door photo'):
+                self.state['photoReceipts'] = receipts
+                self.check()
 
     def test_changed_custody_fails(self):
         self.state['bags'][0]['custodyVersion'] = 2
@@ -194,11 +202,11 @@ class NativeHarnessGuards(unittest.TestCase):
             journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
             journey.report['steps'].append({'name': 'paired_multi_bag', 'status': 'running'})
             frames = [app('Take delivery photo'), prompt('another.app'), prompt(message='Different settings'),
-                      prompt(), prompt(), prompt(), prompt(), app('Use Photo'), app('Enter QR Code Manually')]
+                      prompt(), prompt(), prompt(), prompt(), app('Use Photo'), app('Stop details')]
             with patch.object(journey, 'read_tree', side_effect=frames), patch.object(journey, 'tap_node') as tap, \
                  patch.object(journey, 'adb', side_effect=['1', 'mCurrentFocus=null', '1', focus, 'true']) as adb, \
                  patch.object(native.time, 'sleep'):
-                journey.capture_paired_photo()
+                journey.capture_paired_photo('Take delivery photo')
                 self.assertEqual([native.labels(c.args[0]) for c in tap.call_args_list],
                                  [['Take delivery photo'], ['Turn on'], ['Use Photo']])
                 adb.assert_called_with('shell', 'cmd', 'location', 'is-location-enabled', '--user', '0')

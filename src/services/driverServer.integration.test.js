@@ -211,15 +211,31 @@ integration('Android action queue against real Express routes and disposable Mon
     expect((await sync.getSyncQueue())[0].status).toBe('synced');
   }, 30000);
 
-  test('explicit no-bag result records the checked stop without a photo or custody mutation', async () => {
-    await makeStore().dispatch(completeDelivery({ deliveryId: info.collection.id, stopType: 'Collection', noBagsAvailable: true,
-      expectedScheduledTime: info.collection.scheduledTime, proof: { type: 'bag_collection', timestamp: info.occurredAt }, background: true })).unwrap();
+  test('a camera-backed no-bag action keeps the original upload and event across offline restart and replay', async () => {
+    const capture = collection(undefined, true);
+    const { scannedBags, bagAcquisitions, ...proof } = capture.proof;
+    offline = true;
+    const saved = await makeStore().dispatch(completeDelivery({ ...capture, proof, noBagsAvailable: true })).unwrap();
+    await sync.configureAccount(null);
+    await sync.configureAccount(info.driverA.id);
+    expect((await sync.getSyncQueue())[0]).toMatchObject({ id: saved.queueItem.id, data: { photo: capture.photo, proof } });
+    const path = `/api/deliveries/${info.collection.id}/collect/v3`;
+    offline = false;
+    await fixture('fault', { method: 'POST', path, kind: 'drop-response' });
+    await sync.processSyncQueue();
+    expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'failed', retryable: true });
     await sync.processSyncQueue();
     const state = await fixture('state');
-    expect(stateRow(state)).toMatchObject({ status: 'completed', collectionDetails: { noBagsAvailable: true, collectedAt: null } });
+    const visit = stateRow(state);
+    expect(visit).toMatchObject({ status: 'completed', customerId: 'fixture-customer-0007',
+      collectionDetails: { noBagsAvailable: true, collectedAt: null, reportedQuantity: 0,
+        completionReceipt: { eventId: saved.queueItem.operationId, occurredAt: info.occurredAt } },
+      proof: { photoSource: 'camera', photoCapturedAt: info.occurredAt } });
+    expect(visit.collectionDetails.collectedPhotoUrl).toBe(visit.proof.photoUrl);
+    expect(visit.timeline.filter(entry => entry.operationId === saved.queueItem.operationId)).toHaveLength(1);
     expect(state.bags[0].custodyVersion).toBe(1);
     expect(state.bags[0].history).toEqual([]);
-    expect(state.uploadedObjects).toBe(0);
+    expect(state.uploadedObjects).toBe(1);
     expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'synced', confirmedStatus: 'completed' });
   }, 30000);
 

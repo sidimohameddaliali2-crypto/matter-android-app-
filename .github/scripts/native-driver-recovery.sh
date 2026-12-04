@@ -64,15 +64,13 @@ native_stage=create_and_discover_avd
 source "$mobile_root/.github/scripts/native-avd.sh"
 prepare_native_avd "$system_image" "$results"
 native_stage=boot_emulator
-qa_back_camera=none
-if [[ ${PAIRED_COLLECTIONS_BROWSER:-0} == 1 ]]; then qa_back_camera=virtualscene; fi
 # The API36 Google16KiB image killed both Gboard and a foreground QA process
 # during first boot at2048MiB. Use4096MiB consistently for this software gate;
 # retain diagnostics rather than treating emulator RAM as a fleet acceptance.
 cat /proc/meminfo > "$results/host-meminfo-before-boot.txt"
 printf '%s\n' '{"emulatorMemoryMiB":4096,"cores":2,"scope":"hosted API36 fixture, not a physical-phone RAM threshold"}' > "$results/emulator-resources.json"
 emulator -avd matter-native-recovery -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
-  -gpu swiftshader_indirect -memory 4096 -cores 2 -camera-back "$qa_back_camera" -camera-front none > "$results/emulator.log" 2>&1 &
+  -gpu swiftshader_indirect -memory 4096 -cores 2 -camera-back virtualscene -camera-front none > "$results/emulator.log" 2>&1 &
 emulator_pid=$!
 timeout 180 adb wait-for-device
 for attempt in {1..90}; do

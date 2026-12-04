@@ -189,9 +189,6 @@ export const completeDelivery = createAsyncThunk(
     const session = offlineSyncService.getSessionGeneration();
     try {
       if (noBagsAvailable === true && stopType !== 'Collection') throw new Error('No-bag reports are only available for Collection stops.');
-      if (noBagsAvailable === true && (bagId || proof?.scannedBags?.length || proof?.bagAcquisitions?.length)) {
-        throw new Error('A no-bag report cannot include collected bag labels. Keep the original scan for review.');
-      }
       if (reportedQuantity != null && (!Number.isInteger(reportedQuantity) || reportedQuantity < 0 || reportedQuantity > 100 ||
           (noBagsAvailable === true ? reportedQuantity !== 0 : reportedQuantity === 0))) throw new Error('Invalid pickup quantity.');
       const payload = { status: 'delivered', proof,

@@ -154,6 +154,7 @@ export function acceptProofPhoto(photo) {
     if (!sameSession(actorId, session)) throw new Error('Driver changed before saving the photo.');
     await AsyncStorage.setItem(keyFor(actorId, orderId), JSON.stringify({
       version: 1, actorId, orderId, fileName, evidence,
+      ...(photo.capture.purpose === 'collection-door' && {purpose:'collection-door', expectedScheduledTime:photo.capture.expectedScheduledTime}),
       clientId: identityFor(photo, fileName), ...(Number.isFinite(photo.bytes) && { bytes: photo.bytes }),
     }));
     if (removePrevious) await deletePhotoFile(replacedUri);
@@ -175,7 +176,8 @@ export function restoreProofPhoto(actorId, orderId) {
       return null;
     }
     return { uri, clientId: identityFor(record, record.fileName), ...(Number.isFinite(record.bytes) && { bytes: record.bytes }),
-      capture: { actorId, orderId, session, evidence: record.evidence } };
+      capture: { actorId, orderId, session, evidence: record.evidence,
+        ...(record.purpose === 'collection-door' && {purpose:record.purpose, expectedScheduledTime:record.expectedScheduledTime}) } };
   });
 }
 
