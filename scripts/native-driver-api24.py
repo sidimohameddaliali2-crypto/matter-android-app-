@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -37,6 +38,25 @@ API24_STEPS = (
 )
 
 
+def parse_api24_auxv_page_size(raw):
+    require(isinstance(raw, bytes) and 0 < len(raw) <= 65536,
+            'The API 24 kernel auxiliary vector is missing or invalid.')
+    candidates = []
+    for entry_format in ('<II', '<QQ'):
+        entry_size = struct.calcsize(entry_format)
+        if len(raw) % entry_size:
+            continue
+        entries = list(struct.iter_unpack(entry_format, raw))
+        terminator = next((index for index, entry in enumerate(entries) if entry[0] == 0), None)
+        if terminator is None or any(entry != (0, 0) for entry in entries[terminator:]):
+            continue
+        pages = [value for kind, value in entries[:terminator] if kind == 6]
+        if len(pages) == 1 and 1024 <= pages[0] <= 1048576 and pages[0] & (pages[0] - 1) == 0:
+            candidates.append(pages[0])
+    require(len(candidates) == 1, 'The kernel auxiliary vector has no unambiguous AT_PAGESZ value.')
+    return candidates[0]
+
+
 def validate_api24_device(adb, environment=None):
     environment = os.environ if environment is None else environment
     require(environment.get('ANDROID_SERIAL') == SERIAL, 'Only the dedicated disposable emulator may be used.')
@@ -45,10 +65,11 @@ def validate_api24_device(adb, environment=None):
     require(adb('shell', 'getprop', 'ro.product.cpu.abi') == 'x86_64', 'The API 24 smoke requires the x86_64 image.')
     require(adb('shell', 'id', '-u') == '0', 'A rooted disposable image is needed for the app network fence.')
     require(adb('shell', 'am', 'get-current-user') == '0', 'Only the fresh emulator owner profile is allowed.')
-    page_size = int(adb('shell', 'getconf', 'PAGE_SIZE'))
+    page_size = parse_api24_auxv_page_size(adb('exec-out', 'cat', '/proc/self/auxv', binary=True))
     require(page_size == 4096, 'The API 24 companion must report its actual 4 KiB page size.')
     return {'androidApi': 24, 'androidPageSizeBytes': page_size,
             'androidAbi': 'x86_64', 'native16KiBValidation': False,
+            'androidPageSizeSource': '/proc/self/auxv:AT_PAGESZ',
             'androidImageFingerprint': adb('shell', 'getprop', 'ro.build.fingerprint')}
 
 
@@ -75,6 +96,8 @@ def validate_finished_report(report, source_sha, backend_sha):
     require(report.get('androidApi') == 24 and report.get('androidPageSizeBytes') == 4096
             and report.get('androidAbi') == 'x86_64' and report.get('native16KiBValidation') is False,
             'The receipt is not the separate API 24 / 4 KiB smoke.')
+    require(report.get('androidPageSizeSource') == '/proc/self/auxv:AT_PAGESZ',
+            'The API 24 page size must come from the device kernel auxiliary vector.')
     steps = report.get('steps', [])
     require([step.get('name') for step in steps] == [name for name, _ in API24_STEPS]
             and all(step.get('status') == 'passed' for step in steps),

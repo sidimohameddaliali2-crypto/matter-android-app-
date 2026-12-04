@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import struct
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -18,6 +19,10 @@ api24 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(api24)
 
 
+def auxiliary_vector(page_size=4096, entry_format='<QQ'):
+    return b''.join(struct.pack(entry_format, *entry) for entry in ((16, 123), (6, page_size), (11, 0), (0, 0)))
+
+
 class Api24DeviceGuards(unittest.TestCase):
     def setUp(self):
         self.values = {
@@ -26,17 +31,40 @@ class Api24DeviceGuards(unittest.TestCase):
             ('shell', 'getprop', 'ro.product.cpu.abi'): 'x86_64',
             ('shell', 'id', '-u'): '0',
             ('shell', 'am', 'get-current-user'): '0',
-            ('shell', 'getconf', 'PAGE_SIZE'): '4096',
+            ('exec-out', 'cat', '/proc/self/auxv'): auxiliary_vector(),
             ('shell', 'getprop', 'ro.build.fingerprint'): 'synthetic-api24-image',
         }
-        self.adb = Mock(side_effect=lambda *args: self.values[args])
+        self.adb = Mock(side_effect=lambda *args, **kwargs: self.values[args])
         self.environment = {'ANDROID_SERIAL': api24.SERIAL}
 
     def test_only_exact_disposable_api24_device_passes(self):
         report = api24.validate_api24_device(self.adb, self.environment)
         self.assertEqual(report, {'androidApi': 24, 'androidPageSizeBytes': 4096,
             'androidAbi': 'x86_64', 'native16KiBValidation': False,
+            'androidPageSizeSource': '/proc/self/auxv:AT_PAGESZ',
             'androidImageFingerprint': 'synthetic-api24-image'})
+        self.adb.assert_any_call('exec-out', 'cat', '/proc/self/auxv', binary=True)
+        self.assertFalse(any('getconf' in call.args for call in self.adb.call_args_list))
+
+    def test_kernel_auxiliary_vector_decodes_both_android_reader_word_widths(self):
+        for entry_format in ('<II', '<QQ'):
+            for size in (4096, 16384, 65536):
+                with self.subTest(entry_format=entry_format, size=size):
+                    self.assertEqual(api24.parse_api24_auxv_page_size(auxiliary_vector(size, entry_format)), size)
+
+    def test_missing_duplicate_truncated_or_invalid_kernel_page_size_is_rejected(self):
+        cases = [b'', b'4096', auxiliary_vector()[:-1], auxiliary_vector()[:-16],
+                 auxiliary_vector(0), auxiliary_vector(4097), auxiliary_vector(1 << 30),
+                 struct.pack('<QQQQ', 0, 0, 6, 4096),
+                 struct.pack('<QQQQQQ', 6, 4096, 6, 4096, 0, 0),
+                 struct.pack('<QQQQ', 11, 4096, 0, 0),
+                 struct.pack('>QQQQ', 6, 4096, 0, 0)]
+        for raw in cases:
+            with self.subTest(raw=raw), self.assertRaises(AssertionError):
+                api24.parse_api24_auxv_page_size(raw)
+
+    def test_binary_reader_matches_the_real_linux_kernel_page_size(self):
+        self.assertEqual(api24.parse_api24_auxv_page_size(Path('/proc/self/auxv').read_bytes()), os.sysconf('SC_PAGE_SIZE'))
 
     def test_wrong_serial_fails_before_device_access(self):
         for serial in ('', 'physical-device', 'emulator-5556'):
@@ -51,7 +79,7 @@ class Api24DeviceGuards(unittest.TestCase):
             (('shell', 'getprop', 'ro.product.cpu.abi'), 'arm64-v8a', 'x86_64'),
             (('shell', 'id', '-u'), '2000', 'rooted'),
             (('shell', 'am', 'get-current-user'), '10', 'owner profile'),
-            (('shell', 'getconf', 'PAGE_SIZE'), '16384', '4 KiB'),
+            (('exec-out', 'cat', '/proc/self/auxv'), auxiliary_vector(16384), '4 KiB'),
         ]
         for key, value, message in replacements:
             with self.subTest(key=key), patch.dict(self.values, {key: value}), \
@@ -88,6 +116,7 @@ class Api24JourneyGuards(unittest.TestCase):
     def receipt(self):
         return {'sourceSha': 'a' * 40, 'backendSha': 'b' * 40, 'status': 'passed', 'skipped': 0,
                 'androidApi': 24, 'androidPageSizeBytes': 4096, 'androidAbi': 'x86_64',
+                'androidPageSizeSource': '/proc/self/auxv:AT_PAGESZ',
                 'native16KiBValidation': False, 'steps': [{'name': name, 'status': 'passed'}
                     for name, _ in api24.API24_STEPS], 'receipt': {'timelineCount': 1},
                 'processRestarts': [{'before': str(i), 'after': str(i + 1)} for i in range(3)]}
@@ -137,6 +166,7 @@ class Api24JourneyGuards(unittest.TestCase):
         changes = [
             {'sourceSha': 'c' * 40}, {'backendSha': 'c' * 40}, {'status': 'running'}, {'skipped': 1},
             {'androidApi': 36}, {'androidPageSizeBytes': 16384}, {'androidAbi': 'arm64-v8a'},
+            {'androidPageSizeSource': 'assumed'},
             {'native16KiBValidation': True}, {'steps': report['steps'][:-1]},
             {'steps': list(reversed(report['steps']))}, {'steps': [report['steps'][0]] * 10},
             {'receipt': {'timelineCount': 2}}, {'processRestarts': [{}, {}]},

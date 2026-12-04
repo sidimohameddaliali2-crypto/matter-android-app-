@@ -57,7 +57,18 @@ jobs:
           packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0'
       - run: npm ci --no-audit --no-fund
       - name: Generate the actual Android project
-        run: npx --no-install expo prebuild --platform android --no-install
+        run: |
+          npx --no-install expo prebuild --platform android --no-install
+          node <<'NODE'
+          const fs = require('node:fs');
+          const assert = require('node:assert/strict');
+          const properties = fs.readFileSync('android/gradle.properties', 'utf8');
+          assert.match(properties, /^android.enableMinifyInReleaseBuilds=true$/m);
+          assert.doesNotMatch(properties, /^android.enableR8.fullMode=false$/m);
+          const rules = fs.readFileSync('android/app/proguard-rules.pro', 'utf8');
+          const reviewed = require('./app.json').expo.plugins.find(item => Array.isArray(item) && item[0] === 'expo-build-properties')[1].android.extraProguardRules;
+          assert.ok(rules.includes(reviewed), 'The generated release must retain the reviewed reflection constructors.');
+          NODE
       - name: Restore Gradle build dependencies
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
@@ -106,6 +117,20 @@ jobs:
             --dependencies android/app/build/reports/matter/release-runtime-dependencies.json \
             --apk "${apks[0]}" \
             --json-output android/app/build/reports/matter/release-http-verification.json
+      - name: Verify optimized WorkManager reflection constructors
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/test-android-room-constructor.py
+          apks=(android/app/build/outputs/apk/release/*.apk)
+          [[ ${#apks[@]} == 1 && -f "${apks[0]}" ]]
+          for report in mapping configuration; do
+            test -s "android/app/build/outputs/mapping/release/$report.txt"
+            cp "android/app/build/outputs/mapping/release/$report.txt" "android/app/build/reports/matter/r8-$report.txt"
+          done
+          python3 -B scripts/check-android-room-constructor.py \
+            --apk "${apks[0]}" \
+            --json-output android/app/build/reports/matter/release-room-constructor-verification.json
       - name: Retain actual release dependency evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -134,14 +159,14 @@ jobs:
     with:
       artifact-name: matter-qa-apk-${{ github.sha }}
       source-sha: ${{ github.sha }}
-      backend-ref: 2a1c5d706a939244a73721a28c52d54694493987
+      backend-ref: 6a7faa2ce8a9ff3eb53bed0eea143f93bd49c290
   native-api24:
     needs: android-apk
     uses: ./.github/workflows/native-driver-api24.yml
     with:
       artifact-name: matter-qa-apk-${{ github.sha }}
       source-sha: ${{ github.sha }}
-      backend-ref: 2a1c5d706a939244a73721a28c52d54694493987
+      backend-ref: 6a7faa2ce8a9ff3eb53bed0eea143f93bd49c290
   native-upgrade:
     # One-time SDK58 migration gate. Future upgrade PRs require a newly
     # reviewed retained baseline instead of depending on an expired artifact.
@@ -154,4 +179,4 @@ jobs:
     with:
       artifact-name: matter-qa-apk-${{ github.sha }}
       source-sha: ${{ github.sha }}
-      backend-ref: 2a1c5d706a939244a73721a28c52d54694493987
+      backend-ref: 6a7faa2ce8a9ff3eb53bed0eea143f93bd49c290
