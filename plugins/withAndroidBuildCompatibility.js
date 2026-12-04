@@ -38,6 +38,22 @@ function patchWrapperProperties(source) {
   return updated.join('\n');
 }
 
+function patchDevMenuBuildGradle(source) {
+  const original = `project.afterEvaluate {
+  packageDebugAssets.dependsOn copyAssets
+  packageReleaseWithDevMenuAssets.dependsOn copyAssets
+}`;
+  const replacement = `// Matter Expo 52: AGP registers variant tasks lazily. Preserve both asset dependencies.
+tasks.matching { it.name in ['packageDebugAssets', 'packageReleaseWithDevMenuAssets'] }.configureEach {
+  dependsOn tasks.named('copyAssets')
+}`;
+  if (source.includes(replacement)) return source;
+  if (source.split(original).length !== 2) {
+    throw new Error('Expo dev-menu asset tasks changed. Review the Expo 52 build compatibility patch.');
+  }
+  return source.replace(original, replacement);
+}
+
 module.exports = config => {
   if (config.sdkVersion && !config.sdkVersion.startsWith('52.')) {
     throw new Error('Remove the Expo 52 Android build compatibility plugin when upgrading Expo, then verify the new native toolchain.');
@@ -52,11 +68,22 @@ module.exports = config => {
     const source = await fs.readFile(file, 'utf8');
     const updated = patchWrapperProperties(source);
     if (source !== updated) await fs.writeFile(file, updated);
+    // Expo 52 dev-menu eagerly reads variant tasks in afterEvaluate. AGP 8.10
+    // creates them later, so retain the exact dependencies through lazy task
+    // configuration. Fail on a package upgrade rather than patch unknown code.
+    const manifest = require.resolve('expo-dev-menu/package.json', { paths: [mod.modRequest.projectRoot] });
+    const devMenu = JSON.parse(await fs.readFile(manifest, 'utf8'));
+    if (devMenu.version !== '6.0.25') throw new Error('Expo dev-menu version changed. Review the Expo 52 build compatibility patch.');
+    const devMenuGradle = path.join(path.dirname(manifest), 'android/build.gradle');
+    const devMenuSource = await fs.readFile(devMenuGradle, 'utf8');
+    const devMenuUpdated = patchDevMenuBuildGradle(devMenuSource);
+    if (devMenuSource !== devMenuUpdated) await fs.writeFile(devMenuGradle, devMenuUpdated);
     return mod;
   }]);
 };
 module.exports.patchProjectBuildGradle = patchProjectBuildGradle;
 module.exports.patchWrapperProperties = patchWrapperProperties;
+module.exports.patchDevMenuBuildGradle = patchDevMenuBuildGradle;
 module.exports.AGP_VERSION = AGP_VERSION;
 module.exports.GRADLE_VERSION = GRADLE_VERSION;
 

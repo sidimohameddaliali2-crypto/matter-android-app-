@@ -61,6 +61,15 @@ test('previous-day snapshot is visibly stale without discarding the server carry
   expect(restored.worklistStatus.warning).toContain("confirm today's work");
 });
 
+test('an unavailable canonical worklist uses its saved carry-over jobs instead of a narrower date fallback', async () => {
+  await saveWorklist('driver-a', 'profile', [{ _id: 'carry', status: 'assigned', type: 'Collection' }], {});
+  api.get.mockRejectedValueOnce(error(503)).mockResolvedValue({ data: { deliveries: [] } });
+  const result = await store().dispatch(fetchDriverDeliveries('profile')).unwrap();
+  expect(api.get).toHaveBeenCalledTimes(1);
+  expect(result.deliveries[0]._id).toBe('carry');
+  expect(result.worklistStatus.source).toBe('cache');
+});
+
 test('server permission denial clears a previously restored cache view', async () => {
   await saveWorklist('driver-a', 'profile', [{ _id: 'private-stop' }], {});
   api.get.mockRejectedValue(error(403));

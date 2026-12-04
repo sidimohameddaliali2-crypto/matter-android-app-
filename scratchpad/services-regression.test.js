@@ -181,7 +181,7 @@ describe('API services and offline operations', () => {
   });
   test('today endpoint falls back with correct UAE date range after 14:00', async () => {
     jest.useFakeTimers().setSystemTime(new Date('2026-10-13T10:01:00Z'));
-    api.get.mockRejectedValueOnce(new Error('missing route')).mockResolvedValue({ data: { deliveries: [] } });
+    api.get.mockRejectedValueOnce(httpError(404)).mockResolvedValue({ data: { deliveries: [] } });
     await driverService.getTodayDeliveries('driver');
     expect(api.get).toHaveBeenLastCalledWith('/deliveries', { params: { driverId: 'driver', dateFrom: '2026-10-12T20:00:00.000Z', dateTo: '2026-10-14T19:59:59.999Z', limit: 5000 } });
   });

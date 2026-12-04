@@ -159,11 +159,19 @@ test('live GPS uses the captured account credentials for the HTTP request', asyn
   const put = jest.spyOn(api, 'put').mockResolvedValue({});
   try {
     await defaultPutLocation(driverA, point('fix-a', new Date(now).toISOString()));
-    expect(put).toHaveBeenCalledWith('/drivers/driver-7/location', { latitude: 25.1, longitude: 55.2, timestamp: new Date(now).toISOString() },
+    expect(put).toHaveBeenCalledWith('/drivers/driver-7/location', { latitude: 25.1, longitude: 55.2, recordedAt: new Date(now).toISOString(), timestamp: new Date(now).toISOString() },
       {headers:{Authorization:'Bearer ' + driverA.token}});
   } finally {
     put.mockRestore();
   }
+});
+
+test('a delayed live request sends the original fix clock instead of the retry clock', async () => {
+  const original = '2026-06-01T05:01:00.000Z';
+  const put = jest.spyOn(api, 'put').mockResolvedValue({data: {success: true, accepted: false}});
+  jest.spyOn(Date, 'now').mockReturnValue(now + GPS_RETENTION_MS);
+  await defaultPutLocation(driverA, point('offline-fix', original));
+  expect(put).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({timestamp: original, recordedAt: original}), expect.any(Object));
 });
 
 test('history uploads are bounded and only individually acknowledged old points are pruned', async () => {

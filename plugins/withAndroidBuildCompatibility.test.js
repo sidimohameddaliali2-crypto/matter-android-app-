@@ -1,4 +1,4 @@
-const { patchProjectBuildGradle, patchWrapperProperties } = require('./withAndroidBuildCompatibility');
+const { patchProjectBuildGradle, patchWrapperProperties, patchDevMenuBuildGradle } = require('./withAndroidBuildCompatibility');
 
 test('pins API 36 compatible AGP without changing other build dependencies', () => {
   const source = `buildscript {
@@ -30,4 +30,20 @@ test('fails clearly instead of silently downgrading an independently upgraded to
   expect(() => patchProjectBuildGradle("classpath('com.android.tools.build:gradle:9.0.0')")).toThrow('already 9.0.0');
   expect(() => patchWrapperProperties('distributionUrl=https\\://services.gradle.org/distributions/gradle-9.0.0-bin.zip')).toThrow('upgraded');
   expect(() => patchProjectBuildGradle('changed template')).toThrow('declaration changed');
+});
+
+test('keeps both dev-menu asset dependencies without eagerly reading AGP variant tasks', () => {
+  const source = `task copyAssets(type: Copy) { into 'src/debug/assets' }
+project.afterEvaluate {
+  packageDebugAssets.dependsOn copyAssets
+  packageReleaseWithDevMenuAssets.dependsOn copyAssets
+}
+dependencies { implementation 'com.facebook.react:react-android' }`;
+  const patched = patchDevMenuBuildGradle(source);
+  expect(patched).toContain("tasks.matching { it.name in ['packageDebugAssets', 'packageReleaseWithDevMenuAssets'] }.configureEach");
+  expect(patched).toContain("dependsOn tasks.named('copyAssets')");
+  expect(patched).not.toContain('project.afterEvaluate');
+  expect(patched).toContain("dependencies { implementation 'com.facebook.react:react-android' }");
+  expect(patchDevMenuBuildGradle(patched)).toBe(patched);
+  expect(() => patchDevMenuBuildGradle('new upstream implementation')).toThrow('asset tasks changed');
 });

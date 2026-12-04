@@ -240,6 +240,8 @@ export async function defaultPutLocation(session: DriverSession, point: GpsPoint
   await api.put(`/drivers/${session.driverId}/location`, {
     latitude: point.lat,
     longitude: point.lng,
+    recordedAt: point.recordedAt,
+    // Older servers read timestamp; both values are the same original fix.
     timestamp: point.recordedAt,
   }, { headers: { Authorization: `Bearer ${session.token}` } });
 }

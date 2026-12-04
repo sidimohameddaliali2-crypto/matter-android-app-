@@ -1,4 +1,5 @@
 import { AppState } from 'react-native';
+import NetInfo from '@react-native-community/netinfo';
 import logger from '../utils/logger';
 import { OFFLINE_SQLITE } from '../config/featureFlags';
 import { offlineSyncService } from '../services/offlineSyncService';
@@ -7,7 +8,7 @@ import { getRepository } from './db';
 import { createOutboxQueueStorage } from './queueStorage';
 import { hasMigratedActionQueue } from './migrateAsyncQueue';
 import { setPhotoEnqueuedHook } from './photoPipeline';
-import { flush, scheduleFlush } from './syncEngine';
+import { flush, scheduleFlush, getGpsSyncStatus } from './syncEngine';
 import { createActionSyncScheduler } from '../services/actionSyncScheduler';
 import { store } from '../store';
 
@@ -38,9 +39,18 @@ export function installOfflineFirst(): void {
   AppState.addEventListener('change', state => {
     if (state === 'active') void safeFlush();
   });
+  let reachable = false;
+  NetInfo.addEventListener(state => {
+    const online = state.isConnected !== false && state.isInternetReachable !== false;
+    if (online && !reachable && AppState.currentState === 'active') void safeFlush();
+    reachable = online;
+  });
   setInterval(() => {
-    void isRunActive()
-      .then(active => { if (active) return safeFlush(); return undefined; })
+    if (!reachable || AppState.currentState !== 'active') return;
+    // Ending a run must not strand more than one bounded GPS batch. Drain its
+    // saved history while foregrounded, respecting the sender's own backoff.
+    void Promise.all([isRunActive(), getGpsSyncStatus()])
+      .then(([active, status]) => { if (active || status.pendingPoints > 0) return safeFlush(); return undefined; })
       .catch(error => logger.warn('Run check failed:', (error as { message?: string })?.message || error));
   }, FLUSH_INTERVAL_MS);
   void restoreOfflineState();

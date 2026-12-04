@@ -1,55 +1,89 @@
-# Offline-first GPS
+# Driver offline reliability
 
-Cheap Android phones were crashing, losing GPS, and dying before the end of a shift. The app stayed on Expo. No Rust.
+Engineering checkpoint: 4 December 2026, Asia/Dubai. These changes prepare a testable release. They do not establish real-phone battery life or authorize a driver rollout.
 
-## What was wrong
+## What the driver can do offline
 
-- The offline queue was one JSON array in AsyncStorage. Every status change rewrote the whole array, and a large queue sat in memory.
-- Route tracking used a foreground `watchPositionAsync` at 4 seconds / 15 meters and stopped when the navigator blurred. The trail was not stored, so a locked phone or a dead process lost the run.
-- Completion photos were resized to 1200px at JPEG 0.75, which is still large on a low-RAM camera pipeline.
-- Sentry was initialized with a DSN in source and `tracesSampleRate: 1.0`, so every session sent performance traces.
-- There was no local copy of today's stops, so airplane mode mid-run had nothing to show once Redux was empty.
+After a successful login and worklist download, the original driver can reopen the app with no connection, see the cached worklist and its age, take proof, scan bags and save actions locally. A new login, new server assignments, an uncached map route and server confirmation still require a connection. Unfinished collections from earlier days retain their original scheduled time.
 
-## What changed
+A locally saved action is not a server-confirmed delivery. Pending, waiting for login, held for review and confirmed outcomes remain distinct. Reconnecting or foregrounding the app starts the original account's queue; the driver does not have to repeatedly open Deliveries. A 401 keeps the action for that driver's next successful login. A 403 or bag conflict remains visible for correction or review. No account may submit another account's proof or queue.
 
-- `src/offline/db.ts` opens `matter-offline.db` with `expo-sqlite` (WAL, `user_version` migrations). Tables: `gps_points`, `outbox`, `run_stops`, `photos`, plus `app_meta` for the active run id and sync backoff. Tests use `MemoryOfflineRepository`.
-- Background location is registered from `App.js`. Starting a route binds the run to the signed-in account and driver. A run becomes active after native tracking starts. Restart restores a matching run, and logout or switching drivers stops it. The route screen also lets the driver stop recording after a restart, including when no stops are loaded. The task writes eligible fixes directly to SQLite and filters out fixes worse than 100 m or stationary fixes under 10 m and 60 s.
-- The navigator's own watch is map-only now: 5 seconds / 25 meters, and only while that screen is focused and the phase is driving.
-- `src/offline/syncEngine.ts` is single-flight. It sends outbox rows in batches of 20, sequentially, with exponential backoff and jitter (base 5 seconds, cap 15 minutes). HTTP 408, 429, and 5xx retry. Other 4xx are marked `failed`, matching `isRetryableError`. A response with no status stops the batch so an offline radio is not hammered.
-- Each flush can send the signed-in driver's newest position to `PUT /drivers/:id/location`. The app records that live update separately from the historical trail. Unacknowledged points stay on the phone, including older points that previous builds skipped. GPS and photos saved by an older build without an owner stay local.
-- Live-position and standalone photo sync run when the app becomes active, every 60 seconds while a run is active, and after an enqueue. Existing delivery and bag actions replay when the driver opens or refreshes Deliveries. `@react-native-community/netinfo` is not installed; the timer plus backoff is the offline check.
-- `EXPO_PUBLIC_OFFLINE_SQLITE` controls initial migration of the action queue. Development defaults on and release defaults off. Once migrated, the app continues reading SQLite after a flag-off update. Startup also checks for SQLite-only actions left by an earlier build. Migration verifies copied actions before removing the AsyncStorage copy.
-- The offline photo pipeline compresses toward 200–400 KB, copies the image into private document storage, verifies the copy, then queues it for its owner. An interrupted upload retries with the same photo ID. The file is eligible for deletion after the server URL is saved. `CameraScreen` uses the camera-proof flow from PR #4, which preserves its selected photo and hands off ownership to the action queue. Photo recovery, replay cleanup, and collection-review updates all use the selected action queue, including after migration to SQLite.
+## Storage and replay
 
-## Config
+- `worklistCache` keeps driver/date-scoped worklists and server acknowledgement receipts. A stale request cannot undo a newer acknowledgement, even after confirmed queue rows are removed.
+- `offlineSyncService` writes each action before starting a network request. Stable operation IDs survive restart. Actions for one resource retain their order; a stalled resource cannot be overtaken by a later status for the same stop.
+- `actionSyncScheduler` listens for network and foreground changes, uses one sender and bounded retries, observes Retry-After, and pauses action timers while the app is backgrounded. Android can suspend background execution, so immediate background sync is not promised.
+- `EXPO_PUBLIC_OFFLINE_SQLITE=1` selects SQLite for initial action migration. Release default remains the legacy adapter when unset. A device that has migrated continues using SQLite after a flag-off update. Migration verifies the copy before removing the legacy data. Both adapters are regression-tested.
+- SQLite uses WAL and versioned migrations. Status updates write only changed rows. Pending action and GPS queries use owner/status indexes. The disk verification script exercises actual SQLite close/reopen, migration, partial acknowledgement and account isolation.
+- Original actions, photos and GPS with no known owner remain local for reconciliation. They are never automatically attributed to the next person who logs in.
 
+## Photos
+
+The actual Camera screen uses bounded JPEG compression, with at most three passes and a 400 KiB output cap. It copies the accepted photo into private persistent storage and verifies the copy before accepting it. Capture time, actor/order binding and original GPS observation remain attached to that photo. The server upload uses its stable client ID and assigned order ID; a lost response returns the same object URL on retry. Reusing the identity with changed bytes, order or content type fails visibly.
+
+The app no longer saves every capture and retake to the public gallery. Cleanup removes only eligible acknowledged/orphaned files; it does not discard pending proof. Cache targets are 150 MiB and 300 files. At less than 20 MiB of free storage, new capture is refused with a clear message while existing work is retained. These limits are protections, not measurements of peak native camera RAM. Declared camera provenance is not device attestation.
+
+## GPS and navigation
+
+A run is bound to its signed-in owner and driver. Native tracking is restored only for a matching active run and is stopped on logout/account switch. The task filters poor/stationary fixes and stores original observation times. The map watcher runs only while the navigator is focused and driving.
+
+Two server contracts serve different purposes:
+
+| Endpoint | Meaning |
+| --- | --- |
+| `PUT /drivers/:id/location` | Current phone position, with its original observed time. An older point cannot replace a newer live position. Server receipt time remains separate. |
+| `POST /drivers/:id/locations` | Retained route history. Body is `{points:[{clientId,runId,latitude,longitude,accuracy,recordedAt,speed?,heading?}]}` with at most 100 points. Only returned `data.acknowledgedClientIds` become acknowledged locally. History ingestion never refreshes the live marker. |
+
+A flush uploads at most three history batches. Missing/older server support backs off and retains the points. Only acknowledged GPS older than seven days is pruned. Backlog, storage pressure and recording failure have visible status. Pending history is not silently deleted to enforce an arbitrary disk quota.
+
+Directions are cached for the exact owner, run, Dubai service date and ordered stop/pin/window set, bounded to 2 MiB and 24 hours. A changed stop or route clears old guidance immediately. Unknown connectivity uses one request and bounded backoff; explicit offline connectivity makes no new directions requests. An uncached leg shows a useful unavailable state. Route geometry is prepared once per polyline instead of recalculating trigonometry on every GPS update.
+
+## Matching server changes
+
+The paired admin/backend branch is required for the complete contract:
+
+- True `Collection` records use `POST /deliveries/:id/collect`. Older queued `/complete` requests delegate to the same guarded collection transition. Collection status, proof, bag movements, receipts and reporting share one transaction.
+- Meal status updates use `PATCH /deliveries/:id/status`.
+- Bag collection means driver custody. Warehouse receipt and any refund remain separate actions.
+- Unknown or conflicting bag evidence creates an immutable movement review. A bag-only collection remains open and returns HTTP 409 with `bagExceptions` and `collectionOpen:true`. Food completion can return HTTP 200 with a separate bag exception. Standalone returns preserve a review receipt instead of pretending the stock moved.
+- Staff see movement exceptions in Bag Operations, including unknown labels. Review notes/assignment/state are version-fenced and cannot alter custody or original evidence. An explicit corrected scan creates a new review operation while retaining the previous attempt.
+- `POST /upload/delivery-photo` accepts stable `clientId` and `orderId`, uses one object key, verifies stored bytes and can repair a missing object from the original pending file.
+
+The old admin PR 259 overlaps some contracts but conflicts with newer accepted custody rules. This work ports the needed behavior onto current main rather than merging its older policy wholesale.
+
+## Reproducible tests without a local emulator
+
+```sh
+npm ci --legacy-peer-deps --no-audit --no-fund
+npm run typecheck
+EXPO_PUBLIC_API_URL=http://127.0.0.1:4011/api node --require ./scripts/test-deny-network.cjs node_modules/jest/bin/jest.js --ci --runInBand --no-watchman
+node scripts/verify-offline-sqlite.cjs --benchmark
 ```
-EXPO_PUBLIC_SENTRY_DSN=
-EXPO_PUBLIC_OFFLINE_SQLITE=
-```
 
-See `.env.example`. An empty Sentry DSN disables Sentry. When a DSN is set, crash reporting stays on and `tracesSampleRate` is `0.1`. The DSN is not in source.
+Jest exercises real screen/service logic with native camera/location/storage adapters replaced where necessary. It cannot prove native behavior. The SQLite script uses Node 22 or newer and a real temporary database file, not the memory repository.
 
-Background location needs a dev-client build. Expo Go will not deliver the foreground service or “allow all the time” permission.
+GitHub Actions also generates the native Android project and compiles a standalone APK. Its separate package is `com.matterapp.online.qa` and its name is Matter QA. `MATTER_TEST_BUILD=1` requires an explicit test API URL and rejects the live Matter host. The default CI URL is a loopback synthetic fixture, so the artifact is not a production release or an immediately usable cloud-device connection. Configure an authorized isolated staging endpoint before a remote phone trial. No production signing or publishing occurs in this workflow.
 
-## How to test on a low-end Android
+## Controlled performance evidence
 
-1. Build a dev client with the location plugin flags in `app.json` (background location, foreground service, iOS `UIBackgroundModes: location`).
-2. Start a route. Confirm the “Run in progress” notification. Lock the phone for several minutes and confirm new `gps_points` rows still appear.
-3. Turn on airplane mode mid-run. Complete or fail a stop. Confirm the action is still in the queue. Restart the app and verify the queued action and its accepted photo are still available to the original driver.
-4. Turn the network back on. Check the newest live position, the retained offline trail and the queued delivery actions. Switch accounts and confirm each account sees and sends its own work. Restore the original account and repeat after a process restart.
-5. Leave a route running for a shift. Target under 15–20% battery for 8 hours. If it is higher, capture a profiler trace before changing intervals.
-6. Test the flag-off update on the same device with an action still queued. Verify the original driver can finish it after restarting. Coordinate any driver pilot after integrating with the version 7 staging build.
+| Workload | Before | Candidate | What this establishes |
+| --- | --- | --- | --- |
+| 120 GPS updates over ten simulated minutes after a route request failure | 61 directions requests | At most 6; zero when explicitly offline | Fewer redundant network requests. |
+| Same route fixture, 120 GPS projections | 18,000 trigonometric calls | 75, identical projected distance | Less repeated geometry work. |
+| 500 pending actions in SQLite, 40 status updates | 40,000 changed SQLite rows | 40 | Less database write amplification. |
+| Saving 20 bag returns locally | Previously waited on each network attempt | 44 ms in one container run, no HTTP wait | Driver acknowledgement is independent of network latency. |
 
-## Server changes needed
+These are controlled software measurements. They do not establish 100-times overall speed, battery percentage, native frame rate or performance on a particular phone. Retain a comparable release/device/workload baseline before making those claims.
 
-Do not call these until they exist. The app only uses the current endpoints.
+## Device and operational acceptance
 
-- `POST /drivers/:id/locations` accepting `[{ clientId, lat, lng, accuracy, recordedAt }]`, with a max batch size. The phone would then upload the trail instead of only the newest point.
-- Treat `clientId` or an `Idempotency-Key` header as a dedupe key on `PUT /drivers/:id/location`, `POST /deliveries/:id/complete`, `PUT /deliveries/:id/status`, and `PATCH /bags/:id/return`. Retries must not double-complete a stop.
-- Accept `clientId` on `POST /upload/delivery-photo` and return the same URL when the same id is uploaded again.
-- A sync cursor or `409` body that names the stored `clientId` would let the phone mark a row synced without guessing.
+Use a low-memory Android and an Android version representative of the fleet, through a browser-accessible real-device service or a staff test phone. A cloud machine can handle native build/test work without installing an emulator on Jacob's laptop.
 
-## Rust
+1. Log in and download a synthetic worklist, then disable connectivity. Capture a photo and scan real test labels. Kill and reopen the app; confirm the original evidence and worklist survive.
+2. Reconnect, including a connection lost just after server commit. Confirm one collection/custody event and one photo URL, with original capture time and a separate server receipt time.
+3. Repeat with expired login, a different account, reassignment, unknown/duplicate labels and corrected scans. Confirm unresolved collections stay open and staff can review the evidence.
+4. Lock the screen and test Battery Saver/Doze, process death, phone reboot, permission denial/revocation and End Run with pending GPS. Force-stop is distinct from ordinary process death; Android may require explicit reopening before scheduled work resumes.
+5. Measure startup, capture-to-preview, save latency, map frame rate, heap after repeated camera cycles, disk growth, GPS backlog and battery over a representative route. Compare the same device, route, brightness/network and release configuration. Check thermal behavior and low-storage recovery.
+6. Install an update with a pending action and test SQLite flag-off recovery. Keep an app/server fallback that preserves pending evidence; never tell drivers to clear app data or uninstall to resolve a queue problem.
 
-Rust is not needed for this. SQLite, a coarser location task, and smaller photos remove the memory and battery pressure we can see from the JS. Consider an optional native module later only if a profiler shows one hot function that a JS change cannot fix.
+For Matter, maintain MC-013 in the existing Change Register. A prepared APK or passing test is not READY FOR TRIAL without a named owner, date, scope, prerequisites and approval. The independently documented obsolete production collection timer also remains a separate deployment/host-operation gate; app code changes do not retire it.
