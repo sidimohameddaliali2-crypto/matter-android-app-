@@ -57,7 +57,9 @@ jobs:
           packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0'
       - run: npm ci --no-audit --no-fund
       - name: Generate the actual Android project
-        run: npx --no-install expo prebuild --platform android --no-install
+        run: |
+          npx --no-install expo prebuild --platform android --no-install
+          grep -Fx -- '-keep class androidx.work.impl.WorkDatabase_Impl { public <init>(); }' android/app/proguard-rules.pro
       - name: Restore Gradle build dependencies
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
@@ -68,13 +70,17 @@ jobs:
         working-directory: android
         # QA supports arm64 phones and the hosted x86_64 emulator. Production keeps all ABIs.
         run: ./gradlew :app:writeMatterReleaseDependencies :app:assembleRelease --no-daemon --max-workers=2 --build-cache -PreactNativeArchitectures=arm64-v8a,x86_64
-      - name: Retain Android floor and QA signing evidence
+      - name: Verify WorkManager startup constructor, Android floor and QA signing
         shell: bash
         run: |
           set -euo pipefail
           apks=(android/app/build/outputs/apk/release/*.apk)
           [[ ${#apks[@]} == 1 && -f "${apks[0]}" ]]
           mkdir -p android/app/build/reports/matter
+          # Room 2.5 reflectively constructs this implementation when WorkManager starts.
+          apkanalyzer dex code --class androidx.work.impl.WorkDatabase_Impl "${apks[0]}" |
+            grep -E '^[[:space:]]*\.method[[:space:]]+public[[:space:]]+constructor[[:space:]]+<init>\(\)V[[:space:]]*$' \
+              > android/app/build/reports/matter/work-database-constructor.txt
           "$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "${apks[0]}" > android/app/build/reports/matter/apk-badging.txt
           python3 - <<'PY'
           from pathlib import Path

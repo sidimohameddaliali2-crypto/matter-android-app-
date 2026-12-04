@@ -83,7 +83,8 @@
             "minSdkVersion": 24,
             "compileSdkVersion": 37,
             "targetSdkVersion": 36,
-            "buildToolsVersion": "37.0.0"
+            "buildToolsVersion": "37.0.0",
+            "extraProguardRules": "-keep class androidx.work.impl.WorkDatabase_Impl { public <init>(); }"
           }
         }
       ],
