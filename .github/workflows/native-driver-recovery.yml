@@ -66,9 +66,25 @@ jobs:
       - name: Install isolated backend dependencies
         working-directory: backend/server
         run: npm ci --no-audit --no-fund
+      - name: Compile the paired Collections client against the disposable backend
+        working-directory: backend/client
+        env:
+          CI: 'false'
+          GENERATE_SOURCEMAP: 'false'
+          REACT_APP_API_URL: http://127.0.0.1:4011/api
+          REACT_APP_SOCKET_URL: http://127.0.0.1:4011
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Prepare the same browser driver as the admin evidence checks
+        run: |
+          npm install --prefix "$RUNNER_TEMP/collections-browser" --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.62.1
+          echo "PLAYWRIGHT_MODULE=$RUNNER_TEMP/collections-browser/node_modules/playwright-core" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_CHROMIUM_EXECUTABLE=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - name: Run actual APK offline recovery journey
         shell: bash
         env:
+          PAIRED_COLLECTIONS_BROWSER: '1'
           NATIVE_BACKEND_DIR: ${{ github.workspace }}/backend
           NATIVE_ARTIFACT_DIR: ${{ github.workspace }}/qa-apk
         run: bash mobile/.github/scripts/native-driver-recovery.sh

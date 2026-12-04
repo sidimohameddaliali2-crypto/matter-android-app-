@@ -153,7 +153,8 @@ class NativeHarnessGuards(unittest.TestCase):
             journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
             for method in methods:
                 setattr(journey, method, lambda: None)
-            journey.run()
+            with patch.dict(os.environ, PAIRED_COLLECTIONS_BROWSER='0'):
+                journey.run()
             report = json.loads((Path(directory) / 'journey.json').read_text())
             self.assertEqual(report['status'], 'passed')
             self.assertEqual(report['skipped'], 0)
@@ -161,6 +162,24 @@ class NativeHarnessGuards(unittest.TestCase):
             self.assertTrue(all(step['status'] == 'passed' for step in report['steps']))
             self.assertEqual(report['steps'][10]['name'], 'denied_camera_manual_entry_offline')
             self.assertEqual(report['steps'][-1]['name'], 'manual_acknowledgement_survives_restart')
+
+    def test_paired_mode_requires_multi_bag_after_all_existing_recovery_steps(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, PAIRED_COLLECTIONS_BROWSER='1'):
+            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            with patch.object(journey, 'step') as step:
+                journey.run()
+            names = [call.args[0] for call in step.call_args_list]
+            self.assertEqual(len(names), 16)
+            self.assertEqual(names[-2:], ['manual_acknowledgement_survives_restart', 'paired_multi_bag'])
+
+    def test_incorrect_paired_pickup_stops_before_permission_change_or_ready_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            journey.info = {'successPickup': {'id': 'a' * 24, 'customerName': 'Paired Multi Bag', 'bagIds': ['BAG-00821']}}
+            with patch.object(journey, 'adb') as adb, self.assertRaisesRegex(AssertionError, 'exact synthetic'):
+                journey.paired_multi_bag()
+            adb.assert_not_called()
+            self.assertFalse((Path(directory) / 'phone-multibag-ready.json').exists())
 
     def test_early_setup_failure_retains_stage_and_exit_without_dumping_environment(self):
         with tempfile.TemporaryDirectory() as directory:

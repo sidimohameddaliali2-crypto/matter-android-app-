@@ -13,6 +13,7 @@ import { completeDelivery, updateDeliveryStatus } from '../store/deliveriesSlice
 import { attachDisplayStatus, isBagCollectionStop } from '../services/deliveryParser';
 import { foregroundPosition } from '../services/cameraProof';
 import { releaseProofPhoto, restoreProofPhoto } from '../services/photoStorage';
+import useCollectionCapture, { addCollectionLabel, collectionQuantities } from '../hooks/useCollectionCapture';
 import { isBagCode, hasBagExceptions } from '../utils/bagId';
 import logger from '../utils/logger';
 import { colors } from '../theme/matterTheme';
@@ -113,6 +114,11 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   const session = offlineSyncService.getSessionGeneration();
   const photoScope = actorId && deliveryId ? JSON.stringify([actorId, deliveryId, session]) : null;
   const syncQueue = useSelector(state => state.deliveries.syncQueue);
+  const rosterRow = useSelector(state => state.deliveries.deliveries.find(row => (row._id || row.id) === deliveryId));
+  const rosterStatus = useSelector(state => state.deliveries.worklistStatus);
+  const listedScope = useRef(null);
+  if (rosterRow && photoScope) listedScope.current = photoScope;
+  const assignmentRemoved = !!photoScope && listedScope.current === photoScope && !rosterRow && rosterStatus?.source === 'server' && !rosterStatus.stale;
   const currentOrder = useRef(deliveryId);
   currentOrder.current = deliveryId;
   const selectedCameraPhoto = useRef(null);
@@ -146,6 +152,13 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   const reviewPhoto = review?.data?.photo;
   const heldPhoto = review?.data?.photoUrl || reviewPhoto;
   const usesReviewPhoto = Boolean(heldPhoto && (!cameraPhoto || (cameraPhoto.uri && cameraPhoto.uri === (reviewPhoto?.uri || reviewPhoto))));
+  useEffect(() => {
+    if (!rosterRow || rosterRow.type !== 'Collection') return;
+    setDelivery(previous => {
+      if (previous?._id !== deliveryId || Date.parse(previous.updatedAt) > Date.parse(rosterRow.updatedAt)) return previous;
+      return attachDisplayStatus({ ...previous, ...rosterRow });
+    });
+  }, [rosterRow, deliveryId]);
   const displayedDelivery = (delivery?._id || delivery?.id) === deliveryId ? delivery : initialDelivery;
   const deliveryPhoto = (usesReviewPhoto && heldPhoto) || cameraPhoto || savedDeliveryPhoto(displayedDelivery);
   const checkingPhoto = photoScope !== null && recovery?.scope !== photoScope;
@@ -249,7 +262,9 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
           // same right now, but using the updater's `currentDelivery` here
           // would silently reintroduce cross-delivery staleness the moment
           // this effect's closure runs after a rapid deliveryId change.
-          setDelivery(attachDisplayStatus(mergeWithFallback(response, initialDelivery || {})));
+          const refreshed = attachDisplayStatus(mergeWithFallback(response, initialDelivery || {}));
+          setDelivery(previous => previous?._id === deliveryId && previous.type === 'Collection' &&
+            Date.parse(previous.updatedAt) > Date.parse(refreshed.updatedAt) ? previous : refreshed);
         }
       } catch (error) {
         logger.error('Failed to load delivery details:', error);
@@ -292,13 +307,26 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   }, [deliveryId, initialDelivery, navigation, session]);
 
   const isCollectionStop = isBagCollectionStop(displayedDelivery);
+  const assignedPickup = displayedDelivery?.type === 'Collection';
+  const captureDraft = useCollectionCapture({ enabled: assignedPickup, owner: actorId, orderId: deliveryId,
+    session, scheduledTime: displayedDelivery?.scheduledTime });
+  const draft = captureDraft.draft;
+  const scannerMode = assignedPickup ? 'assigned_collection' : isCollectionStop ? 'collection' : 'delivery';
+  const changeDraft = update => captureDraft.change(update).catch(error => {
+    if (currentOrder.current === deliveryId && session === offlineSyncService.getSessionGeneration()) {
+      Alert.alert('Pickup draft', error.message);
+    }
+  });
+  const receiptDetails = latestSubmission?.serverReceipt?.data?.delivery?.collectionDetails ||
+    displayedDelivery?.collectionDetails;
+
 
   // Handle photo returned from camera
   useEffect(() => {
     if (route.params?.capturedPhoto && !checkingPhoto) {
       const { capturedPhoto, photoSource } = route.params;
       navigation.setParams({ capturedPhoto: undefined, photoSource: undefined });
-      if (pendingCompletion || (capturedPhoto.capture && !belongsToCurrentSession(capturedPhoto.capture, deliveryId))) {
+      if (pendingCompletion || (assignedPickup && assignmentRemoved) || (capturedPhoto.capture && !belongsToCurrentSession(capturedPhoto.capture, deliveryId))) {
         return;
       }
       selectedCameraPhoto.current = capturedPhoto;
@@ -308,11 +336,11 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
       if (photoSource === 'complete-delivery' || photoSource === 'start-delivery' || photoSource === 'take-photo') {
         navigation.navigate('QRScanner', {
           deliveryId,
-          mode: isCollectionStop ? 'collection' : 'delivery'
+          mode: scannerMode
         });
       }
     }
-  }, [deliveryId, navigation, route.params?.capturedPhoto, checkingPhoto, pendingCompletion]);
+  }, [deliveryId, navigation, route.params?.capturedPhoto, checkingPhoto, pendingCompletion, scannerMode, assignedPickup, assignmentRemoved]);
 
   const customer = delivery?.customer || {};
   const customerName = customer.name || delivery?.customerName || 'Customer';
@@ -490,17 +518,19 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
 
     navigation.navigate('QRScanner', {
       deliveryId,
-      mode: isCollectionStop ? 'collection' : 'delivery'
+      mode: scannerMode
     });
   };
 
-  const submitDeliveryCompletion = async (bagId, acquisition) => {
-    if (submitting || pendingSubmission.current) return;
+  const submitDeliveryCompletion = async (bagId, acquisition, pickup) => {
+    if (submitting || pendingSubmission.current || (assignedPickup && assignmentRemoved)) return;
     const session = offlineSyncService.getSessionGeneration();
     const submission = {};
     pendingSubmission.current = submission;
     setSubmitting(true);
     try {
+      const quantities = pickup ? collectionQuantities(pickup) : null;
+      if (pickup && (!deliveryPhoto || !captureDraft.ready || captureDraft.error)) throw new Error('Check that the pickup draft and photo are saved before submitting.');
       const capture = cameraPhoto?.capture;
       if (capture && !belongsToCurrentSession(capture, deliveryId)) throw new Error('Retake the photo for this delivery.');
       const now = new Date().toISOString();
@@ -513,8 +543,11 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
       const { location: shutterLocation, handsetFix, cameraBinding, photoSource, photoCapturedAt } = camera;
       const validFix = shutterLocation && handsetFix && handsetFix.observedAt <= now;
       const location = validFix ? shutterLocation : await legacyLocation();
-      const cameraRead = !!bagId && acquisition?.method === 'qr';
+      const labels = pickup?.labels;
+      const cameraRead = pickup ? labels.length > 0 && labels.every(item => item.method === 'qr') && !quantities.incompleteIdentification
+        : !!bagId && acquisition?.method === 'qr';
       let notes = cameraRead ? 'Bag label read by camera' : bagId ? 'Bag ID submitted without camera verification' : 'Driver completed delivery without a bag ID';
+      if (pickup) notes = quantities.incompleteIdentification ? 'Pickup with incomplete label identification' : 'Pickup labels recorded at the assigned stop';
       if (cameraBinding && !validFix) {
         notes += '. Photo time is from the camera. GPS was unavailable at capture.';
         if (location) notes += ' The location was recorded at delivery completion.';
@@ -524,10 +557,10 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
         type: isCollectionStop ? 'bag_collection' : cameraRead ? 'qr_and_photo' : 'photo_only',
         verified: cameraRead,
         bagId: bagId || null,
-        ...(isCollectionStop && bagId && { scannedBags: [bagId] }),
+        ...(pickup ? { scannedBags: labels.map(item => item.bagId), bagAcquisitions: labels } : isCollectionStop && bagId && { scannedBags: [bagId] }),
         ...(bagId && acquisition && { bagAcquisitions: [{ orderId: deliveryId, bagId, ...acquisition }] }),
         deliveryMethod: cameraRead ? 'qr_verified' : 'photo_only',
-        qrSkipped: !bagId,
+        qrSkipped: pickup ? !labels.length : !bagId,
         notes,
         ...(cameraBinding && { cameraBinding, photoSource, photoCapturedAt }),
         ...(validFix && { location, handsetFix }),
@@ -541,15 +574,17 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
       assertCurrent();
       const photoAsset = cameraPhoto?.uri ? { uri: cameraPhoto.uri, clientId: cameraPhoto.clientId, orderId: deliveryId }
         : (usesReviewPhoto && reviewPhoto) || deliveryPhoto;
-      const photoUrl = typeof deliveryPhoto === 'string' && /^https?:\/\//i.test(deliveryPhoto) ? deliveryPhoto : null;
+      const photoUrl = typeof deliveryPhoto === 'string' && /^(https?:\/\/|\/uploads\/)/i.test(deliveryPhoto) ? deliveryPhoto : null;
       const proofData = { ...proof, images: photoUrl ? [photoUrl] : [], photoUrl };
       assertCurrent();
       const photo = !photoUrl && photoAsset ? (typeof photoAsset === 'string' ? { uri: photoAsset } : photoAsset) : undefined;
       // The queue owns the JPEG and the original observation before any upload.
       // Saving succeeds locally; "synced" is shown only after server acceptance.
       const result = await dispatch(completeDelivery({ deliveryId, proof: proofData, photo, photoUrl, bagId, location,
-        stopType: displayedDelivery?.type, expectedScheduledTime: displayedDelivery?.scheduledTime, background: true,
+        stopType: displayedDelivery?.type, expectedScheduledTime: pickup?.expectedScheduledTime || displayedDelivery?.scheduledTime,
+        ...(pickup && { ...quantities, operationId: pickup.operationId }), background: true,
       })).unwrap();
+      if (pickup) await captureDraft.submitted(pickup.operationId).catch(() => logger.warn('Pickup saved in queue; draft cleanup pending'));
       if (capture) await releaseProofPhoto(cameraPhoto, { keepFile: !!(result?.queued || result?.collectionOpen) })
         .catch(() => logger.warn('Could not release uploaded photo draft'));
       assertCurrent();
@@ -599,7 +634,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   };
 
   const handleReportNoBags = () => {
-    if (displayedDelivery?.type !== 'Collection' || submitting || pendingSubmission.current || pendingCompletion || checkingPhoto) return;
+    if (displayedDelivery?.type !== 'Collection' || assignmentRemoved || !captureDraft.ready || captureDraft.error || submitting || pendingSubmission.current || pendingCompletion || checkingPhoto) return;
     const expectedSession = offlineSyncService.getSessionGeneration();
     Alert.alert('No bags available?', 'Confirm that you checked this collection location and no bags were available to collect.', [
       { text: 'Cancel', style: 'cancel' },
@@ -609,7 +644,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
         pendingSubmission.current = submission;
         setSubmitting(true);
         try {
-          const result = await dispatch(completeDelivery({ deliveryId, stopType: 'Collection', noBagsAvailable: true,
+          const result = await dispatch(completeDelivery({ deliveryId, stopType: 'Collection', noBagsAvailable: true, reportedQuantity: 0, incompleteIdentification: false,
             expectedScheduledTime: displayedDelivery.scheduledTime, background: true,
             proof: { type: 'bag_collection', timestamp: new Date().toISOString(), notes: 'Driver checked the collection location and reported no bags available.' },
           })).unwrap();
@@ -651,11 +686,16 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
       return;
     }
 
-    if (!pendingCompletion && awaitingRemotePhoto) return;
+    if (!pendingCompletion && (awaitingRemotePhoto || (assignedPickup && !captureDraft.ready))) return;
     consumedScannerResult.current = resultKey;
     navigation.setParams({ scannedBagId: undefined, acquisition: undefined, qrSkipped: undefined });
-    if (pendingCompletion || delivery?.displayStatus === 'delivered') return;
+    if (pendingCompletion || (assignedPickup && assignmentRemoved) || delivery?.displayStatus === 'delivered') return;
 
+    if (assignedPickup && deliveryPhoto && (skip || isBagCode(scannedBagId))) {
+      const acquisition = route.params?.acquisition;
+      changeDraft(value => skip ? { ...value, unreadable: true } : addCollectionLabel(value, deliveryId, scannedBagId, acquisition));
+      return;
+    }
     if ((skip && !isCollectionStop) || isBagCode(scannedBagId)) {
       if (!deliveryPhoto) {
         navigation.navigate('Camera', { deliveryId, source: 'complete-delivery' });
@@ -666,13 +706,13 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
     }
 
     Alert.alert('Invalid Bag', 'Please scan a valid bag QR code starting with BAG_');
-  }, [navigation, route.params?.scannedBagId, route.params?.qrSkipped, checkingPhoto, photoScope, recovery?.failed, pendingCompletion, awaitingRemotePhoto]);
+  }, [navigation, route.params?.scannedBagId, route.params?.qrSkipped, checkingPhoto, photoScope, recovery?.failed, pendingCompletion, awaitingRemotePhoto, assignedPickup, assignmentRemoved, captureDraft.ready]);
 
   const getNextStep = () => {
     if (delivery?.displayStatus === 'delivered') {
       return {
         title: isCollectionStop ? 'Collection closed' : 'Delivery Complete',
-        description: isCollectionStop ? delivery?.collectionDetails?.noBagsAvailable ? 'No bags were available at this stop' : 'This collection stop has been completed' : 'This delivery has been completed',
+        description: isCollectionStop ? receiptDetails?.noBagsAvailable ? 'No bags were available at this stop' : receiptDetails?.partialReturn ? 'Partial pickup recorded' : 'This collection stop has been completed' : 'This delivery has been completed',
         buttonText: isCollectionStop ? 'Collection closed' : 'Delivered',
         onPress: null,
         icon: 'checkmark-circle',
@@ -683,17 +723,17 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
 
     return {
       title: 'Complete Delivery',
-      description: checkingPhoto ? 'Checking for a saved photo'
+      description: assignedPickup && assignmentRemoved ? 'This pickup is no longer on your worklist.' : checkingPhoto ? 'Checking for a saved photo'
         : photoScope && recovery?.failed ? 'Could not read the saved photo on this device'
         : review ? 'This collection is still open. Your original photo and scan are saved.'
-        : deliveryPhoto
+        : assignedPickup && deliveryPhoto ? 'Add a label to this pickup' : deliveryPhoto
         ? 'Continue to QR scan and submit delivery proof'
         : 'Take photo first, then QR scanner opens automatically',
-      buttonText: photoScope && recovery?.failed ? 'Retry photo recovery' : review ? 'Scan corrected bag label' : 'Complete Delivery',
+      buttonText: photoScope && recovery?.failed ? 'Retry photo recovery' : review ? 'Scan corrected bag label' : draft ? 'Scan another label' : 'Complete Delivery',
       onPress: handleCompleteDeliveryFlow,
       icon: deliveryPhoto ? 'qr-code' : 'camera',
       color: colors.lime,
-      disabled: checkingPhoto
+      disabled: (assignedPickup && (assignmentRemoved || !captureDraft.ready)) || checkingPhoto
     };
   };
 
@@ -821,7 +861,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
           </Text>
         </View>
         <Text className="text-2xl font-black text-matterText text-center">
-          {blocked ? 'Needs attention' : noBagsDone ? (offline ? 'No-bag report saved' : 'No bags available') : failedDone ? (offline ? 'Report saved' : 'Reported failed') : isCollectionStop ? (offline ? 'Collection pending sync' : 'Collection recorded') : offline ? 'Delivery saved' : 'Delivered'}
+          {blocked ? 'Needs attention' : noBagsDone ? (offline ? 'No-bag report saved' : 'No bags available') : failedDone ? (offline ? 'Report saved' : 'Reported failed') : isCollectionStop ? (offline ? 'Collection pending sync' : receiptDetails?.partialReturn ? 'Partial pickup recorded' : 'Collection recorded') : offline ? 'Delivery saved' : 'Delivered'}
         </Text>
         <Text className="text-sm text-matterMuted text-center mt-2">
           {customerName} · {blocked ? 'saved evidence needs correction' : offline ? 'proof saved on this device' : noBagsDone ? 'checked location, no pickup' : failedDone ? 'ops notified, stop moved to Failed' : 'proof submitted'}
@@ -829,6 +869,11 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
         <Text className="text-xs font-bold mt-2" style={{ color: offline ? colors.blue : colors.lime }}>
           {blocked ? latestSubmission.error : waitingAuth ? "Sign in again to send this saved action." : offline ? "Saved on this phone. Waiting for server confirmation." : noBagsDone ? 'Server confirmed the no-bag report. No pickup was recorded.' : doneMode === 'delivered-review' ? 'Food delivery saved. Bag submitted for review.' : 'Synced to ops'}
         </Text>
+        {assignedPickup && (
+          <Text className="text-sm text-matterMuted mt-2">
+            Reported bags: {latestSubmission?.data?.reportedQuantity ?? receiptDetails?.reportedQuantity ?? (noBagsDone ? 0 : 'Not recorded')}
+          </Text>
+        )}
         <TouchableOpacity
           className="rounded-full px-10 py-4 mt-7 bg-matterBlue"
           onPress={backToDeliveries}
@@ -891,7 +936,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
             <View className="flex-row justify-between gap-3">
               <Text className="text-sm text-matterMuted">Window</Text>
               <Text className="text-sm font-semibold text-matterText">
-                {[deliveryWindow.date, deliveryWindow.time].filter(Boolean).join(' · ') || 'Schedule pending'}
+                {assignedPickup ? [deliveryWindow.date, 'Time not confirmed'].filter(Boolean).join(' · ') : [deliveryWindow.date, deliveryWindow.time].filter(Boolean).join(' · ') || 'Schedule pending'}
               </Text>
             </View>
             <View className="flex-row justify-between gap-3">
@@ -899,15 +944,31 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
               <Text className="text-sm font-semibold text-matterText">{customerPhone}</Text>
             </View>
             <View className="flex-row justify-between items-center gap-3">
-              <Text className="text-sm text-matterMuted">Bags</Text>
+              <Text className="text-sm text-matterMuted">{assignedPickup ? 'Expected bags' : 'Bags'}</Text>
               <View className="rounded-full px-3 py-[5px]" style={{ backgroundColor: 'rgba(77,158,255,0.16)' }}>
                 <Text className="text-xs font-bold" style={{ color: colors.blue }}>
-                  📦 {bagsAssigned} bag{bagsAssigned === 1 ? '' : 's'}
+                  {assignedPickup ? displayedDelivery.collectionRequest?.expectedQuantity ?? 'Not confirmed' : '📦 ' + bagsAssigned + (bagsAssigned === 1 ? ' bag' : ' bags')}
                 </Text>
               </View>
             </View>
           </View>
         </View>
+
+        {assignedPickup && (receiptDetails?.completionReceipt || receiptDetails?.syncReview || receiptDetails?.manualReport || delivery?.displayStatus === 'delivered') && (
+          <View className="bg-matterCard rounded-3xl mt-3 p-4">
+            <Text className="text-matterText font-bold">
+              {receiptDetails?.syncReview?.eventId ? 'Needs review' : receiptDetails?.noBagsAvailable ? 'No-bag attempt' : receiptDetails?.partialReturn ? 'Partial pickup' : delivery?.status === 'collected' ? 'Pickup recorded' : 'Collection history'}
+            </Text>
+            <Text className="text-matterMuted">Reported bags: {receiptDetails?.syncReview?.reportedQuantity ?? receiptDetails?.reportedQuantity ?? (receiptDetails?.noBagsAvailable ? 0 : 'Not recorded')}</Text>
+            <Text className="text-matterMuted">Validated labels: {receiptDetails?.validatedLabelCount ?? (receiptDetails?.noBagsAvailable ? 0 : 'Not recorded')}</Text>
+            {!!(receiptDetails?.syncReview?.occurredAt || receiptDetails?.completionReceipt?.occurredAt) && (
+              <Text className="text-matterMuted">Attempt: {receiptDetails.syncReview?.occurredAt || receiptDetails.completionReceipt.occurredAt}</Text>
+            )}
+            {!!(receiptDetails?.syncReview?.receivedAt || receiptDetails?.completionReceipt?.receivedAt) && (
+              <Text className="text-matterMuted">Server receipt: {receiptDetails.syncReview?.receivedAt || receiptDetails.completionReceipt.receivedAt}</Text>
+            )}
+          </View>
+        )}
 
         {!!delivery?.changeFlag?.active && (
           <View
@@ -1056,9 +1117,27 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
               )}
             </TouchableOpacity>
 
-            {displayedDelivery?.type === 'Collection' && delivery?.displayStatus !== 'delivered' && (
+            {assignedPickup && !!draft && !nextStep.disabled && (
+              <View className="bg-matterCard rounded-3xl mt-3 p-4">
+                <Text className="text-matterText font-bold">Pickup evidence</Text>
+                {draft.labels.map(item => <Text key={item.bagId} className="text-matterMuted">{item.bagId} · {item.method === 'qr' ? 'Camera scan' : 'Manual entry'}</Text>)}
+                {draft.unreadable && <Text className="text-matterMuted">Unreadable label recorded</Text>}
+                <Text className="text-matterText mt-3">Number picked up (optional)</Text>
+                <TextInput accessibilityLabel="Number picked up" placeholder="Not recorded" placeholderTextColor={colors.muted}
+                  keyboardType="number-pad" maxLength={3} value={draft.quantity} editable={!submitting}
+                  className="bg-matterBg text-matterText p-3 my-2 rounded-xl"
+                  onChangeText={quantity => changeDraft(previous => ({ ...previous, quantity }))} />
+                <TouchableOpacity accessibilityRole="button" className="bg-matterLime p-4 rounded-xl items-center"
+                  disabled={submitting || !captureDraft.ready || !!captureDraft.error || checkingPhoto || pendingCompletion}
+                  onPress={() => submitDeliveryCompletion(null, null, draft)}>
+                  <Text className="text-matterBgAlt font-bold">Submit pickup</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+            {!!captureDraft.error && assignedPickup && <Text accessibilityRole="alert" className="text-matterMuted">{captureDraft.error}</Text>}
+            {displayedDelivery?.type === 'Collection' && delivery?.displayStatus !== 'delivered' && !draft && (
               <TouchableOpacity accessibilityRole="button" className="items-center py-4"
-                onPress={handleReportNoBags} disabled={submitting || checkingPhoto || pendingCompletion || recovery?.failed}>
+                onPress={handleReportNoBags} disabled={assignmentRemoved || !captureDraft.ready || !!captureDraft.error || submitting || checkingPhoto || pendingCompletion || recovery?.failed}>
                 <Text className="text-matterBlue font-bold">No bags available</Text>
               </TouchableOpacity>
             )}

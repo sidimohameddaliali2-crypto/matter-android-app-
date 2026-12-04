@@ -16,6 +16,15 @@ async function readReceipts(ownerId) {
   }
   return saved;
 }
+export async function recentCollectionReceipts(ownerId, now = Date.now()) {
+  if (!ownerId) return [];
+  await lock;
+  const { items } = await readReceipts(ownerId);
+  return Object.entries(items)
+    .filter(([, receipt]) => receipt.collectionDetails?.completionReceipt?.eventId && Date.parse(receipt.confirmedAt) >= now - 2 * 86400_000)
+    .map(([deliveryId, receipt]) => ({ deliveryId, ...receipt }))
+    .sort((a, b) => Date.parse(b.confirmedAt) - Date.parse(a.confirmedAt));
+}
 export async function worklistRevision(ownerId) {
   if (!ownerId) return 0;
   await lock;
@@ -23,7 +32,7 @@ export async function worklistRevision(ownerId) {
 }
 const applyReceipts = (deliveries, receipts, sinceRevision) => deliveries.map(delivery => {
   const receipt = receipts.items[delivery._id || delivery.id];
-  return receipt && receipt.revision > sinceRevision ? { ...delivery, status: receipt.status } : delivery;
+  return receipt && receipt.revision > sinceRevision ? { ...delivery, status: receipt.status, ...(receipt.collectionDetails && { collectionDetails: receipt.collectionDetails }) } : delivery;
 });
 
 function parse(raw, ownerId, driverId) {
@@ -79,7 +88,9 @@ export function acknowledgeWorklist(ownerId, items) {
     // Queue order is event order. The sender keeps events for each stop ordered.
     // The last successful event for a stop is its latest acknowledged status.
     for (const item of changes) receipts.items[item.deliveryId] = {
-      status: item.confirmedStatus, revision: ++receipts.revision, confirmedAt: item.lastAttempt || new Date().toISOString(),
+      status: item.confirmedStatus,
+      ...(item.serverReceipt?.data?.delivery?.collectionDetails && { collectionDetails: item.serverReceipt.data.delivery.collectionDetails }),
+      revision: ++receipts.revision, confirmedAt: item.lastAttempt || new Date().toISOString(),
     };
     // Only overlapping requests need this journal. Keep two days for recovery;
     // snapshots themselves retain their final acknowledged statuses.
@@ -97,7 +108,11 @@ export function acknowledgeWorklist(ownerId, items) {
       for (const snapshot of saved.snapshots) {
         for (const delivery of snapshot.deliveries || []) {
           const match = receipts.items[delivery._id || delivery.id];
-          if (match) { delivery.status = match.status; changed = true; }
+          if (match) {
+            delivery.status = match.status;
+            if (match.collectionDetails) delivery.collectionDetails = match.collectionDetails;
+            changed = true;
+          }
         }
       }
       if (changed) await AsyncStorage.setItem(key, JSON.stringify(saved));

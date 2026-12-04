@@ -20,6 +20,8 @@ export PATH="$sdk_root/platform-tools:$sdk_root/emulator:$sdk_root/cmdline-tools
 export ANDROID_SERIAL=emulator-5554
 container_id=''
 fixture_pid=''
+web_pid=''
+redis_container=''
 emulator_pid=''
 cleanup() {
   local result=$?
@@ -31,6 +33,8 @@ cleanup() {
     timeout 15 adb emu kill >/dev/null 2>&1 || true
     kill "$emulator_pid" 2>/dev/null || true
   fi
+  if [[ -n "$web_pid" ]]; then kill "$web_pid" 2>/dev/null || true; fi
+  if [[ -n "$redis_container" ]]; then docker rm -fv "$redis_container" >/dev/null 2>&1 || true; fi
   if [[ -n "$fixture_pid" ]]; then kill "$fixture_pid" 2>/dev/null || true; fi
   if [[ -n "$container_id" ]]; then
     docker logs "$container_id" > "$results/mongo.log" 2>&1 || true
@@ -53,8 +57,10 @@ native_stage=create_and_discover_avd
 source "$mobile_root/.github/scripts/native-avd.sh"
 prepare_native_avd "$system_image" "$results"
 native_stage=boot_emulator
+qa_back_camera=none
+if [[ ${PAIRED_COLLECTIONS_BROWSER:-0} == 1 ]]; then qa_back_camera=virtualscene; fi
 emulator -avd matter-native-recovery -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
-  -gpu swiftshader_indirect -memory 2048 -cores 2 -camera-back none -camera-front none > "$results/emulator.log" 2>&1 &
+  -gpu swiftshader_indirect -memory 2048 -cores 2 -camera-back "$qa_back_camera" -camera-front none > "$results/emulator.log" 2>&1 &
 emulator_pid=$!
 timeout 180 adb wait-for-device
 for attempt in {1..90}; do
@@ -115,6 +121,25 @@ for attempt in {1..45}; do
 done
 curl --max-time 3 --fail --silent http://127.0.0.1:4011/__fixture__/info >/dev/null
 
+if [[ ${PAIRED_COLLECTIONS_BROWSER:-0} == 1 ]]; then
+  native_stage=driver_namespace_cross_process
+  redis_container=$(docker run -d -p 127.0.0.1:16379:6379 redis:7-alpine)
+  for attempt in {1..20}; do
+    if docker exec "$redis_container" redis-cli ping | grep -qx PONG; then break; fi
+    sleep 1
+  done
+  node "$backend_root/server/tests/driverNamespaceRedis.mjs" > "$results/driver-namespace.txt"
+  native_stage=paired_compiled_collections
+  node "$backend_root/server/tests/collectionsPaired.browser.cjs" > "$results/web-run.log" 2>&1 &
+  web_pid=$!
+  for attempt in {1..70}; do
+    if [[ -s "$results/web-ready.json" ]]; then break; fi
+    kill -0 "$web_pid"
+    sleep 1
+  done
+  [[ -s "$results/web-ready.json" ]]
+fi
+
 native_stage=native_app_recovery_journey
 python3 "$mobile_root/scripts/native-driver-recovery.py" \
   --apk-dir "$artifact_dir" --results "$results" \
@@ -122,13 +147,23 @@ python3 "$mobile_root/scripts/native-driver-recovery.py" \
 # A successful command with no complete journey receipt must still fail the job.
 native_stage=verify_complete_journey_receipt
 python3 - "$results/journey.json" <<'PY'
-import json, sys
+import json, os, sys
 report=json.load(open(sys.argv[1]))
 assert report['status']=='passed' and report['skipped']==0
-assert len(report['steps'])==15 and all(step['status']=='passed' for step in report['steps'])
+paired=os.environ.get('PAIRED_COLLECTIONS_BROWSER')=='1'
+assert len(report['steps'])==(16 if paired else 15) and all(step['status']=='passed' for step in report['steps'])
+if paired:
+    assert report['steps'][-1]['name']=='paired_multi_bag'
 assert report['receipt']['timelineCount']==1
 assert report['manualCameraPermissionDenied'] is True
 assert report['manualReceipt']['historyCount']==1 and report['manualReceipt']['custodyVersion']==2
 assert report['manualReceipt']['eventId']==report['nativeManualPending']['eventId']
 assert report['manualReceipt']['occurredAt']==report['nativeManualPending']['occurredAt']
 PY
+
+if [[ -n "$web_pid" ]]; then
+  native_stage=verify_paired_collections_render
+  wait "$web_pid"
+  web_pid=''
+  [[ -s "$results/web-foreground.json" && -s "$results/web-multibag.json" && -s "$results/phone-multibag-complete.json" ]]
+fi

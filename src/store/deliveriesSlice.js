@@ -65,7 +65,7 @@ export const fetchDriverDeliveries = createAsyncThunk(
       applyQueue(view, savedQueue);
       return view.deliveries;
     };
-    if (cached) dispatch({ type: 'deliveries/worklistRestored', payload: { ...cached, deliveries: viewFor(cached.deliveries), queue }, meta: { requestId } });
+    if (cached && !getState().deliveries.worklistStatus) dispatch({ type: 'deliveries/worklistRestored', payload: { ...cached, deliveries: viewFor(cached.deliveries), queue }, meta: { requestId } });
     try {
       const sinceRevision = await worklistRevision(owner);
       const response = await driverService.getTodayDeliveries(driverId);
@@ -80,6 +80,7 @@ export const fetchDriverDeliveries = createAsyncThunk(
       }
       catch { warning = 'Stops loaded, but this phone could not save them for offline use. Free storage and refresh.'; }
       const latestQueue = await offlineSyncService.getSyncQueue();
+      if (!stillCurrent()) return rejectWithValue('Driver changed.');
       const view = { deliveries: deliveries.map(d => attachDisplayStatus({ ...d, serverStatus: d.status })), allDeliveries: [], history: [] };
       applyQueue(view, latestQueue);
       return { deliveries: view.deliveries, meta, queue: latestQueue, worklistStatus: {
@@ -128,18 +129,53 @@ export const fetchDeliveryHistory = createAsyncThunk(
   }
 );
 
+// Screen focus, foreground refresh and invalidations share the same read.
+const activeWorklistReads = new WeakMap();
+export const refreshDriverWorklist = (driverId, afterCurrent = false, mayRefresh = () => true) => dispatch => {
+  const generation = offlineSyncService.getSessionGeneration();
+  const existing = activeWorklistReads.get(dispatch);
+  if (existing?.generation === generation && existing.driverId === driverId) {
+    if (afterCurrent) existing.followUp = mayRefresh;
+    return existing.promise;
+  }
+  const active = { generation, driverId, followUp: null };
+  activeWorklistReads.set(dispatch, active);
+  active.promise = (async () => {
+    let result;
+    try {
+      do {
+        active.followUp = null;
+        try {
+          result = await dispatch(fetchDriverDeliveries(driverId)).unwrap();
+        } catch (error) {
+          if (!active.followUp?.() || generation !== offlineSyncService.getSessionGeneration()) throw error;
+        }
+      } while (active.followUp?.() && generation === offlineSyncService.getSessionGeneration());
+      return result;
+    } finally {
+      if (activeWorklistReads.get(dispatch) === active) activeWorklistReads.delete(dispatch);
+    }
+  })();
+  return active.promise;
+};
+
 // Persist the original event before starting any network request. UI callers
 // use background=true so the driver can continue immediately after the write.
 export const completeDelivery = createAsyncThunk(
   'deliveries/complete',
-  async ({ deliveryId, proof, photo, photoUrl, bagId, location, stopType, expectedScheduledTime, noBagsAvailable, background = false }, { rejectWithValue }) => {
+  async ({ deliveryId, proof, photo, photoUrl, bagId, location, stopType, expectedScheduledTime, noBagsAvailable, reportedQuantity, incompleteIdentification, operationId, background = false }, { rejectWithValue }) => {
     const session = offlineSyncService.getSessionGeneration();
     try {
       if (noBagsAvailable === true && stopType !== 'Collection') throw new Error('No-bag reports are only available for Collection stops.');
       if (noBagsAvailable === true && (bagId || proof?.scannedBags?.length || proof?.bagAcquisitions?.length)) {
         throw new Error('A no-bag report cannot include collected bag labels. Keep the original scan for review.');
       }
-      const payload = { status: 'delivered', proof, ...(photo && { photo }), ...(photoUrl && { photoUrl }),
+      if (reportedQuantity != null && (!Number.isInteger(reportedQuantity) || reportedQuantity < 0 || reportedQuantity > 100 ||
+          (noBagsAvailable === true ? reportedQuantity !== 0 : reportedQuantity === 0))) throw new Error('Invalid pickup quantity.');
+      const payload = { status: 'delivered', proof,
+        ...(stopType === 'Collection' && reportedQuantity !== undefined && { reportedQuantity }),
+        ...(stopType === 'Collection' && incompleteIdentification !== undefined && { incompleteIdentification }),
+        ...(stopType === 'Collection' && operationId && { operationId }), ...(photo && { photo }), ...(photoUrl && { photoUrl }),
         ...(bagId && { bagId }), ...(location && { location }), ...(stopType && { stopType }),
         ...(expectedScheduledTime && { expectedScheduledTime }), ...(noBagsAvailable === true && { noBagsAvailable: true }),
       };
@@ -256,7 +292,7 @@ const deliveriesSlice = createSlice({
       .addCase(fetchDriverDeliveries.pending, (state, action) => {
         if (!state.requests) state.requests = {};
         state.requests.fetchDriverDeliveries = action.meta.requestId;
-        state.loading = true;
+        state.loading = !state.worklistStatus;
         state.error = null;
       })
       .addCase(fetchDriverDeliveries.fulfilled, (state, action) => {

@@ -35,6 +35,8 @@ function completionPayload(item, photoUrl) {
   const operationId = operationIdFor(item);
   if (stopType === 'Collection') return {
     eventId: operationId, operationId, proof,
+    ...(data.reportedQuantity !== undefined && { reportedQuantity: data.reportedQuantity }),
+    ...(data.incompleteIdentification !== undefined && { incompleteIdentification: data.incompleteIdentification }),
     photoUrl: photoUrl || data.photoUrl || proof?.photoUrl,
     bagIds: proof?.scannedBags || [], scannedBags: proof?.scannedBags || [], bagAcquisitions: proof?.bagAcquisitions || [],
     occurredAt: occurredAt || proof?.timestamp || item.timestamp, expectedScheduledTime,
@@ -43,6 +45,9 @@ function completionPayload(item, photoUrl) {
   };
   return { ...data, operationId, proof, ...(photoUrl && { photoUrl }) };
 }
+const extendedPickup = item => item.data.stopType === 'Collection' && item.data.noBagsAvailable !== true &&
+  (item.data.reportedQuantity !== undefined || item.data.incompleteIdentification !== undefined);
+
 const collectionReview = receipt => ({
   status: 'needs_review', collectionOpen: true, bagUnderReview: true, retryable: false, reviewReceipt: receipt,
 });
@@ -95,6 +100,7 @@ export const offlineSyncService = {
   async addToSyncQueue(deliveryId, action, data, expectedGeneration = generation, reviewReceipt = null) {
     const key = keyForAccount();
     const normalized = action === 'returnBag' ? { ...data, bagId: toBagResourceId(data.bagId) } : data;
+    const captureId = normalized.stopType === 'Collection' ? normalized.operationId : null;
     const resourceId = action === 'returnBag' ? normalized.bagId : deliveryId;
     const saved = await locked(async () => {
       if (expectedGeneration !== generation) throw Object.assign(new Error('Session changed. Please try again.'), { retryable: false });
@@ -103,9 +109,9 @@ export const offlineSyncService = {
       // acquisitions simply because an earlier request has not reached ops yet.
       const existing = !reviewReceipt && queue.find(item => item.deliveryId === resourceId && item.action === action &&
         ['pending', 'failed', 'syncing', 'waiting_auth', 'needs_review', 'synced'].includes(item.status) &&
-        JSON.stringify(item.data) === JSON.stringify(normalized));
+        ((captureId && item.operationId === captureId) || JSON.stringify(item.data) === JSON.stringify(normalized)));
       if (existing) return existing;
-      const item = { id: `${resourceId}_${action}_${Date.now()}_${++sequence}`, deliveryId: resourceId, action, data: normalized, timestamp: new Date().toISOString(), operationId: `mobile:${nanoid()}`, status: 'pending', retries: 0,
+      const item = { id: `${resourceId}_${action}_${Date.now()}_${++sequence}`, deliveryId: resourceId, action, data: normalized, timestamp: new Date().toISOString(), operationId: captureId || `mobile:${nanoid()}`, status: 'pending', retries: 0,
         ...(reviewReceipt && collectionReview(reviewReceipt)) };
       queue.push(item);
       await writeQueue(key, queue);
@@ -195,8 +201,12 @@ export const offlineSyncService = {
           }
           if (currentGeneration !== generation) return;
           const payload = completionPayload(item, photoUrl);
-          const endpoint = item.data.stopType === 'Collection' ? 'collect' : 'complete';
+          const versioned = extendedPickup(item);
+          const endpoint = versioned ? 'collect/v2' : item.data.stopType === 'Collection' ? 'collect' : 'complete';
           response = options ? await api.post(`/deliveries/${item.deliveryId}/${endpoint}`, payload, options) : await api.post(`/deliveries/${item.deliveryId}/${endpoint}`, payload);
+          if (versioned && response.data?.data?.delivery?.collectionDetails?.completionReceipt?.eventId !== operationIdFor(item)) {
+            throw new Error('The server did not confirm the original pickup receipt. The evidence is still saved on this phone.');
+          }
           break;
         }
         case 'updateStatus': {
@@ -222,8 +232,17 @@ export const offlineSyncService = {
       return response.data;
     } catch (error) {
       if (error?.queueStorageFailure) throw error;
+      const status = errorStatus(error);
+      if (extendedPickup(item) && status === 404 && String(error.response?.headers?.['x-matter-collection-contract']) !== '2') {
+        await this.updateSyncItemStatus(item.id, 'failed', 'Pickup evidence is saved. Waiting for server support for this capture.', {
+          key, retryable: true, lastErrorStatus: status, incrementRetry: true,
+          nextAttemptAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+        });
+        throw error;
+      }
       const review = bagReviewResponse(error);
-      if (review && ['returnBag', 'completeDelivery', 'completeDeliveryWithPhoto'].includes(item.action)) {
+      if (review && (!extendedPickup(item) || review.data?.delivery?.collectionDetails?.syncReview?.eventId === operationIdFor(item)) &&
+          ['returnBag', 'completeDelivery', 'completeDeliveryWithPhoto'].includes(item.action)) {
         if (item.action === 'returnBag') {
           await this.updateSyncItemStatus(item.id, 'needs_review', null, { key, reviewReceipt: review, collectionOpen: false });
         } else {
@@ -231,7 +250,6 @@ export const offlineSyncService = {
         }
         return review;
       }
-      const status = errorStatus(error);
       const currentToken = status === 401 ? await AsyncStorage.getItem('token') : null;
       const newerAuthentication = status === 401 && currentGeneration !== generation && key === keyForAccount() &&
         !!currentToken && currentToken !== attemptToken;

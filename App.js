@@ -8,6 +8,7 @@ import * as Sentry from '@sentry/react-native';
 import { AuthProvider } from './src/contexts/AuthContext';
 import AppNavigator from './src/navigation/AppNavigator';
 import { navigationRef } from './src/navigation/navigationRef';
+import useDriverWorklistSync from './src/hooks/useDriverWorklistSync';
 import usePushNotificationDeepLink from './src/hooks/usePushNotificationDeepLink';
 import { StatusBar } from 'expo-status-bar';
 import { useFonts } from 'expo-font';
@@ -27,13 +28,14 @@ installOfflineFirst();
 // which the root App component itself is not (App returns the Provider
 // element, it isn't rendered inside one).
 const AppContent = () => {
-  const checkColdStartNotification = usePushNotificationDeepLink();
+  const invalidateWorklist = useDriverWorklistSync();
+  const checkColdStartNotification = usePushNotificationDeepLink(invalidateWorklist);
 
   return (
     <SafeAreaProvider>
       <NavigationContainer ref={navigationRef} onReady={checkColdStartNotification}>
         <StatusBar style="light" />
-        <AppNavigator />
+        <AppNavigator invalidateWorklist={invalidateWorklist} />
       </NavigationContainer>
     </SafeAreaProvider>
   );

@@ -60,9 +60,9 @@ const QRScannerScreen = ({ navigation, route }) => {
     locked.current = true;
     navigation.navigate({ name: 'DeliveryDetails', params: { deliveryId, qrSkipped: true, scannedBagId: undefined, acquisition: undefined }, merge: true });
   };
-  const skipButton = mode === 'delivery' && (
+  const skipButton = (mode === 'delivery' || mode === 'assigned_collection') && (
     <TouchableOpacity onPress={skipBag} className="p-3 items-center">
-      <Text className="text-white font-semibold">Continue with photo only</Text>
+      <Text className="text-white font-semibold">{mode === 'assigned_collection' ? 'Label unreadable' : 'Continue with photo only'}</Text>
     </TouchableOpacity>
   );
 
@@ -83,7 +83,9 @@ const QRScannerScreen = ({ navigation, route }) => {
       handleReturnScan(rawCode.toString().trim().toUpperCase(), bagAcquisition(method));
     } else {
       // Delivery-completion proof carries the literal QR scan-code format.
-      handleDeliveryScan(toBagScanCode(rawCode), bagAcquisition(method));
+      const acquired = bagAcquisition(method);
+      if (mode === 'assigned_collection' && method === 'manual') acquired.enteredAt = new Date().toISOString();
+      handleDeliveryScan(toBagScanCode(rawCode), acquired);
     }
   };
 
@@ -94,7 +96,7 @@ const QRScannerScreen = ({ navigation, route }) => {
   };
 
   const handleDeliveryScan = (bagId, acquisition) => {
-    setFeedback(acquisition.method === 'qr' ? 'Bag scanned. Submitting delivery proof next.' : 'Bag ID entered manually. Submitting delivery proof next.');
+    setFeedback(mode === 'assigned_collection' ? 'Label added to this pickup.' : acquisition.method === 'qr' ? 'Bag scanned. Submitting delivery proof next.' : 'Bag ID entered manually. Submitting delivery proof next.');
     setShowSuccess(true);
 
     successTimer.current = setTimeout(() => {
@@ -159,7 +161,7 @@ const QRScannerScreen = ({ navigation, route }) => {
   const getTitle = () => mode === 'return' ? 'Scan Bag for Return' : 'Scan Bag QR Code';
   const getInstruction = () => mode === 'return'
     ? 'Position the bag QR code within the frame to mark as returned'
-    : 'Position the bag QR code within the frame to complete delivery';
+    : mode === 'assigned_collection' ? 'Read a label for this assigned pickup' : 'Position the bag QR code within the frame to complete delivery';
 
   return (
     <View className="flex-1 bg-black">

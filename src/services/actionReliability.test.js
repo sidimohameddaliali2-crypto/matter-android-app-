@@ -4,8 +4,8 @@ import api from './api';
 import { offlineSyncService as sync } from './offlineSyncService';
 import { createActionSyncScheduler } from './actionSyncScheduler';
 import { loadBagDraft, updateBagDraft } from './bagReturnDraft';
-import { loadWorklist, saveWorklist } from './worklistCache';
-import deliveriesReducer, { fetchDriverDeliveries, returnBag, completeDelivery } from '../store/deliveriesSlice';
+import { loadWorklist, saveWorklist, recentCollectionReceipts } from './worklistCache';
+import deliveriesReducer, { fetchDriverDeliveries, refreshDriverWorklist, returnBag, completeDelivery } from '../store/deliveriesSlice';
 import { createOutboxQueueStorage } from '../offline/queueStorage';
 import { MemoryOfflineRepository } from '../offline/memoryRepository';
 import { bagAcquisition, returnEvidence } from '../utils/bagId';
@@ -371,4 +371,69 @@ test('a failed draft write preserves the prior accepted scans', async () => {
   AsyncStorage.setItem.mockRejectedValueOnce(new Error('disk full'));
   await expect(updateBagDraft('driver-a', rows => [...rows, { ...first, id: 'BAG-0043', eventId: 'second' }])).rejects.toThrow('disk full');
   expect(await loadBagDraft('driver-a')).toEqual([first]);
+});
+
+
+test.each(['async', 'outbox'])('retained multi-label review preserves the original pickup on the %s adapter', async adapter => {
+  if (adapter === 'outbox') await sync.adoptStorageAdapter(createOutboxQueueStorage(new MemoryOfflineRepository()));
+  const operationId = 'mobile:synthetic-pickup-action';
+  const labels = ['BAG_0011', 'BAG_0012'];
+  const timestamp = '2026-12-04T02:00:00Z';
+  const proof = { type: 'bag_collection', scannedBags: labels, timestamp, bagAcquisitions: [
+    { orderId: 'stop', bagId: labels[0], method: 'qr', scannedAt: timestamp },
+    { orderId: 'stop', bagId: labels[1], method: 'manual', enteredAt: timestamp },
+  ] };
+  const input = { deliveryId: 'stop', stopType: 'Collection', operationId, proof, reportedQuantity: 3,
+    incompleteIdentification: true, expectedScheduledTime: '2026-12-03T20:00:00Z', photoUrl: 'https://test.invalid/photo.jpg', background: true };
+  await store().dispatch(completeDelivery(input)).unwrap();
+  const receipt = { collectionOpen: true, bagExceptions: [], data: { delivery: { collectionDetails: { syncReview: { eventId: operationId } } } } };
+  api.post.mockRejectedValueOnce(error(500)).mockRejectedValueOnce({ response: { status: 409, data: receipt } });
+  await sync.processSyncQueue();
+  await sync.processSyncQueue();
+  await sync.processSyncQueue();
+  expect(api.post).toHaveBeenCalledTimes(2);
+  expect(api.post.mock.calls.map(([url]) => url)).toEqual(['/deliveries/stop/collect/v2', '/deliveries/stop/collect/v2']);
+  const payload = api.post.mock.calls[0][1];
+  expect(payload).toEqual(api.post.mock.calls[1][1]);
+  expect(payload).toMatchObject({ operationId, eventId: operationId, proof, bagIds: labels, occurredAt: timestamp,
+    reportedQuantity: 3, incompleteIdentification: true, expectedScheduledTime: input.expectedScheduledTime });
+  expect((await sync.getSyncQueue())[0]).toMatchObject({ operationId, status: 'needs_review', retryable: false, reviewReceipt: receipt });
+});
+
+test('concurrent focus reads join one request and an invalidation during it schedules one more', async () => {
+  let finish;
+  api.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValue({ data: { deliveries: [{ _id: 'new-assignment', status: 'assigned' }] } });
+  const s = store();
+  const active = s.dispatch(refreshDriverWorklist('profile'));
+  while (!finish) await Promise.resolve();
+  const joined = s.dispatch(refreshDriverWorklist('profile'));
+  for (let i = 0; i < 12; i++) s.dispatch(refreshDriverWorklist('profile', true));
+  expect(api.get).toHaveBeenCalledTimes(1);
+  finish({ data: { deliveries: [] } });
+  await Promise.all([active, joined]);
+  expect(api.get).toHaveBeenCalledTimes(2);
+  expect(s.getState().deliveries.deliveries[0]._id).toBe('new-assignment');
+});
+
+
+test.each(['async', 'outbox'])('server rollback holds quantity evidence until the v2 route returns on %s', async adapter => {
+  if (adapter === 'outbox') await sync.adoptStorageAdapter(createOutboxQueueStorage(new MemoryOfflineRepository()));
+  const operationId = 'mobile:original-stop';
+  const proof = { type: 'bag_collection', timestamp: '2026-12-04T02:00:00Z', scannedBags: ['BAG_0012'] };
+  await store().dispatch(completeDelivery({ deliveryId: 'stop', stopType: 'Collection', operationId, proof,
+    photoUrl: 'https://test.invalid/proof.jpg', reportedQuantity: 1, incompleteIdentification: false, background: true })).unwrap();
+  api.post.mockRejectedValueOnce(error(404));
+  await sync.processSyncQueue();
+  await sync.processSyncQueue({ automatic: true });
+  expect(api.post).toHaveBeenCalledTimes(1);
+  expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'failed', retryable: true, operationId, data: { proof, reportedQuantity: 1 } });
+  await sync.clearSyncedItems();
+  const details = { reportedQuantity: 1, bagIds: ['BAG-0012'], completionReceipt: { eventId: operationId, occurredAt: proof.timestamp } };
+  api.post.mockResolvedValue({ data: { success: true, data: { delivery: { status: 'collected', collectionDetails: details } } } });
+  await sync.processSyncQueue();
+  expect(api.post.mock.calls.map(call => call[0])).toEqual(['/deliveries/stop/collect/v2', '/deliveries/stop/collect/v2']);
+  expect(api.post.mock.calls[1][1]).toEqual(api.post.mock.calls[0][1]);
+  await sync.clearSyncedItems();
+  expect((await recentCollectionReceipts('driver-a'))[0].collectionDetails).toEqual(details);
 });

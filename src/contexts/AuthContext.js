@@ -52,6 +52,7 @@ export const AuthProvider = ({ children }) => {
     authMutations.current = result.catch(() => {});
     return result;
   };
+  const [sessionToken, setSessionToken] = useState(null);
   const [user, setUser] = useState(null);
   const [driverProfile, setDriverProfile] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -77,6 +78,7 @@ export const AuthProvider = ({ children }) => {
             if (version !== sessionVersion.current) return;
             await offlineSyncService.configureAccount(cached.user.id || cached.user._id);
             if (version !== sessionVersion.current) return;
+            setSessionToken(token);
             setUser(cached.user);
             setDriverProfile(cached.driverProfile);
             setLoading(false);
@@ -94,6 +96,7 @@ export const AuthProvider = ({ children }) => {
           await AsyncStorage.setItem('authSession', JSON.stringify({ token, ...userData }));
           if (version !== sessionVersion.current) return;
           void reconcileDriverTracking();
+          setSessionToken(token);
           setUser(userData.user);
           setDriverProfile(userData.driverProfile);
           registerPushNotifications(token);
@@ -112,6 +115,7 @@ export const AuthProvider = ({ children }) => {
           if (version !== sessionVersion.current) return;
           void reconcileDriverTracking(true);
           resetSession();
+          setSessionToken(null);
           setUser(null);
           setDriverProfile(null);
         });
@@ -124,6 +128,7 @@ export const AuthProvider = ({ children }) => {
             if (version !== sessionVersion.current) return;
             await offlineSyncService.configureAccount(cached.user.id || cached.user._id);
             if (version !== sessionVersion.current) return;
+            setSessionToken(token);
             setUser(cached.user);
             setDriverProfile(cached.driverProfile);
           });
@@ -158,6 +163,7 @@ export const AuthProvider = ({ children }) => {
         await offlineSyncService.resumeAfterAuthentication(user.id || user._id);
         if (version !== sessionVersion.current) return;
         resetSession();
+        setSessionToken(token);
         setUser(user);
         setDriverProfile(driverProfile);
         setLoading(false);
@@ -186,6 +192,7 @@ export const AuthProvider = ({ children }) => {
       if (version !== sessionVersion.current) return;
       void reconcileDriverTracking(true);
       resetSession();
+      setSessionToken(null);
       setUser(null);
       setDriverProfile(null);
       setLoading(false);
@@ -207,6 +214,7 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   const value = {
+    sessionToken,
     user,
     driverProfile,
     loading,
