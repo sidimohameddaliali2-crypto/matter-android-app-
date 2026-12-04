@@ -28,7 +28,12 @@ export const bagAcquisition = method => method === 'qr'
 export const returnEvidence = acquisition => ({ eventId: nanoid(), acquisition });
 
 // Only a server response containing an exception receipt confirms that ops has it.
-export const hasBagExceptions = response => Array.isArray(response?.bagExceptions) && response.bagExceptions.length > 0;
+export const hasBagExceptions = response => [response?.bagExceptions, response?.data?.bagExceptions]
+  .some(items => Array.isArray(items) && items.length > 0);
+// HTTP success only confirms transport. An explicitly open collection keeps
+// its original evidence and review receipt until the server closes the stop.
+export const collectionReviewResponse = (proof, response) => proof?.type === 'bag_collection' &&
+  (response?.collectionOpen === true || response?.data?.collectionOpen === true || hasBagExceptions(response)) ? response : null;
 export const bagReviewResponse = error => error?.response?.status === 409 && hasBagExceptions(error.response.data)
   ? error.response.data : null;
 

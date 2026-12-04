@@ -2,7 +2,7 @@ import { createSlice, createAsyncThunk } from '@reduxjs/toolkit';
 import { driverService } from '../services/driverService';
 import { deliveryService } from '../services/deliveryService';
 import { completionRequestForServer } from '../services/cameraProof';
-import { bagReviewResponse } from '../utils/bagId';
+import { bagReviewResponse, collectionReviewResponse } from '../utils/bagId';
 import { bagService } from '../services/bagService';
 import { offlineSyncService, isRetryableError } from '../services/offlineSyncService';
 import { parseDeliveryResponse, attachDisplayStatus } from '../services/deliveryParser';
@@ -121,20 +121,25 @@ export const completeDelivery = createAsyncThunk(
       status: 'delivered', proof, ...(photoUrl && { photoUrl }),
       ...(bagId && { bagId }), ...(location && { location }),
     };
+    const saveReview = async review => {
+      const action = photo ? 'completeDeliveryWithPhoto' : 'completeDelivery';
+      const saved = photo ? { ...payload, photo } : payload;
+      try {
+        const queueItem = await offlineSyncService.addToSyncQueue(deliveryId, action, saved, session, review);
+        return { collectionOpen: true, queueItem };
+      } catch (storageError) {
+        return rejectWithValue('Could not save the collection review on this device. ' + storageError.message);
+      }
+    };
     try {
-      return await deliveryService.completeDelivery(deliveryId, completionRequestForServer(payload));
+      const response = await deliveryService.completeDelivery(deliveryId, completionRequestForServer(payload));
+      const review = collectionReviewResponse(proof, response);
+      return review ? await saveReview(review) : response;
     } catch (error) {
       const review = bagReviewResponse(error);
       const action = photo ? 'completeDeliveryWithPhoto' : 'completeDelivery';
       const saved = photo ? { ...payload, photo } : payload;
-      if (review) {
-        try {
-          const queueItem = await offlineSyncService.addToSyncQueue(deliveryId, action, saved, session, review);
-          return { collectionOpen: true, queueItem };
-        } catch (storageError) {
-          return rejectWithValue('Could not save the collection review on this device. ' + storageError.message);
-        }
-      }
+      if (review) return saveReview(review);
       return saveForRetry(error, deliveryId, action, saved, rejectWithValue, session);
     }
   }

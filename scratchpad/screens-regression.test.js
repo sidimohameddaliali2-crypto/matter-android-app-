@@ -100,6 +100,29 @@ test('completed collection is removed from active collections', async () => {
   fireEvent.press(screen.getByText(/^Collection/));
   expect(screen.queryByText('Test Customer')).toBeNull();
 });
+
+test('a failed collection remains visible in Failed and can be reopened', async () => {
+  const failed = { ...delivery, type: 'Collection', status: 'failed', displayStatus: 'cancelled' };
+  driverService.getTodayDeliveries.mockResolvedValue([failed]);
+  const navigation = nav();
+  setup(<DeliveriesScreen navigation={navigation} route={{ params: {} }} />, [failed]);
+  await waitFor(() => expect(driverService.getTodayDeliveries).toHaveBeenCalled());
+  fireEvent.press(screen.getByText('Failed · 1'));
+  expect(screen.getByText('Test Customer')).toBeTruthy();
+  fireEvent.press(screen.getByText('Test Customer'));
+  expect(navigation.navigate).toHaveBeenCalledWith('DeliveryDetails', expect.objectContaining({ deliveryId: 'a' }));
+});
+
+test('a successful collection confirms customer pickup and separate warehouse receipt', async () => {
+  const collection = { ...delivery, type: 'Collection', deliveryPhoto: 'https://test.invalid/photo.jpg' };
+  deliveryService.getDelivery.mockResolvedValue(collection);
+  deliveryService.completeDelivery.mockResolvedValue({ success: true, data: { delivery: { ...collection, status: 'collected' } } });
+  setup(<DeliveryDetailsScreen navigation={nav()} route={{ params: { deliveryId: 'a', delivery: collection,
+    scannedBagId: 'BAG_0042', acquisition: { method: 'qr', scannedAt: today } } }} />, [collection]);
+  await waitFor(() => expect(screen.getByText('Collection recorded')).toBeTruthy());
+  expect(screen.getByText('Customer collection recorded. Warehouse receipt is still required.')).toBeTruthy();
+  expect(screen.queryByText('Delivered')).toBeNull();
+});
 test('tomorrow is visible alongside today after UAE 14:00', async () => {
   jest.useFakeTimers().setSystemTime(new Date('2026-10-13T10:05:00Z'));
   const currentDelivery = { ...delivery, scheduledTime: new Date().toISOString() };

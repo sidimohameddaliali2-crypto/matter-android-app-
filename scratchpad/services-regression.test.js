@@ -296,6 +296,33 @@ describe('Session isolation and durable recovery', () => {
 describe('Bag custody replay', () => {
   const review = { response: { status: 409, data: { bagExceptions: [{ subjectKey: 'issue', reason: 'Unknown label' }] } } };
 
+  test('an HTTP-success response that leaves a collection open is durably held for review', async () => {
+    const proof = { type: 'bag_collection', scannedBags: ['BAG_0042'] };
+    const receipt = { success: false, data: { collectionOpen: true, bagExceptions: [{ subjectKey: 'nested-review' }] } };
+    api.post.mockResolvedValue({ data: receipt });
+    const result = await store().dispatch(completeDelivery({ deliveryId: 'a', proof,
+      photoUrl: 'https://test.invalid/collection.jpg' })).unwrap();
+    expect(result.collectionOpen).toBe(true);
+    expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'needs_review', retryable: false,
+      collectionOpen: true, reviewReceipt: receipt, data: { proof } });
+    await sync.clearSyncedItems();
+    expect(await sync.getSyncQueue()).toHaveLength(1);
+  });
+
+  test('an offline collection review delivered with HTTP200 retains the original evidence', async () => {
+    const proof = { type: 'bag_collection', scannedBags: ['BAG_0042'] };
+    const receipt = { success: false, collectionOpen: true, bagExceptions: [{ subjectKey: 'open-review' }] };
+    const item = await sync.addToSyncQueue('a', 'completeDeliveryWithPhoto', {
+      photo: { uri: 'file:///collection.jpg' }, photoUrl: 'https://test.invalid/collection.jpg', proof });
+    api.post.mockResolvedValue({ data: receipt });
+    await sync.processSyncQueue();
+    await sync.clearSyncedItems();
+    expect(await sync.getSyncQueue()).toEqual([expect.objectContaining({ id: item.id,
+      status: 'needs_review', collectionOpen: true, reviewReceipt: receipt, data: item.data })]);
+    await sync.processSyncQueue();
+    expect(api.post).toHaveBeenCalledTimes(1);
+  });
+
   test('stable return evidence survives ambiguous failure and review ends replay', async () => {
     const evidence = { acquisition: { method: 'qr', scannedAt: '2026-10-13T05:00:00.000Z' }, eventId: 'capture-1' };
     api.patch.mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(review);

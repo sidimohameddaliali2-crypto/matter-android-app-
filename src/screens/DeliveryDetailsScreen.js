@@ -796,7 +796,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
           </Text>
         </View>
         <Text className="text-2xl font-black text-matterText text-center">
-          {failedDone ? 'Reported failed' : (pendingCompletion && isCollectionStop) || doneMode === 'collection-offline' ? 'Collection pending sync' : 'Delivered'}
+          {failedDone ? 'Reported failed' : (pendingCompletion && isCollectionStop) || doneMode === 'collection-offline' ? 'Collection pending sync' : isCollectionStop ? 'Collection recorded' : 'Delivered'}
         </Text>
         <Text className="text-sm text-matterMuted text-center mt-2">
           {customerName} · {failedDone ? 'ops notified, stop moved to Failed' : offline ? 'proof saved on this device' : 'proof submitted'}
@@ -804,6 +804,9 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
         <Text className="text-xs font-bold mt-2" style={{ color: offline ? colors.blue : colors.lime }}>
           {offline ? "Saved offline — will sync when back online" : doneMode === 'delivered-review' ? 'Food delivery saved. Bag submitted for review.' : 'Synced to ops'}
         </Text>
+        {isCollectionStop && !offline && !failedDone && <Text className="text-xs text-matterMuted text-center mt-2">
+          Customer collection recorded. Warehouse receipt is still required.
+        </Text>}
         <TouchableOpacity
           className="rounded-full px-10 py-4 mt-7 bg-matterBlue"
           onPress={backToDeliveries}

@@ -6,7 +6,7 @@ import { account, generation, configureAccount, keyForAccount, locked, readQueue
 import { releaseSyncedPhotos } from './photoStorage';
 import { persistSyncedDeliveryStatuses } from './deliverySnapshotStorage';
 import { isBagCollectionStop } from './deliveryParser';
-import { toBagResourceId, bagReviewResponse, hasBagExceptions } from '../utils/bagId';
+import { toBagResourceId, bagReviewResponse, hasBagExceptions, collectionReviewResponse } from '../utils/bagId';
 
 const processors = new Map();
 let sequence = 0;
@@ -131,6 +131,11 @@ export const offlineSyncService = {
         }
         case 'updateLocation': response = options ? await api.put(`/drivers/${item.data.driverId}/location`, item.data, options) : await api.put(`/drivers/${item.data.driverId}/location`, item.data); break;
         default: throw Object.assign(new Error(`Unknown sync action: ${item.action}`), { retryable: false });
+      }
+      const review = collectionReviewResponse(item.data?.proof, response.data);
+      if (review) {
+        await this.updateSyncItemStatus(item.id, 'needs_review', null, { key, reviewReceipt: review });
+        return response.data;
       }
       await this.updateSyncItemStatus(item.id, 'synced', null, { key, review: hasBagExceptions(response.data) });
       return response.data;

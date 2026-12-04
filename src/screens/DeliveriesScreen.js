@@ -61,7 +61,7 @@ const DeliveryItem = ({ item, index, onPress }) => {
   const stopNumber = item.stop ?? item.sequence ?? item.order ?? index + 1;
 
   const isCollection = isCollectionItem(item);
-  const meta = isCollection
+  const meta = isCollection && item.displayStatus === 'pending'
     ? { label: 'Collection', color: colors.purple }
     : STATUS_META[item.displayStatus] || STATUS_META.pending;
 
@@ -264,7 +264,7 @@ const DeliveriesScreen = ({ navigation, route }) => {
       filtered = filtered.filter(d => d.displayStatus === 'pending' && !isCollectionItem(d));
       filtered = filtered.filter(d => !completedDeliveries.includes(d._id));
     } else if (statusTab === 'failed') {
-      filtered = filtered.filter(d => d.displayStatus === 'cancelled' && !isCollectionItem(d));
+      filtered = filtered.filter(d => d.displayStatus === 'cancelled');
     } else {
       filtered = filtered.filter(d => d.displayStatus === statusTab && !isCollectionItem(d));
     }
@@ -293,7 +293,7 @@ const DeliveriesScreen = ({ navigation, route }) => {
     return {
       pending: normalDeliveries.filter(d => d.displayStatus === 'pending' && !completedDeliveries.includes(d._id)).length,
       delivered: normalDeliveries.filter(d => d.displayStatus === 'delivered').length,
-      failed: normalDeliveries.filter(d => d.displayStatus === 'cancelled').length,
+      failed: statsDeliveries.filter(d => d.displayStatus === 'cancelled').length,
       collection: collections.length,
     };
   }, [deliveries, showTodayOnly, completedDeliveries]);
