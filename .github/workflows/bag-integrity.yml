@@ -96,4 +96,4 @@ jobs:
     with:
       artifact-name: matter-qa-apk-${{ github.sha }}
       source-sha: ${{ github.sha }}
-      backend-ref: b68d8db590b53cbe42e6ba7765d68d714ec7c7bc
+      backend-ref: 239c43a9abe488684e156d6cae9f7a3eac36a5bb

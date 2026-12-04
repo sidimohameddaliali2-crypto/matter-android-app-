@@ -556,7 +556,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
         timestamp: new Date().toISOString(),
         type: isCollectionStop ? 'bag_collection' : cameraRead ? 'qr_and_photo' : 'photo_only',
         verified: cameraRead,
-        bagId: bagId || null,
+        bagId: pickup && labels.length === 1 ? labels[0].bagId : bagId || null,
         ...(pickup ? { scannedBags: labels.map(item => item.bagId), bagAcquisitions: labels } : isCollectionStop && bagId && { scannedBags: [bagId] }),
         ...(bagId && acquisition && { bagAcquisitions: [{ orderId: deliveryId, bagId, ...acquisition }] }),
         deliveryMethod: cameraRead ? 'qr_verified' : 'photo_only',
