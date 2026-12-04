@@ -188,10 +188,31 @@ function mapPhoto(row: PhotoRow): PhotoRecord {
 }
 
 export class SqliteOfflineRepository implements OfflineRepository {
-  constructor(private readonly db: SqlDatabase) {}
+  private readonly db: SqlDatabase;
+  private pending = Promise.resolve();
+
+  constructor(private readonly connection: SqlDatabase) {
+    // Expo's non-exclusive transaction covers the whole connection. Hold the
+    // queue until it commits or rolls back so unrelated statements stay out.
+    this.db = {
+      execAsync: sql => this.serialize(() => connection.execAsync(sql)),
+      runAsync: (sql, ...params) => this.serialize(() => connection.runAsync(sql, ...params)),
+      getAllAsync: <T>(sql: string, ...params: Array<string | number | null>) =>
+        this.serialize(() => connection.getAllAsync<T>(sql, ...params)),
+      getFirstAsync: <T>(sql: string, ...params: Array<string | number | null>) =>
+        this.serialize(() => connection.getFirstAsync<T>(sql, ...params)),
+      withTransactionAsync: task => this.serialize(() => connection.withTransactionAsync(task)),
+    };
+  }
+
+  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.pending.then(operation);
+    this.pending = result.then(() => {}, () => {});
+    return result;
+  }
 
   async migrate(): Promise<void> {
-    await migrateDatabase(this.db);
+    await this.serialize(() => migrateDatabase(this.connection));
   }
 
   async insertGpsPoint(point: GpsPoint): Promise<void> {
@@ -257,7 +278,7 @@ export class SqliteOfflineRepository implements OfflineRepository {
 
   async replaceAccountOutbox(accountKey: string, rows: OutboxItem[]): Promise<void> {
     await this.db.withTransactionAsync(async () => {
-      await this.db.runAsync(
+      await this.connection.runAsync(
         `DELETE FROM outbox
          WHERE json_extract(payload, '$.accountKey') = ?
            AND kind IN (${LEGACY_KIND_SQL})`,
@@ -265,7 +286,7 @@ export class SqliteOfflineRepository implements OfflineRepository {
       );
       // All previous rows for this account were deleted inside this transaction.
       // A remaining client ID belongs to another queue and must not be replaced.
-      for (const row of rows) await this.insertOutbox(row, false);
+      for (const row of rows) await this.insertOutbox(row, false, this.connection);
     });
   }
 
@@ -298,9 +319,9 @@ export class SqliteOfflineRepository implements OfflineRepository {
 
   async replaceRunStops(runId: string, stops: Array<{ deliveryId: string; payload: unknown }>, fetchedAt: string): Promise<void> {
     await this.db.withTransactionAsync(async () => {
-      await this.db.runAsync('DELETE FROM run_stops WHERE run_id = ?', runId);
+      await this.connection.runAsync('DELETE FROM run_stops WHERE run_id = ?', runId);
       for (const stop of stops) {
-        await this.db.runAsync(
+        await this.connection.runAsync(
           `INSERT INTO run_stops (run_id, delivery_id, payload, fetched_at) VALUES (?, ?, ?, ?)
            ON CONFLICT(run_id, delivery_id) DO UPDATE SET payload = excluded.payload, fetched_at = excluded.fetched_at`,
           runId, stop.deliveryId, JSON.stringify(stop.payload ?? null), fetchedAt
@@ -363,8 +384,8 @@ export class SqliteOfflineRepository implements OfflineRepository {
     );
   }
 
-  private async insertOutbox(item: OutboxItem, updateExisting = true): Promise<void> {
-    await this.db.runAsync(
+  private async insertOutbox(item: OutboxItem, updateExisting = true, db = this.db): Promise<void> {
+    await db.runAsync(
       `INSERT INTO outbox (client_id, kind, resource_id, payload, status, attempts, next_attempt_at, last_error, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ${updateExisting ? `ON CONFLICT(client_id) DO UPDATE SET

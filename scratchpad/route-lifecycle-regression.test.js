@@ -6,7 +6,7 @@ import * as Location from 'expo-location';
 import RouteNavigatorScreen from '../src/screens/RouteNavigatorScreen';
 import deliveriesReducer, { fetchDriverDeliveries } from '../src/store/deliveriesSlice';
 import { driverService } from '../src/services/driverService';
-import realRoute from '../src/screens/__fixtures__/realRouteDirections.json';
+import routeFixture from '../src/screens/__fixtures__/routeDirections.json';
 
 let mockFocused = true;
 let mockWatchRemove;
@@ -24,11 +24,11 @@ jest.mock('react-native-maps', () => {
 jest.mock('@react-navigation/native', () => ({ useIsFocused: () => mockFocused, useFocusEffect: callback => require('react').useEffect(() => mockFocused ? callback() : undefined, [mockFocused, callback]) }));
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }));
 jest.mock('../src/contexts/AuthContext', () => ({ useAuth: () => ({ user: { id: 'driver' }, driverProfile: { id: 'driver' } }) }));
-jest.mock('expo-location', () => ({ Accuracy: { Balanced: 3 }, requestForegroundPermissionsAsync: jest.fn().mockResolvedValue({ status: 'granted' }), getCurrentPositionAsync: jest.fn().mockResolvedValue({ coords: { latitude: 25.118, longitude: 55.185 } }), watchPositionAsync: jest.fn(() => Promise.resolve({ remove: mockWatchRemove })) }));
+jest.mock('expo-location', () => ({ Accuracy: { Balanced: 3 }, requestForegroundPermissionsAsync: jest.fn().mockResolvedValue({ status: 'granted' }), getCurrentPositionAsync: jest.fn().mockResolvedValue({ coords: { latitude: 20, longitude: -140 } }), watchPositionAsync: jest.fn(() => Promise.resolve({ remove: mockWatchRemove })) }));
 jest.mock('../src/services/driverService', () => ({ driverService: { getTodayDeliveries: jest.fn(), getRouteDirections: jest.fn() } }));
 jest.mock('../src/utils/logger', () => ({ __esModule: true, default: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
 
-const delivery = { _id: 'a', customerName: 'Test Stop', status: 'assigned', displayStatus: 'pending', gpsLocation: { lat: 25.1372764, lng: 55.1893946 } };
+const delivery = { _id: 'a', customerName: 'Test Stop', status: 'assigned', displayStatus: 'pending', gpsLocation: { lat: 20.03, lng: -139.984 } };
 function setup(data = [delivery]) {
   const initial = deliveriesReducer(undefined, { type: 'init' });
   const store = configureStore({ reducer: { deliveries: deliveriesReducer }, preloadedState: { deliveries: { ...initial, deliveries: data } } });
@@ -41,7 +41,7 @@ beforeEach(() => {
   mockFocused = true;
   mockWatchRemove = jest.fn();
   driverService.getTodayDeliveries.mockResolvedValue([delivery]);
-  driverService.getRouteDirections.mockResolvedValue(realRoute);
+  driverService.getRouteDirections.mockResolvedValue(routeFixture);
 });
 
 test('GPS watcher restarts after switching away and back', async () => {
@@ -59,7 +59,7 @@ test('GPS watcher restarts after switching away and back', async () => {
   expect(screen.getByText('Navigating')).toBeTruthy();
 });
 test('late previous-stop directions cannot overwrite current-stop route', async () => {
-  const nextDelivery = { ...delivery, _id: 'b', customerName: 'Next Stop', gpsLocation: { lat: 25.14, lng: 55.20 } };
+  const nextDelivery = { ...delivery, _id: 'b', customerName: 'Next Stop', gpsLocation: { lat: 20.04, lng: -139.98 } };
   driverService.getTodayDeliveries.mockResolvedValue([delivery, nextDelivery]);
   const resolvers = [];
   driverService.getRouteDirections.mockImplementation(() => new Promise(r => { resolvers.push(r); }));
@@ -69,10 +69,10 @@ test('late previous-stop directions cannot overwrite current-stop route', async 
   await waitFor(() => expect(resolvers).toHaveLength(1));
   act(() => view.store.dispatch(fetchDriverDeliveries.fulfilled({ deliveries: [nextDelivery], meta: null })));
   await waitFor(() => expect(resolvers).toHaveLength(2));
-  const nextRoute = { ...realRoute, polyline: [{ latitude: 25.118, longitude: 55.185 }, { latitude: 25.14, longitude: 55.20 }] };
+  const nextRoute = { ...routeFixture, polyline: [{ latitude: 20, longitude: -140 }, { latitude: 20.04, longitude: -139.98 }] };
   await act(async () => resolvers[1](nextRoute));
   expect(view.UNSAFE_getByType('Polyline').props.coordinates).toEqual(nextRoute.polyline);
-  await act(async () => resolvers[0](realRoute));
+  await act(async () => resolvers[0](routeFixture));
   expect(screen.getByText('Next Stop')).toBeTruthy();
   expect(view.UNSAFE_getByType('Polyline').props.coordinates).toEqual(nextRoute.polyline);
 });

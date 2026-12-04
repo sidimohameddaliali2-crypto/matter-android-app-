@@ -113,12 +113,16 @@ export function endRun(repo?: OfflineRepository): Promise<void> {
   return inOrder(async () => stopTracking(repo ?? await getRepository()));
 }
 
-export function isRunActive(repo?: OfflineRepository): Promise<boolean> {
+export function getActiveRun(repo?: OfflineRepository): Promise<ActiveRun | null> {
   return inOrder(async () => {
     const run = readRun(await (repo ?? await getRepository()).getMeta(ACTIVE_RUN_META));
-    return !!run && (await readDriverSession())?.ownerKey === run.ownerKey &&
-      await Location.hasStartedLocationUpdatesAsync(RUN_LOCATION_TASK);
+    if (!run || (await readDriverSession())?.ownerKey !== run.ownerKey) return null;
+    return await Location.hasStartedLocationUpdatesAsync(RUN_LOCATION_TASK) ? run : null;
   });
+}
+
+export async function isRunActive(repo?: OfflineRepository): Promise<boolean> {
+  return (await getActiveRun(repo)) !== null;
 }
 
 export function reconcileTrackingSession(resume = false, repo?: OfflineRepository): Promise<void> {

@@ -1,0 +1,94 @@
+{
+  "polyline": [
+    {
+      "latitude": 20.0,
+      "longitude": -140.0
+    },
+    {
+      "latitude": 20.002,
+      "longitude": -140.0
+    },
+    {
+      "latitude": 20.004,
+      "longitude": -140.0
+    },
+    {
+      "latitude": 20.006,
+      "longitude": -140.0
+    },
+    {
+      "latitude": 20.008,
+      "longitude": -140.0
+    },
+    {
+      "latitude": 20.01,
+      "longitude": -140.0
+    },
+    {
+      "latitude": 20.012,
+      "longitude": -140.0
+    },
+    {
+      "latitude": 20.014,
+      "longitude": -140.0
+    },
+    {
+      "latitude": 20.016,
+      "longitude": -139.998
+    },
+    {
+      "latitude": 20.018,
+      "longitude": -139.996
+    },
+    {
+      "latitude": 20.02,
+      "longitude": -139.994
+    },
+    {
+      "latitude": 20.022,
+      "longitude": -139.992
+    },
+    {
+      "latitude": 20.024,
+      "longitude": -139.99
+    },
+    {
+      "latitude": 20.026,
+      "longitude": -139.988
+    },
+    {
+      "latitude": 20.028,
+      "longitude": -139.986
+    },
+    {
+      "latitude": 20.03,
+      "longitude": -139.984
+    }
+  ],
+  "legs": [
+    {
+      "distanceMeters": 3900,
+      "durationSeconds": 540,
+      "steps": [
+        {
+          "text": "Head north",
+          "distanceMeters": 1557,
+          "maneuver": null,
+          "startLocation": {
+            "latitude": 20.0,
+            "longitude": -140.0
+          }
+        },
+        {
+          "text": "Bear right",
+          "distanceMeters": 2343,
+          "maneuver": "turn-slight-right",
+          "startLocation": {
+            "latitude": 20.014,
+            "longitude": -140.0
+          }
+        }
+      ]
+    }
+  ]
+}

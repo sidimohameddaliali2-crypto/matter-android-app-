@@ -120,9 +120,13 @@ export const AuthProvider = ({ children }) => {
       logger.log('🔍 Driver Profile ID:', driverProfile?.id);
       logger.log('🔍 Driver Profile fields:', Object.keys(driverProfile || {}));
 
-      await AsyncStorage.setItem('token', token);
-      await AsyncStorage.setItem('authSession', JSON.stringify({ token, user, driverProfile }));
+      // Invalidate in-flight queue replay before publishing the new token.
+      await offlineSyncService.configureAccount(null);
       void reconcileDriverTracking(true);
+      await AsyncStorage.multiSet([
+        ['token', token],
+        ['authSession', JSON.stringify({ token, user, driverProfile })],
+      ]);
       await offlineSyncService.configureAccount(user.id || user._id);
       resetSession();
       setUser(user);

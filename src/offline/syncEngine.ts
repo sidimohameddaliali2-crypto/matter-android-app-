@@ -159,8 +159,6 @@ export async function defaultPutLocation(session: DriverSession, point: GpsPoint
     latitude: point.lat,
     longitude: point.lng,
     timestamp: point.recordedAt,
-    clientId: point.clientId,
-    ...(point.accuracy != null ? { accuracy: point.accuracy } : {}),
   }, { headers: { Authorization: `Bearer ${session.token}` } });
 }
 

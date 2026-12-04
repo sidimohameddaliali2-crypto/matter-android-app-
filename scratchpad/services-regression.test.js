@@ -155,6 +155,23 @@ describe('API services and offline operations', () => {
     try { await expect(deliveryService.uploadPhoto({ uri: 'file://a.jpg' })).rejects.toThrow('no image URL'); }
     finally { global.fetch = previousFetch; }
   });
+
+  test('a stalled photo upload aborts and remains retryable', async () => {
+    jest.useFakeTimers();
+    const previousFetch = global.fetch;
+    global.fetch = jest.fn((_url, { signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('Aborted')));
+    }));
+    try {
+      const upload = deliveryService.uploadPhoto({ uri: 'file://a.jpg' }, 'test-token');
+      const outcome = expect(upload).rejects.toThrow('Photo upload timed out');
+      await jest.advanceTimersByTimeAsync(30_000);
+      await outcome;
+      expect(global.fetch.mock.calls[0][1].signal.aborted).toBe(true);
+    } finally {
+      global.fetch = previousFetch;
+    }
+  });
   test('clears only successfully synced items', async () => {
     const item = await sync.addToSyncQueue('a', 'completeDelivery', {});
     await sync.addToSyncQueue('b', 'completeDelivery', {});

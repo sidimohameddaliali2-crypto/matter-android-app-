@@ -154,7 +154,7 @@ test('live GPS uses the captured account credentials for the HTTP request', asyn
   const put = jest.spyOn(api, 'put').mockResolvedValue({});
   try {
     await defaultPutLocation(driverA, point('fix-a', new Date(now).toISOString()));
-    expect(put).toHaveBeenCalledWith('/drivers/driver-7/location', expect.objectContaining({clientId:'fix-a'}),
+    expect(put).toHaveBeenCalledWith('/drivers/driver-7/location', { latitude: 25.1, longitude: 55.2, timestamp: new Date(now).toISOString() },
       {headers:{Authorization:'Bearer ' + driverA.token}});
   } finally {
     put.mockRestore();

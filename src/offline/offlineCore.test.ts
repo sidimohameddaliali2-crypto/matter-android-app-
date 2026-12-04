@@ -4,7 +4,7 @@ import { isRetryableError } from '../services/offlineSyncService';
 import { resolveFlag } from '../config/featureFlags';
 import { readSentryDsn } from '../config/sentry';
 import { createClientId, rfc4122v4 } from './uuid';
-import { migrateDatabase, MIGRATION_V1, type SqlDatabase } from './db';
+import { migrateDatabase, MIGRATION_V1, SqliteOfflineRepository, type SqlDatabase } from './db';
 import type { OutboxItem } from './types';
 
 const item = (clientId: string, kind = 'note'): OutboxItem => ({
@@ -121,4 +121,45 @@ test('sqlite migration enables wal and creates the offline tables once', async (
   expect(MIGRATION_V1).toContain('CREATE TABLE IF NOT EXISTS run_stops');
   expect(MIGRATION_V1).toContain('CREATE TABLE IF NOT EXISTS photos');
   expect(version).toBe(2);
+});
+
+
+test('queue rollback cannot absorb concurrent recording writes or start a nested transaction', async () => {
+  let releaseDelete!: () => void;
+  let startDelete!: () => void;
+  const reachedDelete = new Promise<void>(resolve => { startDelete = resolve; });
+  const holdDelete = new Promise<void>(resolve => { releaseDelete = resolve; });
+  let inTransaction = false;
+  const db: SqlDatabase = {
+    async execAsync() {},
+    async getFirstAsync() { return null; },
+    async getAllAsync() { return []; },
+    async withTransactionAsync(task) {
+      expect(inTransaction).toBe(false);
+      inTransaction = true;
+      try { await task(); } finally { inTransaction = false; }
+    },
+    async runAsync(sql) {
+      if (sql.includes('DELETE FROM outbox')) {
+        startDelete();
+        await holdDelete;
+      } else if (sql.includes('INSERT INTO outbox')) {
+        throw new Error('Queue write failed');
+      } else if (sql.includes('INSERT INTO gps_points')) {
+        expect(inTransaction).toBe(false);
+      }
+      return { changes: 1 };
+    },
+  };
+  const repo = new SqliteOfflineRepository(db);
+  const replace = repo.replaceAccountOutbox('delivery_sync_queue:a', [item('action', 'completeDelivery')]);
+  const rejected = expect(replace).rejects.toThrow('Queue write failed');
+  await reachedDelete;
+  const recording = repo.insertGpsPoint({
+    clientId: 'fix', ownerKey: 'a', runId: 'run', lat: 25, lng: 55, accuracy: 8,
+    speed: null, heading: null, recordedAt: '2026-01-01T00:00:00.000Z', synced: 0,
+  });
+  const cache = repo.replaceRunStops('run', [], '2026-01-01T00:00:00.000Z');
+  releaseDelete();
+  await Promise.all([rejected, recording, cache]);
 });

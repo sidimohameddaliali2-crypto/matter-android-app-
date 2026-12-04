@@ -111,16 +111,27 @@ export const deliveryService = {
 
     const token = sessionToken === undefined ? await AsyncStorage.getItem('token') : sessionToken;
     const uploadUrl = `${api.defaults.baseURL}/upload/delivery-photo`;
-    const response = await fetch(uploadUrl, {
-      method: 'POST',
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        Accept: 'application/json',
-      },
-      body: formData,
-    });
-
-    const responseText = await response.text();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30_000);
+    let response;
+    let responseText;
+    try {
+      response = await fetch(uploadUrl, {
+        method: 'POST',
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          Accept: 'application/json',
+        },
+        body: formData,
+        signal: controller.signal,
+      });
+      responseText = await response.text();
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error('Photo upload timed out. Please try again.');
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+    }
     let payload = null;
 
     try {

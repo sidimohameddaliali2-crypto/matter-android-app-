@@ -13,13 +13,12 @@ Cheap Android phones were crashing, losing GPS, and dying before the end of a sh
 ## What changed
 
 - `src/offline/db.ts` opens `matter-offline.db` with `expo-sqlite` (WAL, `user_version` migrations). Tables: `gps_points`, `outbox`, `run_stops`, `photos`, plus `app_meta` for the active run id and sync backoff. Tests use `MemoryOfflineRepository`.
-- Background location is registered from `App.js`. Starting a route binds the run to the signed-in account and driver. A run becomes active after native tracking starts. Restart restores a matching run, and logout or switching drivers stops it. The task writes eligible fixes directly to SQLite and filters out fixes worse than 100 m or stationary fixes under 10 m and 60 s.
+- Background location is registered from `App.js`. Starting a route binds the run to the signed-in account and driver. A run becomes active after native tracking starts. Restart restores a matching run, and logout or switching drivers stops it. The route screen also lets the driver stop recording after a restart, including when no stops are loaded. The task writes eligible fixes directly to SQLite and filters out fixes worse than 100 m or stationary fixes under 10 m and 60 s.
 - The navigator's own watch is map-only now: 5 seconds / 25 meters, and only while that screen is focused and the phase is driving.
 - `src/offline/syncEngine.ts` is single-flight. It sends outbox rows in batches of 20, sequentially, with exponential backoff and jitter (base 5 seconds, cap 15 minutes). HTTP 408, 429, and 5xx retry. Other 4xx are marked `failed`, matching `isRetryableError`. A response with no status stops the batch so an offline radio is not hammered.
 - Each flush can send the signed-in driver's newest position to `PUT /drivers/:id/location`. The app records that live update separately from the historical trail. Unacknowledged points stay on the phone, including older points that previous builds skipped. GPS and photos saved by an older build without an owner stay local.
-- Sync runs when the app becomes active, every 60 seconds while a run is active, and after a new outbox or photo enqueue. `@react-native-community/netinfo` is not installed; the timer plus backoff is the offline check.
+- Live-position and standalone photo sync run when the app becomes active, every 60 seconds while a run is active, and after an enqueue. Existing delivery and bag actions replay when the driver opens or refreshes Deliveries. `@react-native-community/netinfo` is not installed; the timer plus backoff is the offline check.
 - `EXPO_PUBLIC_OFFLINE_SQLITE` controls initial migration of the action queue. Development defaults on and release defaults off. Once migrated, the app continues reading SQLite after a flag-off update. Startup also checks for SQLite-only actions left by an earlier build. Migration verifies copied actions before removing the AsyncStorage copy.
-- Starting a route prefetches `GET /deliveries/driver/today` into `run_stops`. The cache can be read through `loadCachedStops(runId)`. The navigator does not restore its UI from this cache after a cold start.
 - The offline photo pipeline compresses toward 200–400 KB, copies the image into private document storage, verifies the copy, then queues it for its owner. An interrupted upload retries with the same photo ID. The file is eligible for deletion after the server URL is saved. `CameraScreen` uses the camera-proof flow from PR #4, which preserves its selected photo and hands off ownership to the action queue. Photo recovery, replay cleanup, and collection-review updates all use the selected action queue, including after migration to SQLite.
 
 ## Config
@@ -49,7 +48,6 @@ Do not call these until they exist. The app only uses the current endpoints.
 - `POST /drivers/:id/locations` accepting `[{ clientId, lat, lng, accuracy, recordedAt }]`, with a max batch size. The phone would then upload the trail instead of only the newest point.
 - Treat `clientId` or an `Idempotency-Key` header as a dedupe key on `PUT /drivers/:id/location`, `POST /deliveries/:id/complete`, `PUT /deliveries/:id/status`, and `PATCH /bags/:id/return`. Retries must not double-complete a stop.
 - Accept `clientId` on `POST /upload/delivery-photo` and return the same URL when the same id is uploaded again.
-- Ignore unknown JSON fields on the current location body (`clientId`, `accuracy`) so today's single-point upload is not rejected with 400.
 - A sync cursor or `409` body that names the stored `clientId` would let the phone mark a row synced without guessing.
 
 ## Rust
