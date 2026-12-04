@@ -58,7 +58,7 @@ const QRScannerScreen = ({ navigation, route }) => {
   const skipBag = () => {
     if (locked.current) return;
     locked.current = true;
-    navigation.navigate({ name: 'DeliveryDetails', params: { deliveryId, qrSkipped: true, scannedBagId: undefined, acquisition: undefined }, merge: true });
+    navigation.popTo('DeliveryDetails', { deliveryId, qrSkipped: true, scannedBagId: undefined, acquisition: undefined }, { merge: true });
   };
   const skipButton = (mode === 'delivery' || mode === 'assigned_collection') && (
     <TouchableOpacity onPress={skipBag} className="p-3 items-center">
@@ -101,16 +101,12 @@ const QRScannerScreen = ({ navigation, route }) => {
 
     successTimer.current = setTimeout(() => {
       setShowSuccess(false);
-      navigation.navigate({
-        name: 'DeliveryDetails',
-        params: {
-          deliveryId,
-          scannedBagId: bagId,
-          acquisition,
-          qrSkipped: false,
-        },
-        merge: true,
-      });
+      navigation.popTo('DeliveryDetails', {
+        deliveryId,
+        scannedBagId: bagId,
+        acquisition,
+        qrSkipped: false,
+      }, { merge: true });
     }, 1500);
   };
 

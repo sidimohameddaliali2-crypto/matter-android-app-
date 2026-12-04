@@ -8,6 +8,7 @@ import * as Location from 'expo-location';
 import { offlineSyncService } from '../services/offlineSyncService';
 import * as MediaLibrary from 'expo-media-library';
 import * as FileSystem from 'expo-file-system';
+import { createDeliveryStackNavigation } from '../../scratchpad/navigation-fixture';
 
 let mockFocused = true;
 const mockCapture = jest.fn();
@@ -29,7 +30,7 @@ jest.mock('../services/photoStorage', () => ({
 }));
 jest.mock('../utils/logger', () => ({ __esModule: true, default: { error: jest.fn(), warn: jest.fn() } }));
 
-const props = () => ({ navigation: { navigate: jest.fn(), goBack: jest.fn() }, route: { params: { source: 'complete-delivery' } } });
+const props = () => ({ navigation: { popTo: jest.fn(), navigate: jest.fn(), goBack: jest.fn() }, route: { params: { source: 'complete-delivery' } } });
 beforeEach(async () => {
   await offlineSyncService.configureAccount(null);
   jest.clearAllMocks();
@@ -54,7 +55,7 @@ test('caps native resolution, stores URI-only proof and cleans both temporary fi
   expect(deletePhotoFile).toHaveBeenCalledWith('file://raw.jpg');
   expect(deletePhotoFile).toHaveBeenCalledWith('file://compressed.jpg');
   fireEvent.press(view.getByText('Use Photo'));
-  expect(p.navigation.navigate).toHaveBeenCalledWith(expect.objectContaining({ params: { capturedPhoto: { uri: 'file://documents/delivery-photos/proof.jpg' }, photoSource: 'complete-delivery' } }));
+  expect(p.navigation.popTo).toHaveBeenCalledWith('DeliveryDetails', { capturedPhoto: { uri: 'file://documents/delivery-photos/proof.jpg' }, photoSource: 'complete-delivery' }, { merge: true });
   view.unmount();
   expect(deletePhotoFile).not.toHaveBeenCalledWith('file://documents/delivery-photos/proof.jpg');
 });
@@ -135,16 +136,22 @@ test('a photo that stays over the size cap never becomes accepted proof', async 
     await waitFor(() => expect(alert).toHaveBeenCalledWith('Photo not saved', expect.stringContaining('too large')));
     expect(persistProofPhoto).not.toHaveBeenCalled();
     expect(acceptProofPhoto).not.toHaveBeenCalled();
-    expect(p.navigation.navigate).not.toHaveBeenCalled();
+    expect(p.navigation.popTo).not.toHaveBeenCalled();
     expect(ImageManipulator.manipulateAsync).toHaveBeenCalledTimes(3);
   } finally { alert.mockRestore(); }
 });
 
-test('retaking replaces the first clock, location and asset with the second exposure', async () => {
+test('retaking returns the second exposure to the original delivery route without duplicating it', async () => {
   const orderId = 'b'.repeat(24);
   const actorId = 'a'.repeat(24);
   const p = props();
   p.route.params.deliveryId = orderId;
+  const originalDelivery = { _id: orderId, type: 'Collection' };
+  p.navigation = createDeliveryStackNavigation([
+    { key: 'original-list', name: 'DeliveriesList' },
+    { key: 'original-details', name: 'DeliveryDetails', params: { deliveryId: orderId, delivery: originalDelivery } },
+    { key: 'active-camera', name: 'Camera', params: p.route.params },
+  ]);
   await offlineSyncService.configureAccount(actorId);
   Location.requestForegroundPermissionsAsync.mockResolvedValue({ status: 'granted' });
   const start = Date.UTC(2024, 5, 15, 8, 30, 20);
@@ -167,13 +174,22 @@ test('retaking replaces the first clock, location and asset with the second expo
     ready(view); fireEvent.press(view.getByLabelText('Take delivery photo'));
     await waitFor(() => expect(view.getByText('Use Photo')).toBeTruthy());
     await act(async () => fireEvent.press(view.getByText('Use Photo')));
-    const asset = p.navigation.navigate.mock.calls[0][0].params.capturedPhoto;
+    const asset = p.navigation.popTo.mock.calls[0][1].capturedPhoto;
     expect(mockCapture).toHaveBeenLastCalledWith(expect.objectContaining({ exif: true, base64: false, skipProcessing: true }));
     expect(Location.getCurrentPositionAsync).toHaveBeenCalledTimes(2);
     expect(asset.uri).toBe('file://second.jpg');
     const capturedAt = new Date(start + 2000).toISOString();
     expect(asset.capture.evidence).toEqual({ cameraBinding: { orderId, actorId, capturedAt }, photoSource: 'camera',
       photoCapturedAt: capturedAt, location: { lat: 12, lng: -11 }, handsetFix: { version: 1, observedAt: capturedAt, accuracyMetres: 7 } });
+    const state = p.navigation.getState();
+    expect(state.routes.map(({ key }) => key)).toEqual(['original-list', 'original-details']);
+    expect(state.index).toBe(1);
+    expect(state.routes[1].params.deliveryId).toBe(orderId);
+    expect(state.routes[1].params.delivery).toBe(originalDelivery);
+    expect(state.routes[1].params.capturedPhoto).toBe(acceptProofPhoto.mock.calls[0][0]);
+    expect(p.navigation.navigate).not.toHaveBeenCalled();
+    p.navigation.goBack();
+    expect(p.navigation.getState().routes.map(({ key }) => key)).toEqual(['original-list']);
   } finally { now.mockRestore(); }
 });
 
@@ -187,7 +203,7 @@ test('drops a photo after switching account before confirmation', async () => {
   await waitFor(() => expect(view.getByText('Use Photo')).toBeTruthy());
   await offlineSyncService.configureAccount('c'.repeat(24));
   fireEvent.press(view.getByText('Use Photo'));
-  expect(p.navigation.navigate).not.toHaveBeenCalled();
+  expect(p.navigation.popTo).not.toHaveBeenCalled();
   expect(deletePhotoFile).toHaveBeenCalledWith('file://documents/delivery-photos/proof.jpg');
 });
 
@@ -204,11 +220,11 @@ test('failed acceptance keeps the same photo available and advances only after a
     await waitFor(() => expect(view.getByText('Use Photo')).toBeTruthy());
     await act(async () => fireEvent.press(view.getByText('Use Photo')));
     expect(alert).toHaveBeenCalledWith('Photo not saved', expect.any(String));
-    expect(propsForStop.navigation.navigate).not.toHaveBeenCalled();
+    expect(propsForStop.navigation.popTo).not.toHaveBeenCalled();
     expect(deletePhotoFile).not.toHaveBeenCalledWith('file://documents/delivery-photos/proof.jpg');
     await act(async () => fireEvent.press(view.getByText('Use Photo')));
     expect(acceptProofPhoto.mock.calls[1][0]).toBe(acceptProofPhoto.mock.calls[0][0]);
-    expect(propsForStop.navigation.navigate).toHaveBeenCalledTimes(1);
+    expect(propsForStop.navigation.popTo).toHaveBeenCalledTimes(1);
   } finally { alert.mockRestore(); }
 });
 
@@ -223,9 +239,9 @@ test('leaving the camera while acceptance commits preserves the file without lat
   fireEvent.press(view.getByLabelText('Take delivery photo'));
   await waitFor(() => expect(view.getByText('Use Photo')).toBeTruthy());
   fireEvent.press(view.getByText('Use Photo'));
-  expect(p.navigation.navigate).not.toHaveBeenCalled();
+  expect(p.navigation.popTo).not.toHaveBeenCalled();
   view.unmount();
   await act(async () => finishSave());
-  expect(p.navigation.navigate).not.toHaveBeenCalled();
+  expect(p.navigation.popTo).not.toHaveBeenCalled();
   expect(deletePhotoFile).not.toHaveBeenCalledWith('file://documents/delivery-photos/proof.jpg');
 });

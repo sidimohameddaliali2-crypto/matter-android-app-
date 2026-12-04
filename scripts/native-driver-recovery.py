@@ -89,11 +89,22 @@ def keyboard_state(input_method, windows):
     shown = re.search(r'\bmInputShown=(true|false)\b', input_method)
     visible = re.search(r'\bmImeWindowVis=(0x[0-9a-fA-F]+|\d+)\b', input_method)
     focus = re.search(r'^\s*mCurrentFocus=(.*)$', windows, re.M)
+    window_bits = None if visible is None else int(visible.group(1), 16 if visible.group(1).startswith('0x') else 10)
     state = {'inputShown': None if shown is None else shown.group(1) == 'true',
-             'imeWindowVisible': None if visible is None else bool(int(visible.group(1), 0) & 0x2),
+             'imeWindowVisible': None if window_bits is None else bool(window_bits & 0x2),
              'qaWindowFocused': None if focus is None else PACKAGE + '/' in focus.group(1)}
-    state['dismiss'] = all(state[key] is True for key in ('inputShown', 'imeWindowVisible', 'qaWindowFocused'))
+    # Android 16's current visible-window flag can be true while the older
+    # input-shown request field is false. Require visible IME + current QA
+    # window, rather than treating that older request flag as visibility.
+    state['dismiss'] = state['imeWindowVisible'] is True and state['qaWindowFocused'] is True
     return state
+
+
+def entered_text_matches(node, expected, secret=False):
+    if node.get('focused') != 'true':
+        return False
+    observed = node.get('text', '')
+    return (node.get('password') == 'true' and len(observed) == len(expected)) if secret else observed == expected
 
 
 def collection_from(state, info):
@@ -241,8 +252,15 @@ class Journey:
         self.adb('shell', 'uiautomator', 'dump', '/sdcard/matter-qa-window.xml', timeout=15)
         xml = self.adb('exec-out', 'cat', '/sdcard/matter-qa-window.xml')
         require(xml.lstrip().startswith('<?xml'), 'Android did not produce a UI hierarchy.')
-        (self.results / 'last-window.xml').write_text(xml)
-        return ET.fromstring(xml)
+        root = ET.fromstring(xml)
+        safe = ET.fromstring(xml)
+        for node in safe.iter('node'):
+            if node.get('password') == 'true':
+                node.set('text', '•' * len(node.get('text', '')))
+                if node.get('content-desc'):
+                    node.set('content-desc', 'Password input')
+        (self.results / 'last-window.xml').write_text(ET.tostring(safe, encoding='unicode', xml_declaration=True))
+        return root
 
     def wait_text(self, text, timeout=60, exact=False):
         deadline = time.monotonic() + timeout
@@ -274,14 +292,69 @@ class Journey:
         raise AssertionError(f'Could not find native button {text!r} after bounded scrolling.')
 
     def dismiss_keyboard_if_visible(self, stage):
-        state = keyboard_state(self.adb('shell', 'dumpsys', 'input_method'),
-                               self.adb('shell', 'dumpsys', 'window', 'windows'))
+        started = time.monotonic()
+        try:
+            state = keyboard_state(self.adb('shell', 'dumpsys', 'input_method', timeout=5),
+                                   self.adb('shell', 'dumpsys', 'window', timeout=5))
+        except (RuntimeError, subprocess.TimeoutExpired):
+            state = keyboard_state('', '')
+        state['sampleDurationMs'] = round((time.monotonic() - started) * 1000)
+        state['dismiss'] = state['dismiss'] and state['sampleDurationMs'] <= 3000
         # Keep only derived visibility/focus facts. Raw dumps can include
         # editor contents and are unnecessary to diagnose a dismissal choice.
         self.report.setdefault('keyboardChecks', []).append({'stage': stage, 'at': utc_now(), **state})
         self.save_report()
         if state['dismiss']:
             self.adb('shell', 'input', 'keyevent', '4')
+
+    def edit_field(self, index):
+        fields = [node for node in self.tree().iter('node') if node.get('class') == 'android.widget.EditText' and bounds(node)]
+        require(index < len(fields), 'The expected native text input is missing.')
+        return fields[index]
+
+    def enter_text(self, index, value, label, placeholder, secret=False):
+        require(re.fullmatch(r'[a-zA-Z0-9@._-]{1,160}', value), 'Synthetic input must contain only the expected safe characters.')
+        for attempt in range(1, 3):
+            # Every tap uses current geometry, including after the keyboard
+            # changes the form layout. Wait for observed native focus before
+            # injecting keys; a completed adb tap alone did not guarantee it.
+            self.tap_node(self.edit_field(index))
+            focused = None
+            for _ in range(6):
+                field = self.edit_field(index)
+                if field.get('focused') == 'true':
+                    focused = field
+                    break
+                time.sleep(0.2)
+            require(focused is not None, f'Native {label} field did not acquire focus; submission refused.')
+            delete_count = min(192, max(len(focused.get('text', '')), len(value)) + 4)
+            self.adb('shell', 'input', 'keyevent', 'KEYCODE_MOVE_END')
+            self.adb('shell', 'input', 'keyevent', *(['KEYCODE_DEL'] * delete_count))
+            cleared = False
+            for _ in range(4):
+                field = self.edit_field(index)
+                if field.get('focused') == 'true' and field.get('text', '') in ('', placeholder):
+                    cleared = True
+                    break
+                time.sleep(0.2)
+            matched = False
+            if cleared:
+                self.adb('shell', 'input', 'text', value)
+                for _ in range(4):
+                    field = self.edit_field(index)
+                    if entered_text_matches(field, value, secret):
+                        matched = True
+                        break
+                    time.sleep(0.2)
+            # No input values are retained. The server login verifies the
+            # hidden password; this read-back can verify its observable length.
+            self.report.setdefault('textEntryChecks', []).append({'field': label, 'attempt': attempt,
+                'cleared': cleared, 'matched': matched, 'verification': 'masked_length' if secret else 'exact_text',
+                'observedLength': len(field.get('text', ''))})
+            self.save_report()
+            if matched:
+                return
+        raise AssertionError(f'Native {label} input did not match after two bounded attempts; submission refused.')
 
     def diagnostic(self, name):
         try:
@@ -456,23 +529,10 @@ class Journey:
         self.diagnostic('01-native-sign-in')
 
     def login_and_cache(self):
-        def login_control(password):
-            controls = [node for node in self.tree().iter('node')
-                        if node.get('class') == 'android.widget.EditText'
-                        and node.get('password') == str(password).lower() and bounds(node)]
-            require(len(controls) == 1, 'Expected one visible native login field for this step.')
-            return controls[0]
-
-        for secure, key in ((False, 'email'), (True, 'password')):
-            value = self.info['driverA'][key]
-            require(re.fullmatch(r'[a-zA-Z0-9@._-]+', value), 'Synthetic input must not contain shell metacharacters.')
-            # Re-read after each IME layout change. Old coordinates can target another control.
-            self.tap_node(login_control(secure))
-            require(login_control(secure).get('focused') == 'true', 'The intended native login field did not receive focus.')
-            self.adb('shell', 'input', 'text', value)
-            entered = login_control(secure).get('text', '')
-            require(len(entered) == len(value) if secure else entered == value,
-                    'The native login field did not receive the complete synthetic input.')
+        fields = [node for node in self.tree().iter('node') if node.get('class') == 'android.widget.EditText' and bounds(node)]
+        require(len(fields) == 2, 'Expected the actual email and password login controls.')
+        self.enter_text(0, self.info['driverA']['email'], 'email', 'driver@matter.com')
+        self.enter_text(1, self.info['driverA']['password'], 'password', '••••••••', secret=True)
         self.dismiss_keyboard_if_visible('login')
         self.tap('Sign in', exact=True)
         self.wait_text('Dashboard', timeout=75)
@@ -664,8 +724,7 @@ class Journey:
         self.open_bag_returns()
         self.tap('Scan Bag QR Code')
         self.wait_text('Camera permission is required for scanning.')
-        self.tap('Printed bag ID')
-        self.adb('shell', 'input', 'text', 'BAG_00523')
+        self.enter_text(0, 'BAG_00523', 'printed_bag_id', 'Printed bag ID')
         self.dismiss_keyboard_if_visible('manual-bag-entry')
         self.report['manualEntryStartedAt'] = utc_now()
         self.tap('Add Bag ID')

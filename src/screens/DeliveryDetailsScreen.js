@@ -739,10 +739,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
 
   const nextStep = getNextStep();
   const isFailed = delivery?.displayStatus === 'cancelled';
-  const backToDeliveries = () => navigation.navigate('Deliveries', {
-    screen: 'DeliveriesList',
-    params: { refresh: true },
-  });
+  const backToDeliveries = () => navigation.popTo('DeliveriesList', { refresh: true }, { merge: true });
 
   if (loading) {
     return (

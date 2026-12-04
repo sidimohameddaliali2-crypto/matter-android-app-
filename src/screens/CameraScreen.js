@@ -147,14 +147,10 @@ const CameraScreen = ({ navigation, route }) => {
       }
       if (generation.current !== cameraGeneration || !sameOwner()) return;
     }
-    navigation.navigate({
-      name: 'DeliveryDetails',
-      params: {
-        capturedPhoto: photo,
-        photoSource: source,
-      },
-      merge: true,
-    });
+    navigation.popTo('DeliveryDetails', {
+      capturedPhoto: photo,
+      photoSource: source,
+    }, { merge: true });
   };
 
   // ── Permission states ──────────────────────────────────────────────────────

@@ -201,6 +201,7 @@ class NativeHarnessGuards(unittest.TestCase):
         for method, window, expected in [
             ('mInputShown=true mImeWindowVis=0x3', focused, True),
             ('mInputShown=true mImeWindowVis=3', focused, True),
+            ('mInputShown=false mImeWindowVis=0x3', focused, True),
             ('mInputShown=false mImeWindowVis=0x0', focused, False),
             ('mInputShown=true mImeWindowVis=0x1', focused, False),
             ('mInputShown=true', focused, False),
@@ -233,6 +234,111 @@ class NativeHarnessGuards(unittest.TestCase):
                 journey.dismiss_keyboard_if_visible('manual-bag-entry')
             self.assertEqual(adb.call_count, 3)
             adb.assert_called_with('shell', 'input', 'keyevent', '4')
+
+    def test_stale_keyboard_observations_cannot_send_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            with patch.object(journey, 'adb', side_effect=[
+                'mInputShown=false mImeWindowVis=0x3',
+                'mCurrentFocus=Window{a u0 com.matterapp.online.qa/.MainActivity}',
+            ]) as adb, patch.object(native.time, 'monotonic', side_effect=[100, 104]):
+                journey.dismiss_keyboard_if_visible('login')
+            self.assertEqual(adb.call_count, 2)
+            self.assertEqual(adb.call_args_list[1].args, ('shell', 'dumpsys', 'window'))
+            self.assertFalse(journey.report['keyboardChecks'][0]['dismiss'])
+
+    def test_password_text_is_removed_from_retained_ui_xml(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            xml = '<?xml version="1.0"?><hierarchy><node class="android.widget.EditText" password="true" '
+            xml += 'text="synthetic-secret-value" content-desc="synthetic-secret-value" /></hierarchy>'
+            with patch.object(journey, 'adb', side_effect=['', xml]):
+                root = journey.tree()
+            self.assertEqual(next(root.iter('node')).get('text'), 'synthetic-secret-value')
+            self.assertNotIn('synthetic-secret-value', (Path(directory) / 'last-window.xml').read_text())
+
+
+class NativeTextEntryGuards(unittest.TestCase):
+    def journey(self, directory):
+        return native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+
+    def node(self, text, focused=True, secret=False):
+        return ET.Element('node', {'class': 'android.widget.EditText', 'text': text,
+            'focused': str(focused).lower(), 'password': str(secret).lower(), 'bounds': '[10,10][300,100]'})
+
+    def test_exact_readback_rejects_the_observed_dropped_first_character(self):
+        self.assertFalse(native.entered_text_matches(self.node('rivera@example.invalid'), 'drivera@example.invalid'))
+        self.assertTrue(native.entered_text_matches(self.node('drivera@example.invalid'), 'drivera@example.invalid'))
+        self.assertFalse(native.entered_text_matches(self.node('BAG_0052'), 'BAG_00523'))
+        self.assertTrue(native.entered_text_matches(self.node('BAG_00523'), 'BAG_00523'))
+
+    def test_secret_readback_checks_observable_length_and_secure_field_without_claiming_plaintext(self):
+        expected = 'synthetic-password'
+        self.assertTrue(native.entered_text_matches(self.node('•' * len(expected), secret=True), expected, True))
+        self.assertFalse(native.entered_text_matches(self.node('•' * (len(expected) - 1), secret=True), expected, True))
+        self.assertFalse(native.entered_text_matches(self.node(expected, secret=False), expected, True))
+
+    def test_unfocused_control_never_receives_injected_credentials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            with patch.object(journey, 'edit_field', return_value=self.node('Email', focused=False)), \
+                 patch.object(journey, 'tap_node'), patch.object(journey, 'adb') as adb, patch.object(native.time, 'sleep'):
+                with self.assertRaisesRegex(AssertionError, 'did not acquire focus'):
+                    journey.enter_text(0, 'drivera@example.invalid', 'email', 'Email')
+            adb.assert_not_called()
+
+    def exercise_entry(self, *, always_drop=False, secret=False):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        journey = self.journey(temporary.name)
+        expected = 'synthetic-password' if secret else 'drivera@example.invalid'
+        placeholder = '••••••••' if secret else 'Email'
+        state = {'value': '', 'focused': False, 'writes': 0, 'clears': 0, 'tap_bounds': []}
+        reads = []
+
+        def field(index):
+            reads.append(index)
+            value = ('•' * len(state['value']) if secret else state['value']) or placeholder
+            node = self.node(value, state['focused'], secret)
+            node.set('bounds', f'[10,{10 + len(reads)}][300,{100 + len(reads)}]')
+            return node
+
+        def tap(node):
+            state['focused'] = True
+            state['tap_bounds'].append(node.get('bounds'))
+
+        def adb(*args, **kwargs):
+            if args[:3] == ('shell', 'input', 'text'):
+                self.assertTrue(state['focused'])
+                state['writes'] += 1
+                state['value'] = args[3][1:] if always_drop or state['writes'] == 1 else args[3]
+            elif args[:4] == ('shell', 'input', 'keyevent', 'KEYCODE_DEL'):
+                state['clears'] += 1
+                state['value'] = ''
+            return ''
+
+        with patch.object(journey, 'edit_field', side_effect=field), patch.object(journey, 'tap_node', side_effect=tap), \
+             patch.object(journey, 'adb', side_effect=adb), patch.object(native.time, 'sleep'):
+            if always_drop:
+                with self.assertRaisesRegex(AssertionError, 'two bounded attempts; submission refused'):
+                    journey.enter_text(0, expected, 'password' if secret else 'email', placeholder, secret)
+            else:
+                journey.enter_text(0, expected, 'password' if secret else 'email', placeholder, secret)
+        self.assertEqual(state['writes'], 2)
+        self.assertEqual(state['clears'], 2)
+        self.assertNotEqual(state['tap_bounds'][0], state['tap_bounds'][1])
+        report = (Path(temporary.name) / 'journey.json').read_text()
+        self.assertNotIn(expected, report)
+        self.assertEqual(json.loads(report)['textEntryChecks'][-1]['matched'], not always_drop)
+
+    def test_missing_character_is_cleared_and_retried_with_current_geometry(self):
+        self.exercise_entry()
+
+    def test_a_mismatched_input_cannot_reach_submission_after_two_attempts(self):
+        self.exercise_entry(always_drop=True)
+
+    def test_masked_password_length_is_verified_without_retaining_the_password(self):
+        self.exercise_entry(secret=True)
 
 
 class ManualRecoveryAssertions(unittest.TestCase):
