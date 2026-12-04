@@ -47,19 +47,30 @@ const syncSummary = (state, queue, error = null) => {
       ? 'A saved action needs correction. Its evidence is still on this phone.'
       : queue.some(item => item.status === 'failed') ? 'Saved actions will retry automatically when a connection is available.' : null);
 };
+export const WORKLIST_REQUEST_SUPERSEDED = 'WORKLIST_REQUEST_SUPERSEDED';
 // Async thunks
 export const fetchDriverDeliveries = createAsyncThunk(
   'deliveries/fetchDriverDeliveries',
   async (driverId, { rejectWithValue, dispatch, requestId, getState }) => {
     const owner = offlineSyncService.getAccountId();
     const generation = offlineSyncService.getSessionGeneration();
-    const stillCurrent = () => generation === offlineSyncService.getSessionGeneration() &&
-      requestId === getState().deliveries.requests.fetchDriverDeliveries;
+    const staleRequest = () => {
+      if (generation !== offlineSyncService.getSessionGeneration() || owner !== offlineSyncService.getAccountId()) {
+        return { code: 'WORKLIST_ACCOUNT_CHANGED', message: 'Driver changed. Please refresh your worklist.' };
+      }
+      if (requestId !== getState().deliveries.requests.fetchDriverDeliveries) {
+        return { code: WORKLIST_REQUEST_SUPERSEDED, message: 'A newer worklist request replaced this refresh.' };
+      }
+      return null;
+    };
     let cached;
     let cacheError;
     try { cached = await loadWorklist(owner, driverId); } catch (error) { cacheError = error.message; }
-    if (!stillCurrent()) return rejectWithValue('Driver changed.');
+    const staleBeforeRead = staleRequest();
+    if (staleBeforeRead) return rejectWithValue(staleBeforeRead);
     const queue = await offlineSyncService.getSyncQueue();
+    const staleAfterQueue = staleRequest();
+    if (staleAfterQueue) return rejectWithValue(staleAfterQueue);
     const viewFor = (deliveries, savedQueue = queue) => {
       const view = { deliveries: deliveries.map(d => attachDisplayStatus({ ...d, serverStatus: d.status })), allDeliveries: [], history: [] };
       applyQueue(view, savedQueue);
@@ -68,8 +79,11 @@ export const fetchDriverDeliveries = createAsyncThunk(
     if (cached && !getState().deliveries.worklistStatus) dispatch({ type: 'deliveries/worklistRestored', payload: { ...cached, deliveries: viewFor(cached.deliveries), queue }, meta: { requestId } });
     try {
       const sinceRevision = await worklistRevision(owner);
+      const staleBeforeRequest = staleRequest();
+      if (staleBeforeRequest) return rejectWithValue(staleBeforeRequest);
       const response = await driverService.getTodayDeliveries(driverId);
-      if (!stillCurrent()) return rejectWithValue('Driver changed.');
+      const staleAfterResponse = staleRequest();
+      if (staleAfterResponse) return rejectWithValue(staleAfterResponse);
       const { deliveries: rawDeliveries, meta } = parseDeliveryResponse(response);
       let deliveries = Array.isArray(rawDeliveries) ? rawDeliveries : [];
       const fetchedAt = new Date().toISOString();
@@ -79,19 +93,27 @@ export const fetchDriverDeliveries = createAsyncThunk(
         if (saved) deliveries = saved.deliveries;
       }
       catch { warning = 'Stops loaded, but this phone could not save them for offline use. Free storage and refresh.'; }
+      const staleAfterSave = staleRequest();
+      if (staleAfterSave) return rejectWithValue(staleAfterSave);
       const latestQueue = await offlineSyncService.getSyncQueue();
-      if (!stillCurrent()) return rejectWithValue('Driver changed.');
+      const staleBeforeSuccess = staleRequest();
+      if (staleBeforeSuccess) return rejectWithValue(staleBeforeSuccess);
       const view = { deliveries: deliveries.map(d => attachDisplayStatus({ ...d, serverStatus: d.status })), allDeliveries: [], history: [] };
       applyQueue(view, latestQueue);
       return { deliveries: view.deliveries, meta, queue: latestQueue, worklistStatus: {
         source: 'server', fetchedAt, serviceDate: dubaiServiceDate(), stale: false, warning,
       } };
     } catch (error) {
-      if (!stillCurrent() || [401, 403].includes(error?.response?.status)) return rejectWithValue({ permissionDenied: true, message: 'Please sign in with permission to view these stops.' });
+      const staleAfterFailure = staleRequest();
+      if (staleAfterFailure) return rejectWithValue(staleAfterFailure);
+      if ([401, 403].includes(error?.response?.status)) return rejectWithValue({ permissionDenied: true, message: 'Please sign in with permission to view these stops.' });
       if (cached) {
         const latestQueue = await offlineSyncService.getSyncQueue();
+        const staleBeforeCache = staleRequest();
+        if (staleBeforeCache) return rejectWithValue(staleBeforeCache);
         const latestCache = await loadWorklist(owner, driverId);
-        if (!stillCurrent()) return rejectWithValue('Driver changed.');
+        const staleAfterCache = staleRequest();
+        if (staleAfterCache) return rejectWithValue(staleAfterCache);
         return { ...latestCache, deliveries: viewFor(latestCache.deliveries, latestQueue), queue: latestQueue };
       }
       return rejectWithValue(cacheError || error.response?.data?.message || 'No saved stops are available. Connect once to load your worklist.');

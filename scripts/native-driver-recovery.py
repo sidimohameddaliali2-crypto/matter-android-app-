@@ -106,15 +106,8 @@ def keyboard_state(input_method, windows):
     visible = re.search(r'\bmImeWindowVis=(0x[0-9a-fA-F]+|\d+)\b', input_method)
     focus = re.search(r'^\s*mCurrentFocus=(.*)$', windows, re.M)
     window_bits = None if visible is None else int(visible.group(1), 16 if visible.group(1).startswith('0x') else 10)
-    ime_visible = None if window_bits is None else bool(window_bits & 0x2)
-    if window_bits is None:
-        # Android 7 prints the very same flags via imeWindowStatusToString.
-        # Only an explicitly present, empty status line means both bits are off.
-        status = re.findall(r'^[ \t]*mImeWindowVis=([^\r\n]*)$', input_method, re.M)
-        if len(status) == 1 and status[0].rstrip() in ('', 'Active', 'Visible', 'Active|Visible'):
-            ime_visible = 'Visible' in status[0]
     state = {'inputShown': None if shown is None else shown.group(1) == 'true',
-             'imeWindowVisible': ime_visible,
+             'imeWindowVisible': None if window_bits is None else bool(window_bits & 0x2),
              'qaWindowFocused': None if focus is None else PACKAGE + '/' in focus.group(1)}
     return state
 

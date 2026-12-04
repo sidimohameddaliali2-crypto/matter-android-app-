@@ -46,6 +46,7 @@
         "android.permission.FOREGROUND_SERVICE_LOCATION"
       ],
       "package": "com.matterapp.online",
+      "allowBackup": false,
       "versionCode": 2
     },
     "web": {
@@ -101,6 +102,7 @@
       "expo-font",
       "./plugins/withAndroidLinkingQueries.js",
       "./plugins/withAndroidReleaseChecks.js",
+      "./plugins/withAndroidBackupExclusions.js",
       "./plugins/withCameraLifecycle.js",
       [
         "@sentry/react-native/expo",

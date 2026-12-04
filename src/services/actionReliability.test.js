@@ -5,7 +5,8 @@ import { offlineSyncService as sync } from './offlineSyncService';
 import { createActionSyncScheduler } from './actionSyncScheduler';
 import { loadBagDraft, updateBagDraft } from './bagReturnDraft';
 import { loadWorklist, saveWorklist, recentCollectionReceipts } from './worklistCache';
-import deliveriesReducer, { fetchDriverDeliveries, refreshDriverWorklist, returnBag, completeDelivery } from '../store/deliveriesSlice';
+import * as worklistCache from './worklistCache';
+import deliveriesReducer, { fetchDriverDeliveries, refreshDriverWorklist, returnBag, completeDelivery, WORKLIST_REQUEST_SUPERSEDED } from '../store/deliveriesSlice';
 import { createOutboxQueueStorage } from '../offline/queueStorage';
 import { MemoryOfflineRepository } from '../offline/memoryRepository';
 import { bagAcquisition, returnEvidence } from '../utils/bagId';
@@ -18,6 +19,11 @@ jest.mock('../utils/logger', () => ({ __esModule: true, default: { log: jest.fn(
 const store = () => configureStore({ reducer: { deliveries: deliveriesReducer } });
 const error = status => Object.assign(new Error(`HTTP ${status}`), { response: { status, data: { message: `HTTP ${status}` } } });
 const evidence = { bagId: 'BAG-0042', eventId: 'original-scan', acquisition: { method: 'qr', scannedAt: '2026-12-04T02:10:00.000Z' }, notes: '', photoUrl: null };
+const deferred = () => {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+};
 beforeEach(async () => {
   jest.clearAllMocks();
   for (const mock of [api.get, api.post, api.put, api.patch]) mock.mockReset();
@@ -42,6 +48,109 @@ test('online worklist cold-reopens offline with exact IDs and unfinished previou
   const result = await reopened.dispatch(fetchDriverDeliveries('driver-profile-a')).unwrap();
   expect(result.deliveries.map(row => [row._id, row.user_id, row.scheduledTime])).toEqual(rows.map(row => [row._id, row.user_id, row.scheduledTime]));
   expect(result.worklistStatus).toMatchObject({ source: 'cache', stale: true });
+});
+
+test('overlapping same-account refreshes keep the newer offline roster and exact pending evidence', async () => {
+  await saveWorklist('driver-a', 'profile', [{ _id: 'kept-stop', type: 'Collection', status: 'assigned' }], {});
+  const pending = await sync.addToSyncQueue('kept-stop', 'completeDelivery', {
+    stopType: 'Collection', noBagsAvailable: true,
+    proof: { type: 'bag_collection', timestamp: '2026-12-04T09:00:00.000Z' },
+  });
+  api.get.mockRejectedValue(new Error('offline'));
+  const s = store();
+  const older = s.dispatch(fetchDriverDeliveries('profile'));
+  const newer = s.dispatch(fetchDriverDeliveries('profile'));
+  await expect(older.unwrap()).rejects.toMatchObject({ code: WORKLIST_REQUEST_SUPERSEDED });
+  const restored = await newer.unwrap();
+  expect(restored.worklistStatus.source).toBe('cache');
+  expect(s.getState().deliveries.deliveries.map(item => item._id)).toEqual(['kept-stop']);
+  expect(s.getState().deliveries.error).toBeNull();
+  expect(await sync.getSyncQueue()).toEqual([pending]);
+});
+
+test.each(['response', 'permission error'])('a superseded in-flight %s cannot replace or invalidate the newer roster', async completion => {
+  let resolveOld;
+  let rejectOld;
+  api.get.mockImplementationOnce(() => new Promise((resolve, reject) => { resolveOld = resolve; rejectOld = reject; }))
+    .mockResolvedValue({ data: { deliveries: [{ _id: 'newer-stop', status: 'assigned' }] } });
+  const s = store();
+  const older = s.dispatch(fetchDriverDeliveries('profile'));
+  while (!resolveOld) await Promise.resolve();
+  await s.dispatch(fetchDriverDeliveries('profile')).unwrap();
+  if (completion === 'response') resolveOld({ data: { deliveries: [{ _id: 'obsolete-stop', status: 'assigned' }] } });
+  else rejectOld(error(403));
+  await expect(older.unwrap()).rejects.toMatchObject({ code: WORKLIST_REQUEST_SUPERSEDED });
+  expect(s.getState().deliveries.deliveries.map(item => item._id)).toEqual(['newer-stop']);
+  expect(s.getState().deliveries.error).toBeNull();
+  expect((await loadWorklist('driver-a', 'profile')).deliveries.map(item => item._id)).toEqual(['newer-stop']);
+});
+
+test('account switch still rejects the original request without exposing or saving its late response', async () => {
+  await saveWorklist('driver-a', 'profile-a', [{ _id: 'original-cache', status: 'assigned' }], {});
+  let resolveOld;
+  api.get.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }))
+    .mockResolvedValue({ data: { deliveries: [{ _id: 'new-owner-stop', status: 'assigned' }] } });
+  const s = store();
+  const older = s.dispatch(fetchDriverDeliveries('profile-a'));
+  while (!resolveOld) await Promise.resolve();
+  await sync.configureAccount('driver-b');
+  s.dispatch({ type: 'session/reset' });
+  await s.dispatch(fetchDriverDeliveries('profile-b')).unwrap();
+  resolveOld({ data: { deliveries: [{ _id: 'late-private-stop', status: 'assigned' }] } });
+  await expect(older.unwrap()).rejects.toMatchObject({ code: 'WORKLIST_ACCOUNT_CHANGED' });
+  expect(s.getState().deliveries.deliveries.map(item => item._id)).toEqual(['new-owner-stop']);
+  expect((await loadWorklist('driver-a', 'profile-a')).deliveries.map(item => item._id)).toEqual(['original-cache']);
+  expect((await loadWorklist('driver-b', 'profile-b')).deliveries.map(item => item._id)).toEqual(['new-owner-stop']);
+});
+
+test.each(['initial queue', 'revision', 'cache write', 'final queue', 'fallback queue', 'fallback cache'].flatMap(boundary =>
+  ['account switch', 'newer request'].map(change => [boundary, change])
+))('%s IO cannot restore, request or succeed after %s', async (boundary, change) => {
+  await saveWorklist('driver-a', 'profile', [{ _id: 'private-cached-stop', status: 'assigned' }], {});
+  if (boundary.startsWith('fallback')) api.get.mockRejectedValue(new Error('offline'));
+  else api.get.mockResolvedValue({ data: { deliveries: [{ _id: 'server-stop', status: 'assigned' }] } });
+  const started = deferred();
+  const release = deferred();
+  const [object, method, selectedCall] = {
+    'initial queue': [sync, 'getSyncQueue', 1],
+    revision: [worklistCache, 'worklistRevision', 1],
+    'cache write': [worklistCache, 'saveWorklist', 1],
+    'final queue': [sync, 'getSyncQueue', 2],
+    'fallback queue': [sync, 'getSyncQueue', 2],
+    'fallback cache': [worklistCache, 'loadWorklist', 2],
+  }[boundary];
+  const original = object[method].bind(object);
+  let calls = 0;
+  jest.spyOn(object, method).mockImplementation(async (...args) => {
+    const pause = ++calls === selectedCall;
+    const value = await original(...args);
+    if (pause) { started.resolve(); await release.promise; }
+    return value;
+  });
+  const actions = [];
+  const s = configureStore({ reducer: { deliveries: deliveriesReducer }, middleware: getDefault =>
+    getDefault().concat(() => next => action => { actions.push(action); return next(action); }),
+  });
+  const older = s.dispatch(fetchDriverDeliveries('profile'));
+  await started.promise;
+  if (change === 'account switch') {
+    await sync.configureAccount('driver-b');
+    // Deliberately delay session/reset: the thunk must itself fence IO, even
+    // before the auth effect has reset the old request ID in Redux.
+  } else await s.dispatch(fetchDriverDeliveries('profile')).unwrap();
+  const afterChange = actions.length;
+  const beforeRelease = s.getState().deliveries.deliveries;
+  release.resolve();
+  await expect(older.unwrap()).rejects.toMatchObject({ code: change === 'account switch'
+    ? 'WORKLIST_ACCOUNT_CHANGED' : WORKLIST_REQUEST_SUPERSEDED });
+  expect(actions.slice(afterChange).filter(action => [
+    'deliveries/worklistRestored', fetchDriverDeliveries.fulfilled.type,
+  ].includes(action.type))).toEqual([]);
+  expect(s.getState().deliveries.deliveries).toEqual(beforeRelease);
+  if (change === 'account switch' && ['initial queue', 'revision'].includes(boundary)) {
+    expect(api.get).not.toHaveBeenCalled();
+  }
+  expect(await loadWorklist('driver-b', 'profile')).toBeNull();
 });
 
 test('the same driver profile under another signed-in owner cannot read the saved worklist', async () => {
@@ -71,9 +180,9 @@ test('an unavailable canonical worklist uses its saved carry-over jobs instead o
   expect(result.worklistStatus.source).toBe('cache');
 });
 
-test('server permission denial clears a previously restored cache view', async () => {
+test.each([401, 403])('current HTTP%s permission denial clears a previously restored cache view', async status => {
   await saveWorklist('driver-a', 'profile', [{ _id: 'private-stop' }], {});
-  api.get.mockRejectedValue(error(403));
+  api.get.mockRejectedValue(error(status));
   const s = store();
   await s.dispatch(fetchDriverDeliveries('profile'));
   expect(s.getState().deliveries.deliveries).toEqual([]);
