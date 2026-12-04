@@ -4,7 +4,7 @@ import { backoffDelayMs } from '../offline/backoff';
 import { acknowledgeWorklist } from './worklistCache';
 import api from './api';
 import { deliveryService } from './deliveryService';
-import { completionRequestForServer } from './cameraProof';
+import { completionRequestForServer, doorVisitTime } from './cameraProof';
 import {
   account, generation, configureAccount, keyForAccount, locked, readQueue,
   writeQueue, removeQueue, initializeStorage, adoptStorageAdapter,
@@ -56,7 +56,8 @@ function collectionContract(item) {
 
 function noBagCapture(data, deliveryId) {
   const { proof, photo } = data;
-  const binding = proof?.cameraBinding;
+  const visitTime = doorVisitTime(proof, deliveryId, account);
+  const interval = proof?.cameraCaptureInterval;
   if (data.bagId || proof?.bagId || proof?.scannedBags?.length || proof?.bagAcquisitions?.length ||
       proof?.bagIds?.length || proof?.returnedBags?.length) {
     throw new Error('A no-bag report cannot include collected bag labels. Keep the original scan for review.');
@@ -64,8 +65,7 @@ function noBagCapture(data, deliveryId) {
   if (!account || !deliveryId || typeof photo?.uri !== 'string' || !photo.uri.startsWith('file://') ||
       typeof photo.clientId !== 'string' || !photo.clientId.trim() || photo.orderId !== deliveryId ||
       data.photoUrl || proof?.photoUrl || proof?.images?.length || proof?.photoSource !== 'camera' ||
-      !binding || binding.actorId !== account || binding.orderId !== deliveryId || binding.capturedAt !== proof.photoCapturedAt ||
-      !/(?:Z|[+-]\d{2}:\d{2})$/.test(binding.capturedAt) || !Number.isFinite(Date.parse(binding.capturedAt))) {
+      !visitTime || (interval && (data.location || proof.timestamp !== visitTime || (data.occurredAt && data.occurredAt !== visitTime)))) {
     throw new Error('A no-bag report needs the original door photo taken for this driver and collection.');
   }
   if (data.location && !proof.handsetFix) {
@@ -74,7 +74,7 @@ function noBagCapture(data, deliveryId) {
   if (data.incompleteIdentification || (data.reportedQuantity != null && data.reportedQuantity !== 0)) {
     throw new Error('A no-bag report must record zero bags.');
   }
-  return { ...data, noBagPhotoContract: 3, reportedQuantity: 0, incompleteIdentification: false };
+  return { ...data, ...(interval && { occurredAt: visitTime }), noBagPhotoContract: 3, reportedQuantity: 0, incompleteIdentification: false };
 }
 
 const collectionReview = receipt => ({
@@ -213,6 +213,12 @@ export const offlineSyncService = {
       attemptToken = token;
       const options = token ? { headers: { Authorization: `Bearer ${token}` } } : undefined;
       if (currentGeneration !== generation) return;
+      const interval = item.data?.proof?.cameraCaptureInterval;
+      if (interval && (collectionContract(item) !== 3 || item.data.noBagsAvailable !== true ||
+          !doorVisitTime(item.data.proof, item.deliveryId, account) || interval.finishedAt !== item.data.occurredAt ||
+          interval.finishedAt !== item.data.proof.timestamp || item.data.location)) {
+        throw Object.assign(new Error('The saved door photo does not match this visit or account.'), { retryable: false });
+      }
       const binding = item.data?.proof?.cameraBinding;
       if (binding && (binding.orderId !== item.deliveryId || binding.actorId !== account)) {
         throw Object.assign(new Error('Photo belongs to another delivery or account.'), { retryable: false });
@@ -243,7 +249,8 @@ export const offlineSyncService = {
           if (contract === 3 && (String(response.headers?.['x-matter-collection-contract']) !== '3' ||
               delivery?._id !== item.deliveryId || !submittingDriver || receipt?.actor !== submittingDriver ||
               receipt.noBagsAvailable !== true || receipt.eventId !== operationIdFor(item) ||
-              !photoUrl || delivery.collectionDetails.collectedPhotoUrl !== photoUrl)) {
+              !photoUrl || delivery.collectionDetails.collectedPhotoUrl !== photoUrl ||
+              (interval && Date.parse(receipt.occurredAt) !== Date.parse(interval.finishedAt)))) {
             throw new Error('The server did not confirm the original door photo and visit. The evidence is still saved on this phone.');
           }
           if (contract === 2 && receipt?.eventId !== operationIdFor(item)) {

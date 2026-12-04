@@ -82,9 +82,9 @@ const CameraScreen = ({ navigation, route }) => {
       saved = await persistProofPhoto(compressed.uri, { expectedBytes: compressed.bytes });
       if (!isCurrent()) return;
       if (deliveryId) {
-        const evidence = cameraEvidence({ orderId: deliveryId, actorId, exif: raw.exif, started, finished, position: await position });
+        const evidence = cameraEvidence({ orderId: deliveryId, actorId, exif: raw.exif, started, finished, position: await position, collectionDoor: door });
         if (!isCurrent()) return;
-        if (door && (!evidence.cameraBinding || !expectedScheduledTime)) throw new Error('The visit or camera time could not be confirmed. Reopen this stop and retake the door photo.');
+        if (door && (!(evidence.cameraBinding || evidence.cameraCaptureInterval) || !expectedScheduledTime)) throw new Error('The visit or camera time could not be confirmed. Reopen this stop and retake the door photo.');
         saved = { ...saved, capture: { orderId: deliveryId, actorId, session, evidence,
           ...(door && {purpose:source, expectedScheduledTime}) } };
       }

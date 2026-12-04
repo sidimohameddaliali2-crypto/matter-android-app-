@@ -11,7 +11,7 @@ import { deliveryService } from '../services/deliveryService';
 import { offlineSyncService } from '../services/offlineSyncService';
 import { completeDelivery, updateDeliveryStatus } from '../store/deliveriesSlice';
 import { attachDisplayStatus, isBagCollectionStop } from '../services/deliveryParser';
-import { foregroundPosition } from '../services/cameraProof';
+import { foregroundPosition, doorVisitTime } from '../services/cameraProof';
 import { releaseProofPhoto, restoreProofPhoto } from '../services/photoStorage';
 import useCollectionCapture, { addCollectionLabel, collectionQuantities } from '../hooks/useCollectionCapture';
 import { isBagCode, hasBagExceptions } from '../utils/bagId';
@@ -673,10 +673,9 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
     }
     const { capture, clientId, uri } = doorPhoto;
     const evidence = capture.evidence;
+    const visitTime = doorVisitTime(evidence, deliveryId, actorId);
     if (!belongsToCurrentSession(capture, deliveryId) || !uri || !clientId ||
-        evidence?.photoSource !== 'camera' || evidence.cameraBinding?.orderId !== deliveryId ||
-        evidence.cameraBinding?.actorId !== actorId || evidence.cameraBinding?.capturedAt !== evidence.photoCapturedAt ||
-        !Number.isFinite(Date.parse(evidence.photoCapturedAt)) || Date.parse(evidence.photoCapturedAt) > Date.now() ||
+        !visitTime || Date.parse(visitTime) > Date.now() ||
         !capture.expectedScheduledTime || Date.parse(capture.expectedScheduledTime) !== Date.parse(displayedDelivery.scheduledTime)) {
       Alert.alert('Retake door photo', 'The saved photo does not match this visit. Take a new door photo.');
       return;
@@ -694,7 +693,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
           const result = await dispatch(completeDelivery({deliveryId,stopType:'Collection',noBagsAvailable:true,
             reportedQuantity:0,incompleteIdentification:false,expectedScheduledTime:capture.expectedScheduledTime,
             operationId:'mobile:door:'+clientId,photo:{uri,clientId,orderId:deliveryId},
-            proof:{...evidence,type:'bag_collection',timestamp:evidence.photoCapturedAt,notes:'Driver reported no bags at the pickup location.'},
+            proof:{...evidence,type:'bag_collection',timestamp:visitTime,notes:'Driver reported no bags at the pickup location.'},
             ...(evidence.handsetFix && evidence.location && {location:evidence.location}), background:true,
           })).unwrap();
           await releaseProofPhoto(doorPhoto,{keepFile:!!result?.queued}).catch(()=>logger.warn('Door photo draft cleanup pending'));

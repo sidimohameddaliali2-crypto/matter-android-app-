@@ -558,10 +558,17 @@ const doorTimestamp = '2026-12-04T02:03:00Z';
 const doorPhoto = { uri:'file://synthetic/door.jpg', clientId:'original-door-image', orderId:'collection-a' };
 const doorProof = { type:'bag_collection', timestamp:doorTimestamp, photoSource:'camera', photoCapturedAt:doorClock,
   cameraBinding:{ actorId:'driver-a', orderId:'collection-a', capturedAt:doorClock } };
+const intervalProof = { type:'bag_collection', timestamp:doorTimestamp, photoSource:'camera',
+  cameraCaptureInterval:{ orderId:'collection-a', actorId:'driver-a', startedAt:doorClock, finishedAt:doorTimestamp } };
 const doorInput = { deliveryId:'collection-a', stopType:'Collection', noBagsAvailable:true, expectedScheduledTime:'2026-12-03T03:00:00Z',
   photo:doorPhoto, proof:doorProof, operationId:'mobile:original-door-visit', background:true };
 
 test.each([
+  { proof:{...intervalProof, cameraCaptureInterval:{...intervalProof.cameraCaptureInterval, actorId:'other-driver'}} },
+  { proof:{...intervalProof, cameraCaptureInterval:{...intervalProof.cameraCaptureInterval, orderId:'other-stop'}} },
+  { proof:{...intervalProof, cameraCaptureInterval:{...intervalProof.cameraCaptureInterval, startedAt:'2026-12-04T02:01:59Z'}} },
+  { proof:{...intervalProof, photoCapturedAt:doorClock} }, { proof:{...intervalProof, timestamp:doorClock} },
+  { proof:intervalProof, location:{lat:12,lng:20} },
   { photo:undefined }, { photo:{ ...doorPhoto, orderId:'other-stop' } },
   { photoUrl:'https://example.invalid/old.jpg' }, { proof:{...doorProof,photoSource:'upload'} },
   { proof:{...doorProof,cameraBinding:{...doorProof.cameraBinding,actorId:'driver-b'}} },
@@ -573,11 +580,12 @@ test.each([
   expect(api.post).not.toHaveBeenCalled();
 });
 
-test.each(['async', 'outbox'])('door evidence survives restart, unsupported API and a lost response on %s', async adapter => {
+test.each([['async',doorProof], ['outbox',doorProof], ['outbox',intervalProof]])(
+  'door evidence survives restart, unsupported API and a lost response on %s (%j)', async (adapter, proof) => {
   if (adapter === 'outbox') await sync.adoptStorageAdapter(createOutboxQueueStorage(new MemoryOfflineRepository()));
   const url = 'https://photos.example.invalid/door.jpg';
   const upload = jest.spyOn(deliveryService, 'uploadPhoto').mockResolvedValue(url);
-  const { queueItem } = await store().dispatch(completeDelivery(doorInput)).unwrap();
+  const { queueItem } = await store().dispatch(completeDelivery({...doorInput, proof})).unwrap();
   expect(upload).not.toHaveBeenCalled();
   await sync.configureAccount(null);
   await sync.configureAccount('driver-b');
@@ -585,13 +593,15 @@ test.each(['async', 'outbox'])('door evidence survives restart, unsupported API 
   expect(upload).not.toHaveBeenCalled();
   await sync.configureAccount('driver-a');
   const acknowledged = { headers:{'x-matter-collection-contract':'3'}, data:{success:true,data:{delivery:{
-    _id:'collection-a',status:'completed',collectionDetails:{collectedPhotoUrl:url,completionReceipt:{actor:'driver-a',eventId:queueItem.operationId,noBagsAvailable:true}},
+    _id:'collection-a',status:'completed',collectionDetails:{collectedPhotoUrl:url,completionReceipt:{actor:'driver-a',eventId:queueItem.operationId,noBagsAvailable:true,
+      ...(proof.cameraCaptureInterval && { occurredAt:proof.timestamp })}},
   }}}};
   const delivery = acknowledged.data.data.delivery;
   const details = delivery.collectionDetails;
   const invalid = [
     { ...delivery, _id:'other-stop' },
-    ...[{actor:'other-driver'}, {eventId:'other-action'}, {noBagsAvailable:false}].map(change => ({
+    ...[{actor:'other-driver'}, {eventId:'other-action'}, {noBagsAvailable:false},
+      ...(proof.cameraCaptureInterval ? [{occurredAt:doorClock}] : [])].map(change => ({
       ...delivery, collectionDetails:{...details, completionReceipt:{...details.completionReceipt, ...change}},
     })),
     { ...delivery, collectionDetails:{...details,collectedPhotoUrl:'https://photos.example.invalid/other.jpg'} },
@@ -606,7 +616,7 @@ test.each(['async', 'outbox'])('door evidence survives restart, unsupported API 
     await sync.processSyncQueue();
     await sync.clearSyncedItems();
     expect((await sync.getSyncQueue())[0]).toMatchObject({id:queueItem.id,status:'failed',retryable:true,
-      data:{photo:doorPhoto,photoUrl:url,proof:doorProof,noBagPhotoContract:3}});
+      data:{photo:doorPhoto,photoUrl:url,proof,noBagPhotoContract:3}});
   }
   await sync.processSyncQueue();
   expect((await sync.getSyncQueue())[0]).toMatchObject({id:queueItem.id,status:'synced',confirmedStatus:'completed'});
@@ -614,7 +624,7 @@ test.each(['async', 'outbox'])('door evidence survives restart, unsupported API 
   expect(upload).toHaveBeenCalledWith(doorPhoto,'token-a');
   const payload = api.post.mock.calls[0][1];
   expect(payload).toMatchObject({eventId:queueItem.operationId,operationId:queueItem.operationId,reportedQuantity:0,
-    noBagsAvailable:true,photoClientId:doorPhoto.clientId,occurredAt:doorTimestamp,bagIds:[],proof:{...doorProof,photoUrl:url,images:[url]}});
+    noBagsAvailable:true,photoClientId:doorPhoto.clientId,occurredAt:doorTimestamp,bagIds:[],proof:{...proof,photoUrl:url,images:[url]}});
   for (const [path, body] of api.post.mock.calls) {
     expect(path).toBe('/deliveries/collection-a/collect/v3');
     expect(body).toEqual(payload);

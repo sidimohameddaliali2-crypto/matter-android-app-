@@ -1,6 +1,7 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { account, generation, keyForAccount, locked, readQueue, visitStoredQueues } from './deliveryQueueStorage';
+import { doorVisitTime } from './cameraProof';
 import { createClientId } from '../offline/uuid';
 import { ensureProofStorageSpace } from '../offline/storageHealth';
 
@@ -49,9 +50,10 @@ function managedFileName(uri) {
   return validName(name) ? name : null;
 }
 
-function bindingMatches(evidence, actorId, orderId) {
+function bindingMatches(evidence, actorId, orderId, purpose) {
   if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) return false;
   if (!Object.keys(evidence).length) return true; // A JPEG can have no usable EXIF clock.
+  if (evidence.cameraCaptureInterval) return purpose === 'collection-door' && Boolean(doorVisitTime(evidence, orderId, actorId));
   const binding = evidence.cameraBinding;
   return binding?.actorId === actorId && binding.orderId === orderId &&
     typeof evidence.photoCapturedAt === 'string' && binding.capturedAt === evidence.photoCapturedAt;
@@ -67,7 +69,7 @@ async function readSelection(actorId, orderId) {
     return null;
   }
   if (record?.version !== 1 || record.actorId !== actorId || record.orderId !== orderId ||
-      !validName(record.fileName) || !bindingMatches(record.evidence, actorId, orderId)) {
+      !validName(record.fileName) || !bindingMatches(record.evidence, actorId, orderId, record.purpose)) {
     // Keep the files intact. An explicit retake can replace an unreadable pointer.
     return null;
   }
@@ -144,7 +146,7 @@ export function acceptProofPhoto(photo) {
     const { actorId, orderId, evidence, session } = photo?.capture || {};
     const fileName = managedFileName(photo?.uri);
     if (!actorId || !orderId || !sameSession(actorId, session) || !fileName ||
-        !bindingMatches(evidence, actorId, orderId) || !await fileIsPresent(photo.uri)) {
+        !bindingMatches(evidence, actorId, orderId, photo.capture.purpose) || !await fileIsPresent(photo.uri)) {
       throw new Error('Unable to save this photo for the current driver and delivery.');
     }
     const previous = await readSelection(actorId, orderId);

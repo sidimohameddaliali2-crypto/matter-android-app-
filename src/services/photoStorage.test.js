@@ -55,6 +55,21 @@ test('a partial private copy cannot be accepted and the source remains available
   expect(FileSystem.deleteAsync).not.toHaveBeenCalledWith('file://cache/proof.jpg', expect.anything());
 });
 
+test('an interval-only JPEG restores with its visit and cannot be saved as a meal photo', async () => {
+  const original = photo('door-no-exif', {photoSource:'camera', cameraCaptureInterval:{
+    actorId, orderId, startedAt:capturedAt, finishedAt:'2026-11-30T02:15:09.250Z',
+  }});
+  await expect(acceptProofPhoto(original)).rejects.toThrow('current driver and delivery');
+  original.capture.purpose = 'collection-door';
+  original.capture.expectedScheduledTime = '2026-11-30T00:00:00.000Z';
+  await acceptProofPhoto(original);
+  await offlineSyncService.configureAccount(null);
+  await offlineSyncService.configureAccount(actorId);
+  await expect(restoreProofPhoto(actorId,orderId)).resolves.toEqual({
+    ...original, capture:{...original.capture, session:offlineSyncService.getSessionGeneration()},
+  });
+});
+
 test('an old accepted selection restores a deterministic upload identity without changing original evidence', async () => {
   await acceptProofPhoto(photo('legacy'));
   const [key] = await AsyncStorage.getAllKeys();
