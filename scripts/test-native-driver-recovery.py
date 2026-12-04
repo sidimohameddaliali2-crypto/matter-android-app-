@@ -162,6 +162,21 @@ class NativeHarnessGuards(unittest.TestCase):
             self.assertEqual(report['steps'][10]['name'], 'denied_camera_manual_entry_offline')
             self.assertEqual(report['steps'][-1]['name'], 'manual_acknowledgement_survives_restart')
 
+    def test_early_setup_failure_retains_stage_and_exit_without_dumping_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = Path(__file__).resolve().parents[1] / '.github/scripts/native-driver-recovery.sh'
+            env = {**os.environ, 'NATIVE_RESULTS_DIR': str(root / 'results'), 'NATIVE_BACKEND_DIR': str(root),
+                   'NATIVE_ARTIFACT_DIR': str(root), 'ANDROID_SDK_ROOT': str(root / 'missing-sdk'),
+                   'SOURCE_SHA': 'a' * 40, 'BACKEND_SHA': 'b' * 40, 'UNRELATED_TEST_SECRET': 'must-never-be-logged'}
+            outcome = subprocess.run(['bash', str(script)], env=env, text=True, capture_output=True, timeout=5)
+            self.assertNotEqual(outcome.returncode, 0)
+            report = json.loads((root / 'results/failure.json').read_text())
+            self.assertEqual(report['stage'], 'source_and_sdk_identity')
+            self.assertEqual(report['exitCode'], 1)
+            self.assertGreater(report['line'], 0)
+            self.assertNotIn('must-never-be-logged', outcome.stdout + outcome.stderr + json.dumps(report))
+
 
 class ManualRecoveryAssertions(unittest.TestCase):
     def setUp(self):
@@ -300,6 +315,82 @@ if os.environ['AVD_TEST_MODE'] != 'undiscoverable': print('matter-native-recover
                 _, results, outcome = self.run_setup(mode)
                 self.assertNotEqual(outcome.returncode, 0)
                 self.assertTrue((results / 'avd-environment.txt').exists())
+
+
+class NativeKvmHostGuards(unittest.TestCase):
+    def run_setup(self, mode):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        tools, results = root / 'bin', root / 'results'
+        tools.mkdir()
+        results.mkdir()
+        (tools / 'sudo').write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys
+args=sys.argv[1:]
+with open(os.environ['KVM_TEST_COMMANDS'],'a') as log: log.write(json.dumps(args)+'\\n')
+if args[0]=='tee':
+ assert args[1]=='/etc/udev/rules.d/99-kvm4all.rules'
+ assert 'MODE="0666"' in sys.stdin.read()
+elif args[:2]==['udevadm','settle']:
+ assert args[2:]==['--timeout=10']
+ if os.environ['KVM_TEST_MODE']=='settle-failure': sys.exit(1)
+ pathlib.Path(os.environ['KVM_TEST_SETTLED']).touch()
+''')
+        (tools / 'emulator').write_text('''#!/usr/bin/env python3
+import os, pathlib, sys
+assert sys.argv[1:]==['-accel-check']
+assert pathlib.Path(os.environ['KVM_TEST_SETTLED']).exists()
+print('synthetic KVM acceleration check')
+sys.exit(1 if os.environ['KVM_TEST_MODE']=='acceleration-failure' else 0)
+''')
+        for tool in tools.iterdir():
+            tool.chmod(0o755)
+        helper = Path(__file__).resolve().parents[1] / '.github/scripts/native-kvm.sh'
+        env = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'KVM_TEST_MODE': mode,
+               'KVM_TEST_COMMANDS': str(root / 'commands.jsonl'), 'KVM_TEST_SETTLED': str(root / 'settled')}
+        # Override only the host observations in this shell fixture. Production
+        # always checks the real /dev/kvm and real emulator acceleration.
+        script = '''set -euo pipefail
+source "$1"
+native_kvm_device_exists() { [[ "$KVM_TEST_MODE" != missing ]]; }
+native_kvm_device_usable() { [[ "$KVM_TEST_MODE" != permissions && -f "$KVM_TEST_SETTLED" ]]; }
+prepare_native_kvm "$2"
+'''
+        outcome = subprocess.run(['bash', '-c', script, 'kvm-test', str(helper), str(results)],
+                                 env=env, text=True, capture_output=True, timeout=5)
+        return root, results, outcome
+
+    def test_permissions_are_rechecked_after_udev_settles_before_acceleration(self):
+        root, results, outcome = self.run_setup('success')
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        commands = [json.loads(line) for line in (root / 'commands.jsonl').read_text().splitlines()]
+        self.assertEqual(commands[-2:], [['udevadm', 'trigger', '--name-match=kvm'], ['udevadm', 'settle', '--timeout=10']])
+        self.assertIn('read_write=false', (results / 'kvm-before.txt').read_text())
+        self.assertIn('read_write=true', (results / 'kvm-after.txt').read_text())
+        self.assertTrue((results / 'acceleration.txt').exists())
+
+    def test_missing_device_stops_before_permission_changes_with_a_precise_reason(self):
+        root, results, outcome = self.run_setup('missing')
+        self.assertNotEqual(outcome.returncode, 0)
+        self.assertIn('no KVM character device', outcome.stderr)
+        self.assertIn('character_device=false', (results / 'kvm-before.txt').read_text())
+        self.assertFalse((root / 'commands.jsonl').exists())
+
+    def test_failed_settle_or_permissions_cannot_be_treated_as_usable_kvm(self):
+        for mode, message in [('settle-failure', 'did not settle'), ('permissions', 'cannot read/write')]:
+            with self.subTest(mode=mode):
+                _, results, outcome = self.run_setup(mode)
+                self.assertNotEqual(outcome.returncode, 0)
+                self.assertIn(message, outcome.stderr)
+                self.assertTrue((results / 'kvm-after.txt').exists())
+                self.assertFalse((results / 'acceleration.txt').exists())
+
+    def test_emulator_acceleration_failure_cannot_be_ignored(self):
+        _, results, outcome = self.run_setup('acceleration-failure')
+        self.assertNotEqual(outcome.returncode, 0)
+        self.assertIn('rejected KVM acceleration', outcome.stderr)
+        self.assertTrue((results / 'acceleration.txt').exists())
 
 
 if __name__ == '__main__':

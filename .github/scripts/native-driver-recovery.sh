@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 # Disposable hosted emulator only. Reuses the caller's APK; never builds or
 # installs the production package, loads .env files, or contacts a live API.
-set -euo pipefail
+set -Eeuo pipefail
 mobile_root=$(cd "$(dirname "$0")/../.." && pwd)
 backend_root=${NATIVE_BACKEND_DIR:?Provide the reviewed backend checkout}
 artifact_dir=${NATIVE_ARTIFACT_DIR:?Provide the same-run QA APK artifact directory}
 results=${NATIVE_RESULTS_DIR:?Provide the diagnostics directory}
 sdk_root=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}
+mkdir -p "$results"
+native_stage=source_and_sdk_identity
+# Record a precise stage/line/exit code, without printing environment values
+# or commands that could later contain credentials. EXIT retains diagnostics.
+trap 'native_exit=$?; printf "{\"stage\":\"%s\",\"line\":%s,\"exitCode\":%s}\n" "$native_stage" "$LINENO" "$native_exit" > "$results/failure.json"; printf "Native recovery failed at stage %s (line %s, exit %s).\n" "$native_stage" "$LINENO" "$native_exit" >&2; exit "$native_exit"' ERR
 [[ -n "$sdk_root" && -d "$sdk_root" ]]
 [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$BACKEND_SHA" =~ ^[0-9a-f]{40}$ ]]
 [[ $(git -C "$mobile_root" rev-parse HEAD) == "$SOURCE_SHA" ]]
 [[ $(git -C "$backend_root" rev-parse HEAD) == "$BACKEND_SHA" ]]
-mkdir -p "$results"
 export PATH="$sdk_root/platform-tools:$sdk_root/emulator:$sdk_root/cmdline-tools/latest/bin:$PATH"
 export ANDROID_SERIAL=emulator-5554
 container_id=''
@@ -39,16 +43,16 @@ trap cleanup EXIT
 # The API and image identifiers are fixed; SDK package revisions and APK hash
 # are retained below so an emulator-image refresh is visible in the evidence.
 system_image='system-images;android-36;google_apis_ps16k;x86_64'
+native_stage=install_and_list_sdk
 timeout 480 sdkmanager --install 'platform-tools' 'emulator' 'build-tools;36.1.0' "$system_image" > "$results/sdk-install.log" 2>&1
 sdkmanager --list_installed > "$results/sdk-packages.txt"
-[[ -c /dev/kvm ]]
-printf '%s\n' 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
-sudo udevadm control --reload-rules
-sudo udevadm trigger --name-match=kvm
-[[ -r /dev/kvm && -w /dev/kvm ]]
-emulator -accel-check > "$results/acceleration.txt" 2>&1
+native_stage=host_kvm_acceleration
+source "$mobile_root/.github/scripts/native-kvm.sh"
+prepare_native_kvm "$results"
+native_stage=create_and_discover_avd
 source "$mobile_root/.github/scripts/native-avd.sh"
 prepare_native_avd "$system_image" "$results"
+native_stage=boot_emulator
 emulator -avd matter-native-recovery -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
   -gpu swiftshader_indirect -memory 2048 -cores 2 -camera-back none -camera-front none > "$results/emulator.log" 2>&1 &
 emulator_pid=$!
@@ -59,6 +63,7 @@ for attempt in {1..90}; do
   sleep 2
 done
 [[ $(timeout 10 adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]
+native_stage=rooted_emulator_and_page_size
 adb root > "$results/adb-root.txt"
 timeout 30 adb wait-for-device
 [[ $(adb shell id -u | tr -d '\r') == 0 ]]
@@ -82,6 +87,7 @@ adb shell wm density 320
 
 # Match the existing actual-HTTP fixtures: a fresh, loopback-only Mongo replica.
 # It is deleted on exit and the fixture additionally uses a random database.
+native_stage=disposable_backend_fixture
 mongo_image='mongo:7.0@sha256:41e8195b2791692695e1dc9bd21cd51d0a3af05fff8ace9304a5c1acf94f1ae1'
 container_id=$(docker run -d -p 127.0.0.1:27017:27017 "$mongo_image" --bind_ip_all --replSet reporting)
 mongo() { timeout 15 docker exec "$container_id" mongosh --quiet --eval "$1"; }
@@ -109,10 +115,12 @@ for attempt in {1..45}; do
 done
 curl --max-time 3 --fail --silent http://127.0.0.1:4011/__fixture__/info >/dev/null
 
+native_stage=native_app_recovery_journey
 python3 "$mobile_root/scripts/native-driver-recovery.py" \
   --apk-dir "$artifact_dir" --results "$results" \
   --aapt "$sdk_root/build-tools/36.1.0/aapt" --source-sha "$SOURCE_SHA" --backend-sha "$BACKEND_SHA"
 # A successful command with no complete journey receipt must still fail the job.
+native_stage=verify_complete_journey_receipt
 python3 - "$results/journey.json" <<'PY'
 import json, sys
 report=json.load(open(sys.argv[1]))
