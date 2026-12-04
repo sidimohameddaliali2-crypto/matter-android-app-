@@ -8,6 +8,7 @@ import { loadWorklist, saveWorklist } from './worklistCache';
 import deliveriesReducer, { fetchDriverDeliveries, returnBag, completeDelivery } from '../store/deliveriesSlice';
 import { createOutboxQueueStorage } from '../offline/queueStorage';
 import { MemoryOfflineRepository } from '../offline/memoryRepository';
+import { bagAcquisition, returnEvidence } from '../utils/bagId';
 
 jest.mock('./api', () => ({ __esModule: true, default: {
   get: jest.fn(), post: jest.fn(), put: jest.fn(), patch: jest.fn(), defaults: { baseURL: 'https://test.invalid/api' },
@@ -95,6 +96,45 @@ test('storage failure sends nothing and never claims the collection was saved', 
   await expect(store().dispatch(returnBag({ ...evidence, background: true })).unwrap()).rejects.toContain('disk full');
   expect(api.patch).not.toHaveBeenCalled();
   expect(await sync.getSyncQueue()).toEqual([]);
+});
+
+test.each(['AsyncStorage', 'SQLite adapter'])('manual entry ID and clock survive %s restart and an ambiguous replay failure', async storage => {
+  if (storage === 'SQLite adapter') await sync.adoptStorageAdapter(createOutboxQueueStorage(new MemoryOfflineRepository()));
+  jest.useFakeTimers().setSystemTime(new Date('2026-12-04T08:00:00.000Z'));
+  const original = returnEvidence(bagAcquisition('manual'));
+  jest.setSystemTime(new Date('2026-12-04T08:01:00.000Z'));
+  const saved = await store().dispatch(returnBag({ bagId: 'BAG_00523', ...original, background: true })).unwrap();
+  api.patch.mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce({ data: { success: true } });
+  await sync.processSyncQueue();
+  await sync.configureAccount(null);
+  await sync.configureAccount('driver-a');
+  jest.setSystemTime(new Date('2026-12-04T09:00:00.000Z'));
+  await sync.processSyncQueue();
+  expect(api.patch).toHaveBeenCalledTimes(2);
+  for (const [path, payload] of api.patch.mock.calls) {
+    expect(path).toBe('/bags/BAG-00523/return');
+    expect(payload).toMatchObject({ ...original, bagId: 'BAG-00523' });
+    expect(payload.acquisition.scannedAt).toBeUndefined();
+  }
+  const persisted = (await sync.getSyncQueue())[0];
+  expect(persisted).toMatchObject({ id: saved.queueItem.id, status: 'synced', timestamp: '2026-12-04T08:01:00.000Z' });
+  expect(persisted.data).toEqual(saved.queueItem.data);
+});
+
+test.each(['qr', 'manual'])('legacy %s replay preserves its known clock without changing saved payload evidence', async method => {
+  jest.useFakeTimers().setSystemTime(new Date('2026-12-04T08:01:00.000Z'));
+  const data = { bagId: 'BAG-00523', eventId: `old-${method}`, acquisition: method === 'qr'
+    ? { method, scannedAt: '2026-12-04T08:00:00.000Z' } : { method } };
+  const saved = await sync.addToSyncQueue(data.bagId, 'returnBag', data);
+  await sync.configureAccount(null);
+  await sync.configureAccount('driver-a');
+  jest.setSystemTime(new Date('2026-12-04T09:00:00.000Z'));
+  api.patch.mockResolvedValue({ data: { success: true } });
+  await sync.processSyncQueue();
+  expect(api.patch.mock.calls[0][1]).toMatchObject({ ...data,
+    occurredAt: method === 'qr' ? data.acquisition.scannedAt : saved.timestamp,
+    occurredAtSource: method === 'qr' ? 'qr_scan' : 'queue_submission' });
+  expect((await sync.getSyncQueue())[0].data).toEqual(data);
 });
 
 test('a full disk before replay stops the sender without losing or transmitting the saved action', async () => {

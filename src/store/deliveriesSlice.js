@@ -161,9 +161,11 @@ export const updateDeliveryStatus = createAsyncThunk(
 
 export const returnBag = createAsyncThunk(
   'deliveries/returnBag',
-  async ({ bagId, notes, photoUrl, acquisition, eventId, background = false }, { rejectWithValue }) => {
+  async ({ bagId, notes, photoUrl, acquisition, eventId, occurredAt, occurredAtSource, background = false }, { rejectWithValue }) => {
     try {
-      const item = await offlineSyncService.addToSyncQueue(bagId, 'returnBag', { bagId, notes, photoUrl, acquisition, eventId });
+      const item = await offlineSyncService.addToSyncQueue(bagId, 'returnBag', {
+        bagId, notes, photoUrl, acquisition, eventId, occurredAt, occurredAtSource,
+      });
       return await offlineSyncService.submitQueued(item, { background });
     } catch (error) { return rejectWithValue(error?.message || 'Could not save this collection on the phone.'); }
   }

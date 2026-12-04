@@ -47,7 +47,8 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger --name-match=kvm
 [[ -r /dev/kvm && -w /dev/kvm ]]
 emulator -accel-check > "$results/acceleration.txt" 2>&1
-timeout 60 avdmanager create avd --force --name matter-native-recovery --package "$system_image" --device pixel_2 <<< no > "$results/avd-create.log" 2>&1
+source "$mobile_root/.github/scripts/native-avd.sh"
+prepare_native_avd "$system_image" "$results"
 emulator -avd matter-native-recovery -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
   -gpu swiftshader_indirect -memory 2048 -cores 2 -camera-back none -camera-front none > "$results/emulator.log" 2>&1 &
 emulator_pid=$!
@@ -116,6 +117,10 @@ python3 - "$results/journey.json" <<'PY'
 import json, sys
 report=json.load(open(sys.argv[1]))
 assert report['status']=='passed' and report['skipped']==0
-assert len(report['steps'])==10 and all(step['status']=='passed' for step in report['steps'])
+assert len(report['steps'])==15 and all(step['status']=='passed' for step in report['steps'])
 assert report['receipt']['timelineCount']==1
+assert report['manualCameraPermissionDenied'] is True
+assert report['manualReceipt']['historyCount']==1 and report['manualReceipt']['custodyVersion']==2
+assert report['manualReceipt']['eventId']==report['nativeManualPending']['eventId']
+assert report['manualReceipt']['occurredAt']==report['nativeManualPending']['occurredAt']
 PY

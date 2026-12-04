@@ -39,7 +39,7 @@ jest.mock('expo-camera', () => ({
     require('react').useImperativeHandle(ref, () => ({ takePictureAsync: mockTakePicture }));
     return require('react').createElement('CameraView', props);
   }),
-  useCameraPermissions: () => [mockPermission, jest.fn()],
+  useCameraPermissions: () => [mockPermission, mockRequestCameraPermission],
 }));
 jest.mock('expo-file-system', () => ({
   documentDirectory: 'file://documents/', makeDirectoryAsync: jest.fn(), copyAsync: jest.fn(),
@@ -52,6 +52,7 @@ jest.mock('expo-image-manipulator', () => ({ manipulateAsync: jest.fn(), SaveFor
 
 let mockFocused = true;
 let mockPermission = { granted: true };
+const mockRequestCameraPermission = jest.fn();
 const mockLogin = jest.fn();
 const mockTakePicture = jest.fn();
 const today = new Date().toISOString();
@@ -98,6 +99,7 @@ beforeEach(async () => {
   deliveryService.uploadPhoto.mockResolvedValue('https://test.invalid/photo.jpg');
   bagService.returnBag.mockResolvedValue({ success: true });
   mockPermission = { granted: true };
+  mockRequestCameraPermission.mockReset().mockResolvedValue({ granted: false, canAskAgain: true });
   jest.spyOn(Alert, 'alert').mockImplementation(() => {});
 });
 afterEach(() => { for (const scheduler of schedulers) scheduler.dispose(); schedulers = []; jest.restoreAllMocks(); jest.useRealTimers(); });
@@ -191,6 +193,121 @@ test('return bags: manual entry deduplicates and calls return API', async () => 
   fireEvent.press(screen.getByText('Done - Return 1 Bag'));
   await waitFor(() => expect(bagService.returnBag).toHaveBeenCalledWith('BAG-0042', '', null, { eventId: expect.any(String), acquisition: { method: 'manual' } }));
 });
+test.each([
+  ['denied', { granted: false, canAskAgain: false }],
+  ['unavailable', null],
+])('manual batch entry survives restart and server review with camera permission %s', async (_state, permission) => {
+  mockPermission = permission;
+  mockAutoSyncEnabled = false;
+  setup(<BagReturnScreen />);
+  await act(async () => { await loadBagDraft(offlineSyncService.getAccountId()); });
+  await waitFor(() => expect(screen.queryByText('Loading saved scans…')).toBeNull());
+  fireEvent.press(screen.getByText('Scan Bag QR Code'));
+  expect(screen.UNSAFE_queryByType('CameraView')).toBeNull();
+  fireEvent.changeText(screen.getByPlaceholderText('Printed bag ID'), 'BAG_00523');
+  fireEvent.press(screen.getByText('Add Bag ID'));
+  await waitFor(() => expect(screen.getByText('Bags to collect (1)')).toBeTruthy());
+  const [entry] = await loadBagDraft(offlineSyncService.getAccountId());
+  expect(entry).toMatchObject({ id: 'BAG-00523', eventId: expect.any(String), occurredAt: expect.any(String), occurredAtSource: 'manual_entry' });
+  expect(entry.acquisition).toEqual({ method: 'manual' });
+  expect(await offlineSyncService.getSyncQueue()).toEqual([]);
+  screen.unmount();
+
+  const store = setup(<BagReturnScreen />);
+  await act(async () => { await loadBagDraft(offlineSyncService.getAccountId()); });
+  await waitFor(() => expect(screen.getByText('Bags to collect (1)')).toBeTruthy());
+  expect(await loadBagDraft(offlineSyncService.getAccountId())).toEqual([entry]);
+  expect(screen.UNSAFE_queryByType('CameraView')).toBeNull();
+  await act(async () => { await fireEvent.press(screen.getByText('Done - Return 1 Bag')); });
+  const [queued] = await offlineSyncService.getSyncQueue();
+  expect(queued).toMatchObject({ action: 'returnBag', deliveryId: 'BAG-00523', status: 'pending', data: {
+    bagId: 'BAG-00523', eventId: entry.eventId, occurredAt: entry.occurredAt, occurredAtSource: 'manual_entry', acquisition: { method: 'manual' },
+  } });
+  expect(bagService.returnBag).not.toHaveBeenCalled();
+  expect(await loadBagDraft(offlineSyncService.getAccountId())).toEqual([]);
+
+  bagService.returnBag.mockRejectedValue({ response: { status: 409, data: { bagExceptions: [{ subjectKey: 'return:manual-label' }] } } });
+  await act(async () => { await store.dispatch(require('../src/store/deliveriesSlice').processSyncQueue()).unwrap(); });
+  await waitFor(() => expect(screen.getByText('Some bags need review. Their evidence is saved.')).toBeTruthy());
+  expect((await offlineSyncService.getSyncQueue())[0]).toMatchObject({
+    status: 'needs_review', collectionOpen: false, data: queued.data,
+  });
+});
+
+test('batch scanner releases the camera on blur and ignores late camera callbacks', async () => {
+  mockAutoSyncEnabled = false;
+  const store = setup(<BagReturnScreen />);
+  expect(screen.UNSAFE_queryByType('CameraView')).toBeNull();
+  await act(async () => { await loadBagDraft(offlineSyncService.getAccountId()); });
+  await waitFor(() => expect(screen.queryByText('Loading saved scans…')).toBeNull());
+  fireEvent.press(screen.getByText('Scan Bag QR Code'));
+  const lateScan = screen.UNSAFE_getByType('CameraView').props.onBarcodeScanned;
+  fireEvent.changeText(screen.getByPlaceholderText('Printed bag ID'), 'BAG_0042');
+  fireEvent.press(screen.getByText('Add Bag ID'));
+  await waitFor(() => expect(screen.getByText('Bags to collect (1)')).toBeTruthy());
+  const draft = await loadBagDraft(offlineSyncService.getAccountId());
+  mockFocused = false;
+  screen.rerender(<Provider store={store}><BagReturnScreen /></Provider>);
+  expect(screen.UNSAFE_queryByType('CameraView')).toBeNull();
+  await act(async () => { lateScan({ data: 'BAG_00523' }); });
+  expect(await loadBagDraft(offlineSyncService.getAccountId())).toEqual(draft);
+});
+
+test.each(['batch', 'delivery'])('native camera failure keeps manual entry available in the %s scanner', async mode => {
+  mockAutoSyncEnabled = false;
+  if (mode === 'batch') {
+    setup(<BagReturnScreen />);
+    await act(async () => { await loadBagDraft(offlineSyncService.getAccountId()); });
+    await waitFor(() => expect(screen.queryByText('Loading saved scans…')).toBeNull());
+    fireEvent.press(screen.getByText('Scan Bag QR Code'));
+  } else {
+    setup(<QRScannerScreen navigation={nav()} route={{ params: { mode: 'delivery', deliveryId: 'a' } }} />);
+  }
+  fireEvent(screen.UNSAFE_getByType('CameraView'), 'mountError', { message: 'Camera unavailable' });
+  expect(screen.UNSAFE_queryByType('CameraView')).toBeNull();
+  expect(screen.getByText('Camera unavailable. You can enter the printed bag ID below.')).toBeTruthy();
+  expect(screen.getByPlaceholderText('Printed bag ID').props.editable).not.toBe(false);
+});
+
+test.each(['batch', 'delivery'])('the %s scanner asks once automatically after permission is denied and allows explicit retry', async mode => {
+  mockPermission = { granted: false, canAskAgain: true, status: 'undetermined' };
+  mockAutoSyncEnabled = false;
+  const navigation = nav();
+  const component = () => mode === 'batch' ? <BagReturnScreen />
+    : <QRScannerScreen navigation={navigation} route={{ params: { mode: 'delivery', deliveryId: 'a' } }} />;
+  const store = setup(component());
+  if (mode === 'batch') {
+    await act(async () => { await loadBagDraft(offlineSyncService.getAccountId()); });
+    fireEvent.press(screen.getByText('Scan Bag QR Code'));
+  }
+  await act(async () => {});
+  expect(mockRequestCameraPermission).toHaveBeenCalledTimes(1);
+  mockPermission = { granted: false, canAskAgain: true, status: 'denied' };
+  screen.rerender(<Provider store={store}>{component()}</Provider>);
+  expect(mockRequestCameraPermission).toHaveBeenCalledTimes(1);
+  expect(screen.UNSAFE_queryByType('CameraView')).toBeNull();
+  expect(screen.getByPlaceholderText('Printed bag ID')).toBeTruthy();
+  await act(async () => { await fireEvent.press(screen.getByText('Grant Permission')); });
+  expect(mockRequestCameraPermission).toHaveBeenCalledTimes(2);
+});
+
+test('a queued manual return releases the camera while its confirmation alert waits for acknowledgement', async () => {
+  mockAutoSyncEnabled = false;
+  jest.useFakeTimers();
+  setup(<QRScannerScreen navigation={nav()} route={{ params: { mode: 'return' } }} />);
+  expect(screen.UNSAFE_queryByType('CameraView')).toBeTruthy();
+  fireEvent.changeText(screen.getByPlaceholderText('Printed bag ID'), 'BAG-00523');
+  fireEvent.press(screen.getByText('Submit Code'));
+  await waitFor(() => expect(screen.getByText('Bag collection saved on this phone. Waiting for server confirmation.')).toBeTruthy());
+  expect(screen.UNSAFE_queryByType('CameraView')).toBeNull();
+  act(() => jest.advanceTimersByTime(1500));
+  expect(Alert.alert).toHaveBeenCalledWith('Bag collection', 'Bag collection saved on this phone. Waiting for server confirmation.', expect.any(Array));
+  act(() => jest.advanceTimersByTime(60000));
+  expect(screen.UNSAFE_queryByType('CameraView')).toBeNull();
+  expect(bagService.returnBag).not.toHaveBeenCalled();
+  expect((await offlineSyncService.getSyncQueue())[0]).toMatchObject({ action: 'returnBag', status: 'pending', data: { acquisition: { method: 'manual' } } });
+});
+
 test('return bags: a QR held in view adds one bag silently and scanning can continue', async () => {
   jest.useFakeTimers().setSystemTime(new Date(today));
   setup(<BagReturnScreen />);
@@ -647,7 +764,9 @@ test('placeholder is never submitted; driver can finish with a photo when QR is 
   fireEvent.press(screen.getByText('Submit Code'));
   expect(n.navigate).not.toHaveBeenCalled();
   expect(Alert.alert).toHaveBeenCalledWith('Invalid QR Code', expect.any(String), expect.any(Array));
+  expect(screen.UNSAFE_queryByType('CameraView')).toBeNull();
   act(() => Alert.alert.mock.calls.at(-1)[2][0].onPress());
+  expect(screen.UNSAFE_queryByType('CameraView')).toBeTruthy();
   fireEvent.press(screen.getByText('Continue with photo only'));
   expect(n.navigate.mock.calls[0][0].params).toEqual(expect.objectContaining({ qrSkipped: true, scannedBagId: undefined }));
 });
@@ -658,6 +777,42 @@ test('photo-only delivery can continue after the camera permission is denied', (
   setup(<QRScannerScreen navigation={n} route={{ params: { mode: 'delivery', deliveryId: 'a' } }} />);
   fireEvent.press(screen.getByText('Continue with photo only'));
   expect(n.navigate.mock.calls[0][0].params.qrSkipped).toBe(true);
+});
+
+test.each([
+  ['denied', { granted: false, canAskAgain: false }],
+  ['unavailable', null],
+])('manual collection label reaches held review with camera permission %s', async (_state, permission) => {
+  mockPermission = permission;
+  mockAutoSyncEnabled = false;
+  jest.useFakeTimers();
+  const navigation = nav();
+  setup(<QRScannerScreen navigation={navigation} route={{ params: { mode: 'delivery', deliveryId: 'a' } }} />);
+  expect(screen.UNSAFE_queryByType('CameraView')).toBeNull();
+  expect(screen.queryByText('Auto-scanning enabled')).toBeNull();
+  fireEvent.changeText(screen.getByPlaceholderText('Printed bag ID'), 'BAG-00523');
+  fireEvent.press(screen.getByText('Submit Code'));
+  expect(screen.getByText('Bag ID entered manually. Submitting delivery proof next.')).toBeTruthy();
+  act(() => jest.advanceTimersByTime(1500));
+  const returned = navigation.navigate.mock.calls[0][0].params;
+  expect(returned).toEqual({ deliveryId: 'a', scannedBagId: 'BAG_00523', acquisition: { method: 'manual' }, qrSkipped: false });
+  screen.unmount();
+  jest.useRealTimers();
+
+  const collection = { ...delivery, type: 'Collection', deliveryPhoto: 'https://test.invalid/accepted-collection.jpg' };
+  deliveryService.getDelivery.mockResolvedValue(collection);
+  const store = setup(<DeliveryDetailsScreen navigation={nav()} route={{ params: { ...returned, delivery: collection } }} />, [collection]);
+  await waitFor(() => expect(screen.getByText('Collection pending sync')).toBeTruthy());
+  const [queued] = await offlineSyncService.getSyncQueue();
+  expect(queued.data.proof).toMatchObject({ type: 'bag_collection', scannedBags: ['BAG_00523'], verified: false,
+    bagAcquisitions: [{ orderId: 'a', bagId: 'BAG_00523', method: 'manual' }] });
+  expect(deliveryService.completeDelivery).not.toHaveBeenCalled();
+  deliveryService.completeDelivery.mockRejectedValue({ response: { status: 409, data: { bagExceptions: [{ subjectKey: 'collection:manual-label' }] } } });
+  await act(async () => { await store.dispatch(require('../src/store/deliveriesSlice').processSyncQueue()).unwrap(); });
+  await waitFor(() => expect(screen.getByText('Scan corrected bag label')).toBeTruthy());
+  expect((await offlineSyncService.getSyncQueue())[0]).toMatchObject({ status: 'needs_review', collectionOpen: true, data: queued.data });
+  expect(screen.queryByText('Collection recorded')).toBeNull();
+  expect(screen.queryByText('Synced to ops')).toBeNull();
 });
 
 test.each([

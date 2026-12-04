@@ -11,7 +11,7 @@ import {
 } from './deliveryQueueStorage';
 import { releaseSyncedPhotos } from './photoStorage';
 import { isBagCollectionStop } from './deliveryParser';
-import { toBagResourceId, bagReviewResponse, hasBagExceptions } from '../utils/bagId';
+import { toBagResourceId, bagReviewResponse, hasBagExceptions, returnClockForReplay } from '../utils/bagId';
 
 const processors = new Map();
 let sequence = 0;
@@ -206,7 +206,8 @@ export const offlineSyncService = {
         }
         case 'returnBag': {
           const bagId = toBagResourceId(item.data.bagId);
-          const payload = { ...item.data, bagId, eventId: item.data.eventId || operationIdFor(item) };
+          const payload = { ...item.data, ...returnClockForReplay(item.data, item.timestamp),
+            bagId, eventId: item.data.eventId || operationIdFor(item) };
           response = options ? await api.patch(`/bags/${bagId}/return`, payload, options) : await api.patch(`/bags/${bagId}/return`, payload);
           break;
         }

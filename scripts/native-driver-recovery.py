@@ -27,6 +27,7 @@ API = FIXTURE + '/api'
 SERIAL = 'emulator-5554'
 PENDING_TEXT = 'Saved on this phone. Waiting for server confirmation.'
 CONFIRMED_TEXT = 'Server confirmed the no-bag report. No pickup was recorded.'
+MANUAL_PENDING_TEXT = 'Saved collections are waiting for server confirmation.'
 
 
 def require(condition, message):
@@ -145,6 +146,54 @@ def assert_receipt(state, info, original_bags, attempt_start, saved_at, reconnec
             'bagCustodyUnchanged': True}
 
 
+def manual_return_requests(state, info):
+    return [request for request in state['requests'] if request['method'] in ('POST', 'PATCH', 'PUT', 'DELETE')
+            and request['path'] == '/api/bags/' + info['bagId'] + '/return']
+
+
+def assert_manual_unsubmitted(state, info, original_bags, original_collection):
+    require(bag_custody(state) == original_bags, 'A manual bag movement reached the server while disconnected.')
+    require(not manual_return_requests(state, info), 'A manual return write reached the backend while disconnected.')
+    require(collection_from(state, info) == original_collection, 'Standalone entry changed the earlier collection report.')
+
+
+def assert_manual_receipt(state, info, original_bags, original_collection, entry_start, entry_saved, reconnect_at, native_pending):
+    found = [bag for bag in state['bags'] if bag.get('bagId') == info['bagId']]
+    original = [bag for bag in original_bags if bag.get('bagId') == info['bagId']]
+    require(len(found) == 1 and len(original) == 1, 'Expected one exact registered manual bag identity.')
+    bag = found[0]
+    require(bag.get('lifecycleState') == 'collected' and bag.get('location') == 'driver'
+            and bag.get('assignedTo', {}).get('driver') == info['driverA']['id'],
+            'Manual collection did not record custody with the original driver.')
+    require(bag.get('custodyVersion') == original[0]['custodyVersion'] + 1, 'Expected exactly one bag custody version change.')
+    history = bag.get('history', [])
+    require(len(history) == 1 and history[0].get('eventType') == 'collect', 'Expected exactly one collect event, without warehouse receipt.')
+    event = history[0]
+    require(event.get('eventId') == native_pending['eventId'] and event.get('occurredAt') == native_pending['occurredAt'],
+            'The collect receipt does not match the exact manual event ID/time saved in native SQLite.')
+    require(event.get('occurredAtSource') == native_pending['occurredAtSource'] == 'manual_entry',
+            'The original manual entry clock source was lost or replaced.')
+    require(event.get('acquisition') == 'manual' and event.get('physicalScan') is False and not event.get('scannedAt'),
+            'Manual entry must not fabricate a physical camera scan.')
+    require(event.get('assignedBy', {}).get('user') == info['driverA']['id'], 'Manual receipt changed the original recording actor.')
+    occurred = millis(event['occurredAt'])
+    received = millis(event['timestamp'])
+    require(millis(entry_start) - 5000 <= occurred <= millis(entry_saved) + 5000 and occurred < millis(reconnect_at),
+            'Manual entry time was replaced after the draft or queue restart.')
+    require(received >= millis(reconnect_at) - 2000 and received >= occurred,
+            'Manual server receipt must describe the later reconnect, separately from entry time.')
+    require(not bag.get('returnedAt') and not bag.get('returnedBy'), 'A driver collection invented a warehouse return receipt.')
+    require(collection_from(state, info) == original_collection, 'Standalone collection changed the earlier stop, warehouse receipt or refund.')
+    require(not state['reviews'] and not state['photoReceipts'] and state['uploadedObjects'] == 0,
+            'Manual collection invented review or photo evidence.')
+    writes = manual_return_requests(state, info)
+    require(writes and all(request['method'] == 'PATCH' for request in writes), 'The actual native return route was not observed.')
+    return {'eventId': event['eventId'], 'occurredAt': event['occurredAt'], 'occurredAtSource': event['occurredAtSource'],
+            'receivedAt': event['timestamp'], 'historyCount': len(history), 'custodyVersion': bag['custodyVersion'],
+            'manualWriteRequests': len(writes), 'acquisition': 'manual', 'warehouseReceiptCreated': False,
+            'collectionAndRefundUnchanged': True}
+
+
 class Journey:
     def __init__(self, options):
         self.options = options
@@ -153,7 +202,7 @@ class Journey:
         self.report = {'status': 'running', 'skipped': 0, 'startedAt': utc_now(), 'steps': [],
                        'sourceSha': options.source_sha, 'backendSha': options.backend_sha,
                        'package': PACKAGE, 'device': SERIAL, 'api': API,
-                       'scope': 'API 36 16 KiB emulator startup, offline cached work and no-bag restart recovery'}
+                       'scope': 'API 36 16 KiB emulator: offline cached work, no-bag and denied-camera manual collection recovery'}
         self.component = None
 
     def save_report(self):
@@ -242,7 +291,9 @@ class Journey:
         previous = self.adb('shell', 'pidof', PACKAGE, check=False)
         self.adb('shell', 'am', 'force-stop', PACKAGE)
         require(not self.adb('shell', 'pidof', PACKAGE, check=False), 'The native process did not stop.')
-        if capture_pending:
+        if capture_pending == 'manual':
+            self.capture_manual_pending_sqlite()
+        elif capture_pending:
             self.capture_pending_sqlite()
         self.adb('shell', 'am', 'start', '-W', '-n', self.component, timeout=30)
         deadline = time.monotonic() + 30
@@ -282,6 +333,35 @@ class Journey:
         self.report['nativePending'] = {'eventId': item.get('operationId') or item['id'],
             'occurredAt': data.get('occurredAt') or data.get('proof', {}).get('timestamp') or item['timestamp'],
             'status': item['status'], 'noBagsAvailable': True}
+
+    def capture_manual_pending_sqlite(self):
+        # Stopped-process native storage is evidence. Do not mutate it or
+        # assume a successful UI message alone proves a durable queue write.
+        app_root = '/data/data/' + PACKAGE + '/files'
+        found = self.adb('shell', 'find', app_root, '-type', 'f', '-name', 'matter-offline.db').splitlines()
+        require(len(found) == 1 and found[0].startswith(app_root + '/'), 'Expected one actual QA SQLite database.')
+        destination = self.results / 'native-sqlite-manual-before-restart'
+        destination.mkdir()
+        for suffix in ('', '-wal', '-shm'):
+            remote = found[0] + suffix
+            if suffix and not self.adb('shell', 'ls', remote, check=False):
+                continue
+            self.adb('pull', remote, str(destination / ('matter-offline.db' + suffix)))
+        with sqlite3.connect((destination / 'matter-offline.db').resolve().as_uri() + '?mode=ro', uri=True) as db:
+            rows = db.execute('SELECT payload FROM outbox WHERE resource_id = ? AND kind = ?',
+                              (self.info['bagId'], 'returnBag')).fetchall()
+        require(len(rows) == 1, 'Expected one durable native standalone bag action before restart.')
+        payload = json.loads(rows[0][0])
+        item, data = payload['item'], payload['item']['data']
+        require(payload['accountKey'] == 'delivery_sync_queue:' + self.info['driverA']['id'],
+                'The manual queue action belongs to a different account.')
+        require(data['bagId'] == self.info['bagId'] and data.get('acquisition') == {'method': 'manual'},
+                'Native storage lost the original manual bag identity or fabricated a scan.')
+        require(data.get('occurredAtSource') == 'manual_entry' and data.get('occurredAt') and data.get('eventId'),
+                'The first manual entry clock and event ID were not durably saved.')
+        require(item['status'] in ('pending', 'syncing', 'failed'), 'The offline manual event was incorrectly acknowledged.')
+        self.report['nativeManualPending'] = {'eventId': data['eventId'], 'occurredAt': data['occurredAt'],
+            'occurredAtSource': data['occurredAtSource'], 'queuedAt': item['timestamp'], 'status': item['status']}
 
     def collection_list(self):
         # The bottom navigation label is singular; the list heading is plural.
@@ -453,15 +533,142 @@ class Journey:
             self.report['attemptStartedAt'], self.report['savedAt'], self.report['reconnectedAt'], self.report['nativePending'])
         require(receipt == self.report['receipt'], 'The stored receipt changed after native restart.')
         require(len(self.report.get('processRestarts', [])) == 3, 'The complete restart journey did not run.')
+        self.original_collection = collection_from(state, self.info)
         (self.results / 'final-server-state.json').write_text(json.dumps(state, indent=2))
         self.diagnostic('10-final')
+
+    def open_bag_returns(self):
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            root = self.tree()
+            node = find_node(root, 'Return Bag', exact=True)
+            if node is None:
+                node = next((item for item in root.iter('node') if bounds(item)
+                             and any(label.startswith('Return Bag, ') for label in labels(item))), None)
+            if node is not None:
+                self.tap_node(node)
+                self.wait_text('Return Bags', exact=True)
+                return
+            time.sleep(1)
+        raise AssertionError('The native Return Bag navigation tab is missing.')
+
+    def manual_entry_without_camera_offline(self):
+        # This is an actual denied-camera fallback, not a fake scan or an
+        # attempt to open a disabled emulator camera. The package/emulator
+        # identity gates already passed before these permission mutations.
+        require(self.info['bagId'] == 'BAG-00523', 'Only the fixed synthetic bag may be entered.')
+        self.adb('reverse', '--remove', 'tcp:4011')
+        self.adb('shell', 'svc', 'wifi', 'disable')
+        self.adb('shell', 'svc', 'data', 'disable')
+        require('tcp:4011' not in self.adb('reverse', '--list'), 'Manual offline step still exposes the fixture API.')
+        self.adb('shell', 'pm', 'revoke', PACKAGE, 'android.permission.CAMERA')
+        self.adb('shell', 'pm', 'set-permission-flags', PACKAGE, 'android.permission.CAMERA', 'user-set', 'user-fixed')
+        permission = self.adb('shell', 'dumpsys', 'package', PACKAGE)
+        require(re.search(r'android\.permission\.CAMERA: granted=false[^\n]*USER_FIXED', permission),
+                'The real QA camera permission was not denied and fixed.')
+        (self.results / 'manual-camera-permission.txt').write_text('\n'.join(
+            line for line in permission.splitlines() if 'android.permission.CAMERA:' in line) + '\n')
+        self.report['manualCameraPermissionDenied'] = True
+        self.restart()
+        self.wait_text('Dashboard')
+        self.open_bag_returns()
+        self.tap('Scan Bag QR Code')
+        self.wait_text('Camera permission is required for scanning.')
+        self.tap('Printed bag ID')
+        self.adb('shell', 'input', 'text', 'BAG_00523')
+        self.adb('shell', 'input', 'keyevent', '4')
+        self.report['manualEntryStartedAt'] = utc_now()
+        self.tap('Add Bag ID')
+        self.tap('Done Scanning')
+        self.wait_text('Bags to collect (1)')
+        self.wait_text('BAG-00523')
+        self.wait_text('Entered manually')
+        self.report['manualEntrySavedAt'] = utc_now()
+        assert_manual_unsubmitted(self.api('/__fixture__/state'), self.info, self.original_bags, self.original_collection)
+        self.diagnostic('11-manual-draft-camera-denied')
+
+    def manual_draft_restart_and_save(self):
+        self.restart()
+        self.wait_text('Dashboard')
+        self.open_bag_returns()
+        self.wait_text('Bags to collect (1)')
+        self.wait_text('BAG-00523')
+        self.wait_text('Entered manually')
+        self.tap('Done - Return 1 Bag')
+        self.wait_text('Saved on this phone', exact=True)
+        self.tap('OK', exact=True)
+        self.wait_text(MANUAL_PENDING_TEXT)
+        self.report['manualQueueSavedAt'] = utc_now()
+        assert_manual_unsubmitted(self.api('/__fixture__/state'), self.info, self.original_bags, self.original_collection)
+        self.diagnostic('12-manual-queue-saved-offline')
+
+    def manual_pending_after_restart(self):
+        self.restart(capture_pending='manual')
+        self.wait_text('Dashboard')
+        self.open_bag_returns()
+        self.wait_text(MANUAL_PENDING_TEXT)
+        self.wait_text('Bags to collect (0)')
+        assert_manual_unsubmitted(self.api('/__fixture__/state'), self.info, self.original_bags, self.original_collection)
+        self.diagnostic('13-manual-queue-after-restart')
+
+    def manual_reconnect(self):
+        self.report['manualReconnectedAt'] = utc_now()
+        self.adb('reverse', 'tcp:4011', 'tcp:4011')
+        self.adb('shell', 'svc', 'wifi', 'enable')
+        self.adb('shell', 'svc', 'data', 'enable')
+        self.adb('shell', 'input', 'keyevent', '3')
+        time.sleep(1)
+        self.adb('shell', 'am', 'start', '-W', '-n', self.component, timeout=30)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            state = self.api('/__fixture__/state')
+            if any(bag.get('history') for bag in state['bags']):
+                self.report['manualReceipt'] = assert_manual_receipt(state, self.info, self.original_bags,
+                    self.original_collection, self.report['manualEntryStartedAt'], self.report['manualEntrySavedAt'],
+                    self.report['manualReconnectedAt'], self.report['nativeManualPending'])
+                return
+            time.sleep(2)
+        raise AssertionError('The offline manual bag never reached the real server after reconnect.')
+
+    def manual_acknowledged_restart(self):
+        # Wait for the app acknowledgement too, rather than restarting during
+        # an in-flight response and requiring zero transport retries by luck.
+        self.wait_text('Return Bags', exact=True)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if find_node(self.tree(), MANUAL_PENDING_TEXT) is None:
+                break
+            time.sleep(1)
+        require(find_node(self.tree(), MANUAL_PENDING_TEXT) is None, 'Manual collection is still shown as unacknowledged.')
+        self.manual_writes_after_ack = len(manual_return_requests(self.api('/__fixture__/state'), self.info))
+        self.restart()
+        self.wait_text('Dashboard')
+        self.open_bag_returns()
+        self.wait_text('Bags to collect (0)')
+        require(find_node(self.tree(), MANUAL_PENDING_TEXT) is None, 'Acknowledged manual action returned as pending after restart.')
+        time.sleep(5)
+        state = self.api('/__fixture__/state')
+        receipt = assert_manual_receipt(state, self.info, self.original_bags, self.original_collection,
+            self.report['manualEntryStartedAt'], self.report['manualEntrySavedAt'], self.report['manualReconnectedAt'],
+            self.report['nativeManualPending'])
+        require(receipt == self.report['manualReceipt'], 'The manual receipt changed after acknowledgement and restart.')
+        require(len(manual_return_requests(state, self.info)) == self.manual_writes_after_ack,
+                'The acknowledged manual action was sent again after native restart.')
+        require(len(self.report.get('processRestarts', [])) == 7, 'Both native restart journeys must complete.')
+        (self.results / 'manual-final-server-state.json').write_text(json.dumps(state, indent=2))
+        self.diagnostic('15-manual-final-confirmed')
 
     def run(self):
         steps = [('validate_qa_apk_and_emulator', self.setup), ('native_login_and_cached_work', self.login_and_cache),
                  ('offline_cold_start', self.offline_cold_start), ('explicit_no_bags_saved_offline', self.save_no_bags),
                  ('pending_action_survives_process_restart', self.pending_after_restart), ('reconnect_real_backend_receipt', self.reconnect),
                  ('native_server_confirmation', self.server_confirmation), ('acknowledged_action_survives_restart', self.acknowledged_restart),
-                 ('no_replay_after_foreground_resume', self.repeated_resume), ('unchanged_custody_and_original_clocks', self.final_assertions)]
+                 ('no_replay_after_foreground_resume', self.repeated_resume), ('unchanged_custody_and_original_clocks', self.final_assertions),
+                 ('denied_camera_manual_entry_offline', self.manual_entry_without_camera_offline),
+                 ('manual_draft_survives_restart_and_saves_offline', self.manual_draft_restart_and_save),
+                 ('manual_queue_survives_process_restart', self.manual_pending_after_restart),
+                 ('manual_reconnect_records_one_custody_event', self.manual_reconnect),
+                 ('manual_acknowledgement_survives_restart', self.manual_acknowledged_restart)]
         try:
             for name, work in steps:
                 self.step(name, work)

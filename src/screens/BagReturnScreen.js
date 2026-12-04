@@ -1,9 +1,10 @@
 ﻿// screens/BagReturnScreen.js
 import React, { useEffect, useRef, useState } from 'react';
-import { View, Text, TouchableOpacity, FlatList, Alert, Modal, ActivityIndicator, TextInput, Platform } from 'react-native';
+import { View, Text, TouchableOpacity, FlatList, Alert, Modal, ActivityIndicator, TextInput, Platform, StyleSheet } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useIsFocused } from '@react-navigation/native';
 import { useDispatch, useSelector } from 'react-redux';
 import { offlineSyncService } from '../services/offlineSyncService';
 import { loadBagDraft, updateBagDraft } from '../services/bagReturnDraft';
@@ -13,6 +14,7 @@ import { colors } from '../theme/matterTheme';
 
 const BagReturnScreen = () => {
   const dispatch = useDispatch();
+  const isFocused = useIsFocused();
   const syncQueue = useSelector(state => state.deliveries.syncQueue);
   const ownerId = offlineSyncService.getAccountId();
   const [draftReady, setDraftReady] = useState(false);
@@ -21,14 +23,22 @@ const BagReturnScreen = () => {
   const [showScanner, setShowScanner] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
+  const permissionRequested = useRef(false);
   const lastCameraRead = useRef(0);
   const submitting = useRef(false);
   const [manualCode, setManualCode] = useState('');
   const [isFlashOn, setIsFlashOn] = useState(false);
+  const [cameraUnavailable, setCameraUnavailable] = useState(false);
+  const cameraReady = Boolean(showScanner && isFocused && permission?.granted && !cameraUnavailable);
+  const cameraActive = useRef(false);
+  cameraActive.current = cameraReady;
   useEffect(() => {
     let active = true;
     setDraftReady(false);
     setScannedBags([]);
+    setManualCode('');
+    setShowScanner(false);
+    setIsFlashOn(false);
     loadBagDraft(ownerId).then(bags => {
       if (active && ownerId === offlineSyncService.getAccountId()) { setScannedBags(bags); setDraftReady(true); }
     }).catch(error => { if (active) Alert.alert('Saved scans unavailable', error.message); });
@@ -43,11 +53,18 @@ const BagReturnScreen = () => {
   };
 
 
+  const askCameraPermission = async () => {
+    permissionRequested.current = true;
+    setCameraUnavailable(false);
+    try { await requestPermission(); }
+    catch { setCameraUnavailable(true); }
+  };
+
   useEffect(() => {
-    if (permission && !permission.granted && permission.canAskAgain) {
-      requestPermission();
+    if (isFocused && showScanner && permission && !permission.granted && permission.canAskAgain && !permissionRequested.current) {
+      askCameraPermission();
     }
-  }, [permission]);
+  }, [permission, isFocused, showScanner]);
 
   const handleScanBag = async (bagData, method) => {
     if (!draftReady || !ownerId) return;
@@ -79,7 +96,7 @@ const BagReturnScreen = () => {
 
   const handleBarcodeScanned = ({ data }) => {
     const now = Date.now();
-    if (now - lastCameraRead.current < 900 || submitting.current) {
+    if (!cameraActive.current || now - lastCameraRead.current < 900 || submitting.current) {
       return;
     }
 
@@ -131,6 +148,8 @@ const BagReturnScreen = () => {
             bagId: bag.id,
             eventId: bag.eventId,
             acquisition: bag.acquisition,
+            occurredAt: bag.occurredAt,
+            occurredAtSource: bag.occurredAtSource,
             notes: '',
             photoUrl: null,
             background: true,
@@ -183,7 +202,7 @@ const BagReturnScreen = () => {
       <View className="p-5">
         <TouchableOpacity
           className="items-center p-6 border-[1.5px] border-matterBlue border-dashed rounded-3xl bg-matterCard"
-          onPress={() => setShowScanner(true)}
+          onPress={() => { permissionRequested.current = false; setCameraUnavailable(false); setShowScanner(true); }}
           disabled={isProcessing || !draftReady}
         >
           <Ionicons name="qr-code-outline" size={40} color={colors.blue} />
@@ -252,8 +271,18 @@ const BagReturnScreen = () => {
         </TouchableOpacity>
       </View>
 
-      <Modal visible={showScanner} animationType="slide">
+      <Modal visible={showScanner && isFocused} animationType="slide">
         <View className="flex-1 bg-black">
+          {cameraReady && (
+            <CameraView
+              style={StyleSheet.absoluteFillObject}
+              facing="back"
+              enableTorch={isFlashOn}
+              onBarcodeScanned={handleBarcodeScanned}
+              barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
+              onMountError={() => { setCameraUnavailable(true); setIsFlashOn(false); }}
+            />
+          )}
           <View className="absolute top-0 left-0 right-0 flex-row justify-between items-center p-5 bg-white z-10">
             <TouchableOpacity onPress={() => setShowScanner(false)}>
               <Ionicons name="close" size={24} color="#000" />
@@ -263,75 +292,64 @@ const BagReturnScreen = () => {
               className="w-10 h-10 rounded-full justify-center items-center"
               style={{ backgroundColor: isFlashOn ? '#FFD60A' : 'rgba(0,0,0,0.1)' }}
               onPress={() => setIsFlashOn(prev => !prev)}
+              disabled={!cameraReady}
             >
               <Ionicons name={isFlashOn ? 'flash' : 'flash-off'} size={22} color={isFlashOn ? '#000' : '#555'} />
             </TouchableOpacity>
           </View>
 
-          {permission && !permission.granted ? (
-            <View className="flex-1 justify-center items-center px-6">
-              <Ionicons name="camera-outline" size={56} color="#9CA3AF" />
-              <Text className="text-white text-base text-center mt-4">Camera permission is required for scanning.</Text>
-              <TouchableOpacity
-                className="bg-matterBlue px-6 py-3 rounded-full mt-6"
-                onPress={requestPermission}
+          <View className="flex-1 bg-black/35 justify-between pt-24 pb-8 px-5">
+            <View className="items-center">
+              <Text className="text-white text-lg font-semibold">{cameraReady ? 'Scan Bag QR' : 'Enter Bag ID'}</Text>
+              <Text className="text-white/80 text-sm mt-2">{cameraReady ? 'Scan multiple bags, then tap Done Scanning.' : 'Enter the ID printed on each bag, then tap Done Scanning.'}</Text>
+            </View>
+
+            {cameraReady ? <View className="items-center">
+              <View className="w-[250px] h-[250px] relative">
+                <View className="absolute top-0 left-0 w-8 h-8 border-t-4 border-l-4 border-matterBlue rounded-tl-xl" />
+                <View className="absolute top-0 right-0 w-8 h-8 border-t-4 border-r-4 border-matterBlue rounded-tr-xl" />
+                <View className="absolute bottom-0 left-0 w-8 h-8 border-b-4 border-l-4 border-matterBlue rounded-bl-xl" />
+                <View className="absolute bottom-0 right-0 w-8 h-8 border-b-4 border-r-4 border-matterBlue rounded-br-xl" />
+              </View>
+            </View> : <View className="items-center px-6">
+              <Ionicons name="camera-outline" size={48} color="#9CA3AF" />
+              <Text className="text-white text-base text-center mt-4">{cameraUnavailable ? 'Camera unavailable. You can enter the printed bag ID below.' : 'Camera permission is required for scanning. You can still enter the printed bag ID below.'}</Text>
+              {!permission?.granted && <TouchableOpacity
+                className="bg-matterBlue px-6 py-3 rounded-full mt-4"
+                onPress={askCameraPermission}
               >
                 <Text className="text-matterBgAlt font-bold">Grant Permission</Text>
+              </TouchableOpacity>}
+            </View>}
+
+            <View className="bg-black/55 rounded-2xl p-4">
+              <Text className="text-white text-sm font-semibold mb-2">Enter Bag ID Manually</Text>
+              <TextInput
+                value={manualCode}
+                onChangeText={setManualCode}
+                autoCapitalize="characters"
+                autoCorrect={false}
+                placeholder="Printed bag ID"
+                placeholderTextColor="#9CA3AF"
+                className="bg-matterCard rounded-full px-4 py-3 text-base text-matterText"
+                editable={!isProcessing}
+              />
+              <TouchableOpacity
+                className="mt-3 rounded-full px-4 py-3 items-center bg-matterBlue"
+                onPress={handleManualSubmit}
+                disabled={isProcessing || !draftReady}
+              >
+                <Text className="text-matterBgAlt font-bold">Add Bag ID</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                className="mt-3 rounded-full px-4 py-3 items-center bg-matterLime"
+                onPress={() => setShowScanner(false)}
+              >
+                <Text className="text-matterBgAlt font-bold">Done Scanning</Text>
               </TouchableOpacity>
             </View>
-          ) : (
-            <CameraView
-              style={{ flex: 1 }}
-              facing="back"
-              enableTorch={isFlashOn}
-              onBarcodeScanned={handleBarcodeScanned}
-              barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
-            >
-              <View className="flex-1 bg-black/35 justify-between pt-24 pb-8 px-5">
-                <View className="items-center">
-                  <Text className="text-white text-lg font-semibold">Scan Bag QR</Text>
-                  <Text className="text-white/80 text-sm mt-2">Scan multiple bags, then tap Done Scanning.</Text>
-                </View>
-
-                <View className="items-center">
-                  <View className="w-[250px] h-[250px] relative">
-                    <View className="absolute top-0 left-0 w-8 h-8 border-t-4 border-l-4 border-matterBlue rounded-tl-xl" />
-                    <View className="absolute top-0 right-0 w-8 h-8 border-t-4 border-r-4 border-matterBlue rounded-tr-xl" />
-                    <View className="absolute bottom-0 left-0 w-8 h-8 border-b-4 border-l-4 border-matterBlue rounded-bl-xl" />
-                    <View className="absolute bottom-0 right-0 w-8 h-8 border-b-4 border-r-4 border-matterBlue rounded-br-xl" />
-                  </View>
-                </View>
-
-                <View className="bg-black/55 rounded-2xl p-4">
-                  <Text className="text-white text-sm font-semibold mb-2">Enter Bag ID Manually</Text>
-                  <TextInput
-                    value={manualCode}
-                    onChangeText={setManualCode}
-                    autoCapitalize="characters"
-                    autoCorrect={false}
-                    placeholder="Printed bag ID"
-                    placeholderTextColor="#9CA3AF"
-                    className="bg-matterCard rounded-full px-4 py-3 text-base text-matterText"
-                    editable={!isProcessing}
-                  />
-                  <TouchableOpacity
-                    className="mt-3 rounded-full px-4 py-3 items-center bg-matterBlue"
-                    onPress={handleManualSubmit}
-                    disabled={isProcessing || !draftReady}
-                  >
-                    <Text className="text-matterBgAlt font-bold">Add Bag ID</Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    className="mt-3 rounded-full px-4 py-3 items-center bg-matterLime"
-                    onPress={() => setShowScanner(false)}
-                  >
-                    <Text className="text-matterBgAlt font-bold">Done Scanning</Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-            </CameraView>
-          )}
+          </View>
         </View>
       </Modal>
     </View>

@@ -7,7 +7,8 @@ import { authService } from './authService';
 import { deliveryService } from './deliveryService';
 import { offlineSyncService as sync } from './offlineSyncService';
 import { createActionSyncScheduler } from './actionSyncScheduler';
-import deliveriesReducer, { fetchDriverDeliveries, completeDelivery, updateDeliveryStatus } from '../store/deliveriesSlice';
+import deliveriesReducer, { fetchDriverDeliveries, completeDelivery, updateDeliveryStatus, returnBag } from '../store/deliveriesSlice';
+import { bagAcquisition, returnEvidence } from '../utils/bagId';
 import { createOutboxQueueStorage } from '../offline/queueStorage';
 import { MemoryOfflineRepository } from '../offline/memoryRepository';
 import { loopbackUrl, requestLoopback, loopbackAxiosAdapter, loopbackPhotoFetch } from '../testing/loopbackTransport';
@@ -217,5 +218,41 @@ integration('Android action queue against real Express routes and disposable Mon
     expect(state.bags[0].history).toEqual([]);
     expect(state.uploadedObjects).toBe(0);
     expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'synced', confirmedStatus: 'completed' });
+  }, 30000);
+
+  test('standalone manual collection preserves its original entry clock after restart and a lost server response', async () => {
+    const original = returnEvidence(bagAcquisition('manual'));
+    offline = true;
+    const saved = await makeStore().dispatch(returnBag({ bagId: 'BAG_00523', ...original, background: true })).unwrap();
+    await sync.configureAccount(null);
+    await sync.configureAccount(info.driverA.id);
+    expect((await sync.getSyncQueue())[0]).toMatchObject({ id: saved.queueItem.id, data: original });
+    const untouched = await fixture('state');
+    expect(untouched.bags[0]).toMatchObject({ lifecycleState: 'with_customer', location: 'customer', custodyVersion: 1, history: [] });
+    offline = false;
+    await fixture('fault', { method: 'PATCH', path: '/api/bags/BAG-00523/return', kind: 'drop-response' });
+    await sync.processSyncQueue();
+    const first = await fixture('state');
+    expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'failed', retryable: true });
+    expect(first.bags[0]).toMatchObject({ lifecycleState: 'collected', location: 'driver', custodyVersion: 2,
+      assignedTo: { driver: info.driverA.id } });
+    expect(first.bags[0].history).toHaveLength(1);
+    const event = first.bags[0].history[0];
+    expect(event).toMatchObject({ eventType: 'collect', eventId: original.eventId, occurredAt: original.occurredAt,
+      occurredAtSource: 'manual_entry', acquisition: 'manual', physicalScan: false });
+    expect(event.scannedAt).toBeUndefined();
+    expect(Date.parse(event.timestamp)).toBeGreaterThanOrEqual(Date.parse(original.occurredAt));
+    await sync.configureAccount(null);
+    await sync.configureAccount(info.driverA.id);
+    await sync.processSyncQueue();
+    const replayed = await fixture('state');
+    expect(replayed.bags[0].history).toEqual(first.bags[0].history);
+    expect(replayed.bags[0].custodyVersion).toBe(2);
+    expect(replayed.bags[0].returnedAt).toBeUndefined();
+    expect(stateRow(replayed)).toEqual(stateRow(untouched));
+    expect(stateRow(replayed).bagReturnReceipts || []).toEqual([]);
+    expect(replayed.reviews).toEqual([]);
+    expect(replayed.uploadedObjects).toBe(0);
+    expect((await sync.getSyncQueue())[0]).toMatchObject({ id: saved.queueItem.id, status: 'synced' });
   }, 30000);
 });
