@@ -64,7 +64,7 @@ jobs:
       - name: Compile standalone test APK
         working-directory: android
         # QA supports arm64 phones and the hosted x86_64 emulator. Production keeps all ABIs.
-        run: ./gradlew :app:assembleRelease --no-daemon --max-workers=2 --build-cache -PreactNativeArchitectures=arm64-v8a,x86_64
+        run: ./gradlew :app:writeMatterReleaseDependencies :app:assembleRelease --no-daemon --max-workers=2 --build-cache -PreactNativeArchitectures=arm64-v8a,x86_64
       - name: Verify actual APK supports 16 KiB native page layouts
         shell: bash
         run: |
@@ -76,6 +76,25 @@ jobs:
             --require-abi arm64-v8a --require-abi x86_64 \
             --zipalign "$ANDROID_HOME/build-tools/36.1.0/zipalign" \
             --json-output native-alignment-results/apk-layout.json
+      - name: Verify selected and packaged release HTTP dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/test-android-http-dependencies.py
+          apks=(android/app/build/outputs/apk/release/*.apk)
+          [[ ${#apks[@]} == 1 && -f "${apks[0]}" ]]
+          python3 -B scripts/check-android-http-dependencies.py \
+            --dependencies android/app/build/reports/matter/release-runtime-dependencies.json \
+            --apk "${apks[0]}" \
+            --json-output android/app/build/reports/matter/release-http-verification.json
+      - name: Retain actual release dependency evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-release-dependencies-${{ github.sha }}
+          path: android/app/build/reports/matter/
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Retain native layout evidence, including failures
         if: always()
         uses: actions/upload-artifact@v4

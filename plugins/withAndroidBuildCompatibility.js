@@ -11,6 +11,7 @@ const GRADLE_VERSION = '8.11.1';
 // Official binary distribution checksum: https://gradle.org/release-checksums/
 const GRADLE_SHA256 = 'f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6';
 const NDK_VERSION = '27.1.12297006';
+const OKHTTP_VERSION = '4.12.1';
 const PAGE_SIZE_START = '// BEGIN Matter Expo 52 / RN 0.77 native page compatibility';
 const PAGE_SIZE_END = '// END Matter Expo 52 / RN 0.77 native page compatibility';
 
@@ -21,6 +22,37 @@ const PAGE_SIZE_GRADLE = `${PAGE_SIZE_START}
 subprojects { nativeProject ->
     ['com.android.application', 'com.android.library'].each { androidPlugin ->
         nativeProject.plugins.withId(androidPlugin) {
+            if (androidPlugin == 'com.android.application') {
+                // Keep the RN 0.77 HTTP modules aligned on the upstream
+                // CVE-2026-111943 certificate blocklist release. No custom
+                // trust manager or hostname verification override is used.
+                nativeProject.dependencies.add('implementation', nativeProject.dependencies.enforcedPlatform(
+                    'com.squareup.okhttp3:okhttp-bom:${OKHTTP_VERSION}'
+                ))
+                nativeProject.tasks.register('writeMatterReleaseDependencies') {
+                    group = 'verification'
+                    description = 'Retain the actual selected Android release dependency graph.'
+                    doLast {
+                        def release = nativeProject.configurations.getByName('releaseRuntimeClasspath')
+                        def resolution = release.incoming.resolutionResult
+                        def modules = resolution.allComponents.findAll {
+                            it.id instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier
+                        }.collect { component ->
+                            def selected = component.moduleVersion
+                            [group: selected.group, name: selected.name, version: selected.version]
+                        }.sort { it.group + ':' + it.name + ':' + it.version }
+                        def unresolved = resolution.allDependencies.findAll {
+                            it instanceof org.gradle.api.artifacts.result.UnresolvedDependencyResult
+                        }.collect { it.requested.displayName }.unique().sort()
+                        def evidence = [configuration: release.name, scope: 'selected external modules', expectedOkHttpVersion: '${OKHTTP_VERSION}',
+                            modules: modules, unresolved: unresolved]
+                        def report = nativeProject.layout.buildDirectory.file('reports/matter/release-runtime-dependencies.json').get().asFile
+                        report.parentFile.mkdirs()
+                        report.setText(groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(evidence)) + '\\n', 'UTF-8')
+                        if (!unresolved.isEmpty()) throw new GradleException('Release dependencies did not fully resolve. See the retained dependency report.')
+                    }
+                }
+            }
             nativeProject.extensions.getByName('androidComponents').finalizeDsl { androidDsl ->
                 // Match Expo's official ReactNative77CompatPlugin toolchain.
                 androidDsl.ndkVersion = '${NDK_VERSION}'
@@ -171,4 +203,5 @@ module.exports.patchCameraBarcodeDependency = patchCameraBarcodeDependency;
 module.exports.AGP_VERSION = AGP_VERSION;
 module.exports.GRADLE_VERSION = GRADLE_VERSION;
 module.exports.NDK_VERSION = NDK_VERSION;
+module.exports.OKHTTP_VERSION = OKHTTP_VERSION;
 

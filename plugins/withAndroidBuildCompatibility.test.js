@@ -88,6 +88,23 @@ test('fails closed when the eager root plugin or marker structure changes', () =
   expect(() => patchNativePageCompatibility(patched + '// END Matter Expo 52 / RN 0.77 native page compatibility')).toThrow('block changed');
 });
 
+test('aligns the app HTTP dependency family and retains the selected release graph before native build', () => {
+  const source = 'apply plugin: "com.facebook.react.rootproject"\n';
+  const patched = patchNativePageCompatibility(source);
+  expect(patched).toContain("dependencies.enforcedPlatform(\n                    'com.squareup.okhttp3:okhttp-bom:4.12.1'");
+  expect(patched.indexOf('okhttp-bom:4.12.1')).toBeLessThan(patched.indexOf(source.trim()));
+  expect(patched).toContain("if (androidPlugin == 'com.android.application')");
+  expect(patched).toContain("tasks.register('writeMatterReleaseDependencies')");
+  expect(patched).toContain("getByName('releaseRuntimeClasspath')");
+  expect(patched).toContain('resolution.allComponents');
+  expect(patched).toContain('org.gradle.api.artifacts.component.ModuleComponentIdentifier');
+  expect(patched).toContain('UnresolvedDependencyResult');
+  expect(patched).toContain("reports/matter/release-runtime-dependencies.json");
+  expect(patched).not.toContain('sslSocketFactory');
+  expect(patched).not.toContain('hostnameVerifier');
+  expect(patchNativePageCompatibility(patched)).toBe(patched);
+});
+
 test('uses the 16 KiB-capable bundled barcode model and fails closed on dependency drift', () => {
   const source = 'implementation "com.google.mlkit:barcode-scanning:17.2.0"\nimplementation "androidx.camera:camera-core:1.4.1"';
   const patched = patchCameraBarcodeDependency(source);
