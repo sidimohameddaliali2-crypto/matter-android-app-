@@ -436,6 +436,49 @@ class NativeTextEntryGuards(unittest.TestCase):
                     journey.activate_native_sign_in(driver)
                 self.assertEqual([c.args[-1] for c in adb.call_args_list], ['KEYCODE_TAB'] * 4)
 
+    def test_api24_denies_only_the_aosp_keyboard_contacts_prompt_and_restores_the_real_password_field(self):
+        driver = {'email': 'drivera@example.invalid', 'password': 'synthetic-password'}
+        def prompt(package='com.google.android.packageinstaller', message='Allow Android Keyboard (AOSP) to access your contacts?'):
+            root = ET.Element('hierarchy')
+            ET.SubElement(root, 'node', {'package': package, 'resource-id': 'com.android.packageinstaller:id/permission_message',
+                                        'text': message})
+            ET.SubElement(root, 'node', {'package': package, 'resource-id': 'com.android.packageinstaller:id/permission_deny_button',
+                'class': 'android.widget.Button', 'text': 'DENY', 'enabled': 'true', 'clickable': 'true', 'bounds': '[12,20][85,42]'})
+            return root
+
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            journey.report.update(androidApi=24, steps=[{'name': 'native_login_and_cached_work', 'status': 'running'}])
+            with patch.object(journey, 'read_tree', side_effect=[prompt(), prompt(), self.login_form(driver)]), \
+                 patch.object(journey, 'tap_node') as tap, patch.object(native.time, 'sleep'):
+                self.assertEqual(journey.edit_field(1).get('password'), 'true')
+                self.assertEqual(tap.call_count, 1)
+                self.assertEqual(tap.call_args.args[0].get('text'), 'DENY')
+            for form in (prompt('another.app'), prompt(message='Allow Matter QA to access your contacts?')):
+                with patch.object(journey, 'read_tree', return_value=form), patch.object(journey, 'tap_node') as tap:
+                    with self.assertRaisesRegex(AssertionError, 'expected native text input is missing'):
+                        journey.edit_field(1)
+                    tap.assert_not_called()
+
+    def test_standalone_login_requires_both_new_untagged_login_and_authorized_roster_requests(self):
+        driver = {'email': 'drivera@example.invalid', 'password': 'synthetic-password'}
+        login = {'method': 'POST', 'path': '/api/auth/login'}
+        roster = {'method': 'GET', 'path': '/api/deliveries/driver/today'}
+        for fresh, error in (([login, roster], None), ([roster], 'No new native login'), ([login], 'authorized driver roster')):
+            with self.subTest(fresh=fresh), tempfile.TemporaryDirectory() as directory:
+                journey = self.journey(directory)
+                journey.info = {'driverA': driver}
+                with patch.dict(os.environ, {'PAIRED_COLLECTIONS_BROWSER': '0'}), \
+                     patch.object(journey, 'tree', return_value=self.login_form(driver)), patch.object(journey, 'enter_text'), \
+                     patch.object(journey, 'finish_text_entry'), patch.object(journey, 'tap'), patch.object(journey, 'wait_text'), \
+                     patch.object(journey, 'collection_list'), patch.object(journey, 'diagnostic'), \
+                     patch.object(journey, 'api', side_effect=[{'requests': [login, roster]}, {'requests': [login, roster] + fresh}]):
+                    if error:
+                        with self.assertRaisesRegex(AssertionError, error):
+                            journey.login_and_cache()
+                    else:
+                        journey.login_and_cache()
+
     def test_a_previous_driver_login_and_a_new_web_login_do_not_prove_native_sign_in(self):
         previous_driver = {'method': 'POST', 'path': '/api/auth/login', 'syntheticDriverLogin': True}
         web_login = {**previous_driver, 'syntheticDriverLogin': False}

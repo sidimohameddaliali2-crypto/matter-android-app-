@@ -95,6 +95,18 @@ def location_accuracy_decline(root):
     return decline
 
 
+def api24_keyboard_contacts_deny(root):
+    installer = [node for node in root.iter('node') if node.get('package') == 'com.google.android.packageinstaller']
+    if not any(node.get('resource-id') == 'com.android.packageinstaller:id/permission_message'
+               and node.get('text') == 'Allow Android Keyboard (AOSP) to access your contacts?' for node in installer):
+        return None
+    deny = next((node for node in installer if node.get('resource-id') == 'com.android.packageinstaller:id/permission_deny_button'
+                 and node.get('class') == 'android.widget.Button' and node.get('text') == 'DENY'
+                 and node.get('enabled') == 'true' and node.get('clickable') == 'true' and bounds(node)), None)
+    require(deny is not None, 'The API 24 keyboard contacts prompt has no identifiable DENY button.')
+    return deny
+
+
 def keyboard_state(input_method, windows):
     # InputMethodService.IME_VISIBLE is bit 0x2. These are diagnostics and
     # readiness facts, never permission to send activity navigation keys:
@@ -270,21 +282,29 @@ class Journey:
     def tree(self):
         root = self.read_tree()
         steps = self.report['steps']
-        if not steps or steps[-1]['name'] != 'paired_multi_bag' or steps[-1]['status'] != 'running':
+        if not steps or steps[-1]['status'] != 'running':
             return root
-        # The shutter and Submit pickup make separate foreground location
-        # requests. Handle each distinct dialog once throughout this step.
-        decline = location_accuracy_decline(root)
+        if steps[-1]['name'] == 'paired_multi_bag':
+            # Shutter and submission can trigger separate location dialogs.
+            find_decline = location_accuracy_decline
+            count_key = 'pairedLocationAccuracyDeclines'
+        elif self.report.get('androidApi') == 24 and steps[-1]['name'] == 'native_login_and_cached_work':
+            # The Android 7 keyboard asks for contacts when first entering email.
+            find_decline = api24_keyboard_contacts_deny
+            count_key = 'api24KeyboardContactsDenials'
+        else:
+            return root
+        decline = find_decline(root)
         if decline is None:
             return root
         self.tap_node(decline)
-        self.report['pairedLocationAccuracyDeclines'] = self.report.get('pairedLocationAccuracyDeclines', 0) + 1
+        self.report[count_key] = self.report.get(count_key, 0) + 1
         for _ in range(6):
             root = self.read_tree()
-            if location_accuracy_decline(root) is None:
+            if find_decline(root) is None:
                 return root
             time.sleep(0.2)
-        raise AssertionError('Google Location Accuracy dialog remained open after selecting No thanks.')
+        raise AssertionError('The verified emulator dialog remained open after declining it.')
 
     def read_tree(self):
         self.adb('shell', 'uiautomator', 'dump', '/sdcard/matter-qa-window.xml', timeout=15)
@@ -630,12 +650,16 @@ class Journey:
         self.enter_text(0, self.info['driverA']['email'], 'email', 'driver@matter.com')
         self.enter_text(1, self.info['driverA']['password'], 'password', '••••••••', secret=True)
         self.finish_text_entry(1, self.info['driverA']['password'], 'login', secret=True)
+        baseline = len(self.api('/__fixture__/state')['requests'])
         self.tap('Sign in', exact=True)
         self.wait_text('Dashboard', timeout=75)
         self.collection_list()
-        state = self.api('/__fixture__/state')
-        require(any(request['method'] == 'POST' and request['path'] == '/api/auth/login' for request in state['requests']),
-                'The native login never reached the real auth route.')
+        # Standalone fixtures have one client and record only method and path.
+        requests = self.api('/__fixture__/state')['requests'][baseline:]
+        require(any(r['method'] == 'POST' and r['path'] == '/api/auth/login' for r in requests),
+                'No new native login POST reached the standalone fixture.')
+        require(any(r['method'] == 'GET' and r['path'] == '/api/deliveries/driver/today' for r in requests),
+                'The installed app did not fetch its authorized driver roster after standalone login.')
         self.diagnostic('02-online-cached-work')
 
     def paired_login_and_cache(self):
