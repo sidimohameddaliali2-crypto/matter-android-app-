@@ -134,7 +134,7 @@ jobs:
     with:
       artifact-name: matter-qa-apk-${{ github.sha }}
       source-sha: ${{ github.sha }}
-      backend-ref: 817f8436113173e21f35fd54b5f065a292491586
+      backend-ref: 1db7815da0b84af25bc3691765677dddd75df9d0
   native-api24:
     needs: android-apk
     uses: ./.github/workflows/native-driver-api24.yml
