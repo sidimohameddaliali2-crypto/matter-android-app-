@@ -107,7 +107,10 @@ export const deliveryService = {
 
     const formData = new FormData();
     formData.append('image', photoAsset);
-    if (photoInput?.clientId) formData.append('clientId', photoInput.clientId);
+    const privateName = typeof photoAsset.uri === 'string' && /\/delivery-photos\/([a-zA-Z0-9_-]+\.jpg)$/.exec(photoAsset.uri)?.[1];
+    const clientId = photoInput?.clientId || (privateName ? `legacy-proof:${privateName}` : null);
+    if (clientId) formData.append('clientId', clientId);
+    if (photoInput?.capture?.orderId) formData.append('orderId', photoInput.capture.orderId);
 
     const token = sessionToken === undefined ? await AsyncStorage.getItem('token') : sessionToken;
     const uploadUrl = `${api.defaults.baseURL}/upload/delivery-photo`;

@@ -7,7 +7,6 @@ import { getRepository } from './db';
 import { readDriverSession } from './driverSession';
 import type { OfflineRepository } from './repository';
 import type { PhotoRecord } from './types';
-import { createClientId } from './uuid';
 
 export const PHOTO_TARGET_MAX_BYTES = 400 * 1024;
 export const PHOTO_START_WIDTH = 1024;
@@ -27,6 +26,7 @@ export type CompressDeps = {
   getInfoAsync: (uri: string) => Promise<{ exists: boolean; size?: number }>;
   deleteAsync?: (uri: string) => Promise<void>;
   jpegFormat?: string;
+  sourceWidth?: number;
 };
 
 export type CompressResult = {
@@ -43,7 +43,8 @@ export function setPhotoEnqueuedHook(hook: () => void): void {
 }
 
 export async function compressToTarget(uri: string, deps: CompressDeps): Promise<CompressResult> {
-  let width = PHOTO_START_WIDTH;
+  const sourceWidth = typeof deps.sourceWidth === 'number' && deps.sourceWidth > 0 ? deps.sourceWidth : null;
+  let width = sourceWidth ? Math.min(PHOTO_START_WIDTH, sourceWidth) : PHOTO_START_WIDTH;
   let quality = PHOTO_START_QUALITY;
   let source = uri;
   let resultUri = uri;
@@ -51,27 +52,33 @@ export async function compressToTarget(uri: string, deps: CompressDeps): Promise
   let passes = 0;
   const generated: string[] = [];
   const format = deps.jpegFormat ?? 'jpeg';
-  for (let pass = 0; pass < PHOTO_MAX_PASSES; pass += 1) {
-    const manipulated = await deps.manipulateAsync(
-      source,
-      [{ resize: { width } }],
-      { compress: quality, format, base64: false }
-    );
-    passes += 1;
-    generated.push(manipulated.uri);
-    const info = await deps.getInfoAsync(manipulated.uri);
-    if (!info.exists) throw new Error('Compressed photo is missing on disk.');
-    bytes = typeof info.size === 'number' ? info.size : PHOTO_TARGET_MAX_BYTES + 1;
-    resultUri = manipulated.uri;
-    if (bytes <= PHOTO_TARGET_MAX_BYTES) break;
-    quality = Math.max(0.3, Number((quality - 0.15).toFixed(2)));
-    width = Math.max(480, Math.round(width * 0.8));
-    source = manipulated.uri;
+  let accepted = false;
+  try {
+    for (let pass = 0; pass < PHOTO_MAX_PASSES; pass += 1) {
+      const manipulated = await deps.manipulateAsync(
+        source,
+        pass === 0 && sourceWidth === width ? [] : [{ resize: { width } }],
+        { compress: quality, format, base64: false }
+      );
+      passes += 1;
+      generated.push(manipulated.uri);
+      const info = await deps.getInfoAsync(manipulated.uri);
+      if (!info.exists || !Number.isFinite(info.size) || (info.size ?? 0) <= 0) throw new Error('The compressed photo could not be verified. Take the photo again.');
+      bytes = info.size!;
+      resultUri = manipulated.uri;
+      if (bytes <= PHOTO_TARGET_MAX_BYTES) { accepted = true; break; }
+      quality = Math.max(0.3, Number((quality - 0.15).toFixed(2)));
+      width = Math.min(sourceWidth ?? PHOTO_START_WIDTH, Math.max(480, Math.round(width * 0.8)));
+      source = manipulated.uri;
+    }
+    if (!accepted) throw new Error('The photo is too large to save safely. Take it again with the delivery clearly in view.');
+    return { uri: resultUri, bytes, passes };
+  } finally {
+    if (deps.deleteAsync) {
+      await Promise.all(generated.filter(extra => extra !== uri && (!accepted || extra !== resultUri))
+        .map(extra => deps.deleteAsync!(extra).catch(() => {})));
+    }
   }
-  if (deps.deleteAsync) {
-    await Promise.all(generated.filter(extra => extra !== resultUri && extra !== uri).map(extra => deps.deleteAsync!(extra).catch(() => {})));
-  }
-  return { uri: resultUri, bytes, passes };
 }
 
 export async function trimPhotoCache(
@@ -110,14 +117,14 @@ export async function saveCompressedPhoto(
   let durableUri: string | undefined;
   let record: PhotoRecord;
   try {
-    const copy = await persistProofPhoto(compressed.uri);
+    const copy = await persistProofPhoto(compressed.uri, { expectedBytes: compressed.bytes });
     durableUri = copy.uri;
     const info = await deps.getInfoAsync(copy.uri);
     if (!info.exists || !info.size || info.size !== compressed.bytes) {
       throw new Error('The saved proof photo is incomplete.');
     }
     record = {
-      clientId: createClientId(),
+      clientId: copy.clientId,
       ownerAccount: owner.ownerKey,
       deliveryId,
       localUri: copy.uri,
@@ -163,9 +170,7 @@ async function uploadUnlocked(deps?: PhotoUploadDeps): Promise<PhotoUploadOutcom
   const nextAt = await repo.getMeta(nextKey);
   if (nextAt && Date.parse(nextAt) > now) return 'failed';
   // photoChain owns the active upload. A persisted syncing row here survived an interruption.
-  const next = (await repo.listPhotos()).find(photo =>
-    photo.ownerAccount === owner.ownerKey && (photo.status === 'pending' || photo.status === 'syncing') &&
-    photo.localUri && !photo.serverUrl);
+  const next = await repo.getNextPendingPhoto(owner.ownerKey);
   if (!next) return 'empty';
   await repo.updatePhoto(next.clientId, { status: 'syncing' });
   const session = await readDriverSession();

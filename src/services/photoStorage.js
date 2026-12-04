@@ -1,21 +1,33 @@
 import * as FileSystem from 'expo-file-system';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { account, generation, keyForAccount, locked, readQueue } from './deliveryQueueStorage';
+import { createClientId } from '../offline/uuid';
+import { ensureProofStorageSpace } from '../offline/storageHealth';
 
 // Keep URI-only proof photos out of the cache so offline delivery sync can
 // still upload them after the OS evicts camera/manipulator temporary files.
 const directory = FileSystem.documentDirectory ? `${FileSystem.documentDirectory}delivery-photos/` : null;
-export async function persistProofPhoto(uri) {
+export async function persistProofPhoto(uri, { expectedBytes } = {}) {
   if (!directory) throw new Error('Private photo storage is unavailable.');
+  const source = await FileSystem.getInfoAsync(uri, { md5: true });
+  if (!source.exists || source.isDirectory || !source.size || (expectedBytes != null && source.size !== expectedBytes)) {
+    throw new Error('The proof photo could not be verified before saving.');
+  }
+  await ensureProofStorageSpace(source.size);
   await FileSystem.makeDirectoryAsync(directory, { intermediates: true });
-  const destination = `${directory}${Date.now()}-${Math.random().toString(36).slice(2)}.jpg`;
+  const clientId = createClientId();
+  const destination = `${directory}${Date.now()}-${clientId}.jpg`;
   try {
     await FileSystem.copyAsync({ from: uri, to: destination });
+    const saved = await FileSystem.getInfoAsync(destination, { md5: true });
+    if (!saved.exists || saved.isDirectory || saved.size !== source.size || (source.md5 && saved.md5 && source.md5 !== saved.md5)) {
+      throw new Error('The saved proof photo is incomplete.');
+    }
   } catch (error) {
     await deletePhotoFile(destination);
     throw error;
   }
-  return { uri: destination };
+  return { uri: destination, clientId, bytes: source.size };
 }
 
 export async function deletePhotoFile(uri) {
@@ -29,6 +41,8 @@ export async function deletePhotoFile(uri) {
 const keyFor = (actorId, orderId) => 'delivery_photo_selection:' + JSON.stringify([actorId, orderId]);
 const validName = name => typeof name === 'string' && /^[a-zA-Z0-9_-]+\.jpg$/.test(name);
 const sameSession = (actorId, session) => actorId === account && session === generation;
+const validClientId = id => typeof id === 'string' && /^[a-zA-Z0-9:._-]{1,160}$/.test(id);
+const identityFor = (photo, fileName) => validClientId(photo?.clientId) ? photo.clientId : 'legacy-proof:' + fileName;
 
 function managedFileName(uri) {
   const name = directory && typeof uri === 'string' && uri.startsWith(directory) && uri.slice(directory.length);
@@ -104,6 +118,7 @@ export function acceptProofPhoto(photo) {
     if (!sameSession(actorId, session)) throw new Error('Driver changed before saving the photo.');
     await AsyncStorage.setItem(keyFor(actorId, orderId), JSON.stringify({
       version: 1, actorId, orderId, fileName, evidence,
+      clientId: identityFor(photo, fileName), ...(Number.isFinite(photo.bytes) && { bytes: photo.bytes }),
     }));
     if (removePrevious) await deletePhotoFile(replacedUri);
   });
@@ -123,7 +138,8 @@ export function restoreProofPhoto(actorId, orderId) {
       await AsyncStorage.removeItem(keyFor(actorId, orderId));
       return null;
     }
-    return { uri, capture: { actorId, orderId, session, evidence: record.evidence } };
+    return { uri, clientId: identityFor(record, record.fileName), ...(Number.isFinite(record.bytes) && { bytes: record.bytes }),
+      capture: { actorId, orderId, session, evidence: record.evidence } };
   });
 }
 

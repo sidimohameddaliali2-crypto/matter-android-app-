@@ -2,6 +2,7 @@ import {
   distanceMeters,
   bearing,
   cumulativeDistances,
+  preparePolyline,
   nearestPointOnPolyline,
   formatDistance,
   formatMinutes
@@ -90,6 +91,32 @@ describe('nearestPointOnPolyline', () => {
     const result = nearestPointOnPolyline({ latitude: 0, longitude: 2 }, polyline);
     expect(result.point.longitude).toBeCloseTo(1, 6);
     expect(result.distanceTravelled).toBeCloseTo(111194.93, 1);
+  });
+
+  it('reuses prepared geometry across GPS fixes without repeating route trigonometry', () => {
+    const points = [
+      { latitude: 25.2, longitude: 55.27 },
+      { latitude: 25.21, longitude: 55.28 },
+      { latitude: 25.22, longitude: 55.26 },
+    ];
+    const geometry = preparePolyline(points);
+    const sin = jest.spyOn(Math, 'sin');
+    const cos = jest.spyOn(Math, 'cos');
+    for (const position of points) {
+      const result = nearestPointOnPolyline(position, points, geometry);
+      expect(result.distanceOffRoute).toBeCloseTo(0, 6);
+    }
+    expect(sin).not.toHaveBeenCalled();
+    expect(cos).not.toHaveBeenCalled();
+    sin.mockRestore();
+    cos.mockRestore();
+  });
+
+  it('does not use geometry from a different route and handles repeated points', () => {
+    const repeated = [polyline[0], polyline[0], polyline[1]];
+    const result = nearestPointOnPolyline({ latitude: 0, longitude: 0.5 }, repeated, preparePolyline(polyline));
+    expect(result.distanceTravelled).toBeCloseTo(55597.46, 1);
+    expect(result.distanceOffRoute).toBe(0);
   });
 });
 

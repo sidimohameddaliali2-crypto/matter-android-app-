@@ -7,6 +7,7 @@ import { acceptProofPhoto, persistProofPhoto, deletePhotoFile } from '../service
 import * as Location from 'expo-location';
 import { offlineSyncService } from '../services/offlineSyncService';
 import * as MediaLibrary from 'expo-media-library';
+import * as FileSystem from 'expo-file-system';
 
 let mockFocused = true;
 const mockCapture = jest.fn();
@@ -20,6 +21,7 @@ jest.mock('expo-camera', () => ({
   }),
   useCameraPermissions: () => [{ granted: true }, jest.fn()],
 }));
+jest.mock('expo-file-system', () => ({ getInfoAsync: jest.fn(), deleteAsync: jest.fn().mockResolvedValue(undefined), getFreeDiskStorageAsync: jest.fn() }));
 jest.mock('expo-image-manipulator', () => ({ manipulateAsync: jest.fn(), SaveFormat: { JPEG: 'jpeg' } }));
 jest.mock('expo-media-library', () => ({ requestPermissionsAsync: jest.fn().mockResolvedValue({ granted: false }), saveToLibraryAsync: jest.fn() }));
 jest.mock('../services/photoStorage', () => ({
@@ -33,6 +35,8 @@ beforeEach(async () => {
   jest.clearAllMocks();
   mockFocused = true;
   Platform.OS = 'android';
+  FileSystem.getInfoAsync.mockResolvedValue({exists: true, size: 200 * 1024});
+  FileSystem.getFreeDiskStorageAsync.mockResolvedValue(1024 * 1024 * 1024);
   MediaLibrary.requestPermissionsAsync.mockResolvedValue({ granted: false });
   mockCapture.mockResolvedValue({ uri: 'file://raw.jpg', width: 1600 });
   ImageManipulator.manipulateAsync.mockResolvedValue({ uri: 'file://compressed.jpg' });
@@ -46,7 +50,7 @@ test('caps native resolution, stores URI-only proof and cleans both temporary fi
   expect(view.UNSAFE_getByType('CameraView').props.pictureSize).toBe('1600x1200');
   ready(view); fireEvent.press(view.getByLabelText('Take delivery photo'));
   await waitFor(() => expect(view.getByText('Use Photo')).toBeTruthy());
-  expect(ImageManipulator.manipulateAsync).toHaveBeenCalledWith('file://raw.jpg', [{ resize: { width: 1200 } }], expect.objectContaining({ base64: false }));
+  expect(ImageManipulator.manipulateAsync).toHaveBeenCalledWith('file://raw.jpg', [{ resize: { width: 1024 } }], expect.objectContaining({ base64: false }));
   expect(deletePhotoFile).toHaveBeenCalledWith('file://raw.jpg');
   expect(deletePhotoFile).toHaveBeenCalledWith('file://compressed.jpg');
   fireEvent.press(view.getByText('Use Photo'));
@@ -70,7 +74,7 @@ test('locks overlapping captures and discards late results after blur', async ()
   const p = props(); const view = render(<CameraScreen {...p} />); ready(view);
   const press = view.UNSAFE_getAllByType(TouchableOpacity).find(node => node.props.accessibilityLabel === 'Take delivery photo').props.onPress;
   act(() => { press(); press(); });
-  expect(mockCapture).toHaveBeenCalledTimes(1);
+  await waitFor(() => expect(mockCapture).toHaveBeenCalledTimes(1));
   mockFocused = false; view.rerender(<CameraScreen {...p} />);
   expect(view.UNSAFE_queryByType('CameraView')).toBeNull();
   await act(async () => resolve({ uri: 'file://late.jpg', width: 1600 }));
@@ -98,13 +102,42 @@ test('cleans a durable file created after the user has left during persistence',
   expect(MediaLibrary.requestPermissionsAsync).not.toHaveBeenCalled();
 });
 
-test('a gallery failure still allows proof confirmation', async () => {
+test('captures remain private and never create unsolicited gallery copies', async () => {
   MediaLibrary.requestPermissionsAsync.mockResolvedValue({ granted: true });
   MediaLibrary.saveToLibraryAsync.mockRejectedValue(new Error('gallery unavailable'));
   const view = render(<CameraScreen {...props()} />); ready(view);
   fireEvent.press(view.getByLabelText('Take delivery photo'));
   await waitFor(() => expect(view.getByText('Use Photo')).toBeTruthy());
-  expect(MediaLibrary.saveToLibraryAsync).toHaveBeenCalledWith('file://documents/delivery-photos/proof.jpg');
+  expect(MediaLibrary.saveToLibraryAsync).not.toHaveBeenCalled();
+  expect(MediaLibrary.requestPermissionsAsync).not.toHaveBeenCalled();
+});
+
+test('low storage warns before taking a new photo and never alters existing proof', async () => {
+  FileSystem.getFreeDiskStorageAsync.mockResolvedValue(1024);
+  const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  const view = render(<CameraScreen {...props()} />); ready(view);
+  try {
+    fireEvent.press(view.getByLabelText('Take delivery photo'));
+    await waitFor(() => expect(alert).toHaveBeenCalledWith('Phone storage is low', expect.stringContaining('saved work')));
+    expect(mockCapture).not.toHaveBeenCalled();
+    expect(acceptProofPhoto).not.toHaveBeenCalled();
+    expect(deletePhotoFile.mock.calls.every(([uri]) => !uri)).toBe(true);
+  } finally { alert.mockRestore(); }
+});
+
+test('a photo that stays over the size cap never becomes accepted proof', async () => {
+  FileSystem.getInfoAsync.mockResolvedValue({exists: true, size: 800 * 1024});
+  const p = props();
+  const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  const view = render(<CameraScreen {...p} />); ready(view);
+  try {
+    fireEvent.press(view.getByLabelText('Take delivery photo'));
+    await waitFor(() => expect(alert).toHaveBeenCalledWith('Photo not saved', expect.stringContaining('too large')));
+    expect(persistProofPhoto).not.toHaveBeenCalled();
+    expect(acceptProofPhoto).not.toHaveBeenCalled();
+    expect(p.navigation.navigate).not.toHaveBeenCalled();
+    expect(ImageManipulator.manipulateAsync).toHaveBeenCalledTimes(3);
+  } finally { alert.mockRestore(); }
 });
 
 test('retaking replaces the first clock, location and asset with the second exposure', async () => {

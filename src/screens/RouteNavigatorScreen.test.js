@@ -15,6 +15,13 @@ import deliveriesReducer, { clearCompletedDeliveries, markDeliveryCompleted } fr
 import * as routeTracking from '../location/runTracking';
 import routeFixture from './__fixtures__/routeDirections.json';
 import { useIsFocused } from '@react-navigation/native';
+import { useAuth } from '../contexts/AuthContext';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import NetInfo from '@react-native-community/netinfo';
+
+jest.mock('@react-native-community/netinfo', () => ({
+  addEventListener: jest.fn(() => () => {}),
+}));
 
 jest.mock('react-native-maps', () => {
   const React = require('react');
@@ -71,7 +78,7 @@ jest.mock('react-native-safe-area-context', () => ({
 }));
 
 jest.mock('../contexts/AuthContext', () => ({
-  useAuth: () => ({ user: { id: 'driver-1' }, driverProfile: { id: 'driver-1' } })
+  useAuth: jest.fn(() => ({ user: { id: 'driver-1' }, driverProfile: { id: 'driver-1' } }))
 }));
 
 // Captures the watchPositionAsync callback so the test can manually fire
@@ -147,7 +154,7 @@ function renderScreen(deliveries) {
       <RouteNavigatorScreen navigation={navigation} />
     </Provider>
   );
-  return { navigation, store, rerender };
+  return { navigation, store, rerender, unmount: result.unmount };
 }
 
 // Feeds one simulated GPS fix to the component via the captured
@@ -158,14 +165,141 @@ async function simulateGpsFix(position) {
   });
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   useIsFocused.mockReturnValue(true);
+  useAuth.mockReturnValue({ user: { id: 'driver-1' }, driverProfile: { id: 'driver-1' } });
   watchCallback = null;
   jest.clearAllMocks();
+  require('../services/driverService').driverService.getRouteDirections.mockReset().mockResolvedValue(routeFixture);
+  await AsyncStorage.clear();
   jest.spyOn(routeTracking, 'getActiveRun').mockResolvedValue(null);
 });
 
 afterEach(() => jest.restoreAllMocks());
+
+it('bounds automatic route requests during ten minutes of lost internet and keeps arrival available', async () => {
+  const directions = require('../services/driverService').driverService.getRouteDirections;
+  jest.spyOn(routeTracking, 'startRun').mockResolvedValue();
+  jest.spyOn(require('../utils/logger').default, 'warn').mockImplementation(() => {});
+  let now = 1_800_000_000_000;
+  jest.spyOn(Date, 'now').mockImplementation(() => now);
+  renderScreen([TEST_DELIVERY]);
+  fireEvent.press(await screen.findByText('Start route'));
+  await screen.findByText(routeFixture.legs[0].steps[0].text);
+  directions.mockRejectedValue(new Error('Network unavailable'));
+
+  for (let fix = 0; fix < 120; fix += 1) {
+    now += 5000;
+    await simulateGpsFix({ latitude: 20.1 + fix * 0.0001, longitude: -140.1 });
+  }
+  // One successful request, then an immediate failure followed by bounded
+  // 30s/60s/120s/240s retries (capped at 300s thereafter). No real network.
+  expect(directions.mock.calls.length).toBeLessThanOrEqual(6);
+  expect(screen.getByText("I've arrived")).toBeTruthy();
+});
+
+it('removes the previous stop directions when the next stop cannot be downloaded', async () => {
+  const directions = require('../services/driverService').driverService.getRouteDirections;
+  directions.mockResolvedValue(routeFixture);
+  jest.spyOn(routeTracking, 'startRun').mockResolvedValue();
+  const { store } = renderScreen([
+    TEST_DELIVERY,
+    { ...TEST_DELIVERY, _id: 'next-stop', customerName: 'Next customer', routeOrder: 1,
+      gpsLocation: { lat: 20.06, lng: -139.95 } },
+  ]);
+  fireEvent.press(await screen.findByText('Start route'));
+  await screen.findByText(routeFixture.legs[0].steps[0].text);
+  directions.mockRejectedValue(new Error('Network unavailable'));
+  await act(async () => store.dispatch(markDeliveryCompleted(TEST_DELIVERY._id)));
+  expect(screen.queryByText(routeFixture.legs[0].steps[0].text)).toBeNull();
+  expect(screen.getByText('Next customer')).toBeTruthy();
+  expect(screen.getByText("I've arrived")).toBeTruthy();
+});
+
+it('does not overlap a slow reroute with later GPS updates or user retries', async () => {
+  const directions = require('../services/driverService').driverService.getRouteDirections;
+  jest.spyOn(routeTracking, 'startRun').mockResolvedValue();
+  let now = 1_800_000_000_000;
+  jest.spyOn(Date, 'now').mockImplementation(() => now);
+  let finishRequest;
+  renderScreen([TEST_DELIVERY]);
+  fireEvent.press(await screen.findByText('Start route'));
+  await screen.findByText(routeFixture.legs[0].steps[0].text);
+  directions.mockImplementation(() => new Promise(resolve => { finishRequest = resolve; }));
+  for (let fix = 0; fix < 20; fix += 1) {
+    now += 5000;
+    await simulateGpsFix({ latitude: 20.1 + fix * 0.0001, longitude: -140.1 });
+  }
+  expect(directions).toHaveBeenCalledTimes(2);
+  expect(screen.getByText('Loading route…')).toBeTruthy();
+  await act(async () => finishRequest(routeFixture));
+});
+
+it('resumes the same recorded run with matching saved directions after an offline restart', async () => {
+  const directions = require('../services/driverService').driverService.getRouteDirections;
+  const start = jest.spyOn(routeTracking, 'startRun').mockResolvedValue();
+  jest.spyOn(require('../offline/uuid'), 'createClientId').mockReturnValue('resume-run');
+  const first = renderScreen([TEST_DELIVERY]);
+  fireEvent.press(await screen.findByText('Start route'));
+  await screen.findByText(routeFixture.legs[0].steps[0].text);
+  await waitFor(async () => expect(await AsyncStorage.getItem('matter.route-directions.v1')).toContain('resume-run'));
+  first.unmount();
+  routeTracking.getActiveRun.mockResolvedValue({
+    runId: 'resume-run', ownerKey: JSON.stringify(['driver-1', 'driver-1']), startedAt: Date.now(),
+  });
+  directions.mockRejectedValue(new Error('Network unavailable'));
+  renderScreen([TEST_DELIVERY]);
+  fireEvent.press(await screen.findByText('Resume route'));
+  expect(await screen.findByText('Using saved directions. Refresh unavailable.')).toBeTruthy();
+  expect(screen.getByText(routeFixture.legs[0].steps[0].text)).toBeTruthy();
+  expect(screen.getByText('Saved estimate')).toBeTruthy();
+  expect(start).toHaveBeenCalledTimes(1);
+});
+
+it('discards late directions after switching accounts', async () => {
+  const directions = require('../services/driverService').driverService.getRouteDirections;
+  jest.spyOn(routeTracking, 'startRun').mockResolvedValue();
+  let finishRequest;
+  directions.mockImplementation(() => new Promise(resolve => { finishRequest = resolve; }));
+  const { rerender } = renderScreen([TEST_DELIVERY]);
+  fireEvent.press(await screen.findByText('Start route'));
+  await waitFor(() => expect(directions).toHaveBeenCalledTimes(1));
+  useAuth.mockReturnValue({ user: { id: 'another-account' }, driverProfile: { id: 'driver-2' } });
+  await act(async () => rerender());
+  await act(async () => finishRequest(routeFixture));
+  expect(screen.queryByText(routeFixture.legs[0].steps[0].text)).toBeNull();
+  expect(await AsyncStorage.getItem('matter.route-directions.v1')).toBeNull();
+  expect(screen.getByText('Not started')).toBeTruthy();
+});
+
+it('avoids requests when Android reports no connection and retries on reconnection', async () => {
+  const directions = require('../services/driverService').driverService.getRouteDirections;
+  jest.spyOn(routeTracking, 'startRun').mockResolvedValue();
+  renderScreen([TEST_DELIVERY]);
+  await screen.findByText('Start route');
+  const notifyNetwork = NetInfo.addEventListener.mock.calls.at(-1)[0];
+  await act(async () => notifyNetwork({ isConnected: false, isInternetReachable: false }));
+  fireEvent.press(screen.getByText('Start route'));
+  await screen.findByText('Directions could not refresh.');
+  expect(directions).not.toHaveBeenCalled();
+  await act(async () => notifyNetwork({ isConnected: true, isInternetReachable: true }));
+  expect(await screen.findByText(routeFixture.legs[0].steps[0].text)).toBeTruthy();
+  expect(directions).toHaveBeenCalledTimes(1);
+});
+
+it('shows saved route-history problems without checking storage on every GPS update', async () => {
+  const status = jest.spyOn(require('../offline/syncEngine'), 'getGpsSyncStatus').mockResolvedValue({
+    pendingPoints: 5000, blocked: true, message: 'Route history is still saved on this phone. Server support is required.',
+  });
+  jest.spyOn(routeTracking, 'startRun').mockResolvedValue();
+  renderScreen([TEST_DELIVERY]);
+  fireEvent.press(await screen.findByText('Start route'));
+  await screen.findByText(routeFixture.legs[0].steps[0].text);
+  expect(await screen.findByText('Route history is still saved on this phone. Server support is required.')).toBeTruthy();
+  const checks = status.mock.calls.length;
+  for (const point of routeFixture.polyline) await simulateGpsFix(point);
+  expect(status).toHaveBeenCalledTimes(checks);
+});
 
 it('lets the driver stop a restored recording even when no stops are loaded', async () => {
   routeTracking.getActiveRun.mockResolvedValue({

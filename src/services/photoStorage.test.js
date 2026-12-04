@@ -20,6 +20,7 @@ const evidence = {
 function photo(name, original = evidence) {
   return {
     uri: 'file://documents/delivery-photos/' + name + '.jpg',
+    clientId: 'proof:' + name,
     capture: { actorId, orderId, session: offlineSyncService.getSessionGeneration(), evidence: original },
   };
 }
@@ -34,7 +35,7 @@ afterEach(() => offlineSyncService.adoptStorageAdapter(null));
 
 test('persists a URI-only proof outside disposable cache', async () => {
   const photo = await persistProofPhoto('file://cache/proof.jpg');
-  expect(photo).toEqual({ uri: expect.stringMatching(/^file:\/\/documents\/delivery-photos\/.+\.jpg$/) });
+  expect(photo).toEqual({ uri: expect.stringMatching(/^file:\/\/documents\/delivery-photos\/.+\.jpg$/), clientId: expect.any(String), bytes: 120 });
   expect(FileSystem.copyAsync).toHaveBeenCalledWith({ from: 'file://cache/proof.jpg', to: photo.uri });
   expect(FileSystem.makeDirectoryAsync).toHaveBeenCalledWith('file://documents/delivery-photos/', { intermediates: true });
 });
@@ -44,6 +45,28 @@ test('cleanup is safe for missing temporary files', async () => {
   expect(FileSystem.deleteAsync).toHaveBeenCalledWith('file://cache/missing.jpg', { idempotent: true });
 });
 
+test('a partial private copy cannot be accepted and the source remains available', async () => {
+  FileSystem.getInfoAsync.mockResolvedValueOnce({ exists: true, size: 120, md5: 'original' })
+    .mockResolvedValueOnce({ exists: true, size: 20, md5: 'partial' });
+  await expect(persistProofPhoto('file://cache/proof.jpg')).rejects.toThrow('incomplete');
+  const destination = FileSystem.copyAsync.mock.calls[0][0].to;
+  expect(FileSystem.deleteAsync).toHaveBeenCalledWith(destination, { idempotent: true });
+  expect(FileSystem.deleteAsync).not.toHaveBeenCalledWith('file://cache/proof.jpg', expect.anything());
+});
+
+test('an old accepted selection restores a deterministic upload identity without changing original evidence', async () => {
+  await acceptProofPhoto(photo('legacy'));
+  const [key] = await AsyncStorage.getAllKeys();
+  const record = JSON.parse(await AsyncStorage.getItem(key));
+  delete record.clientId;
+  await AsyncStorage.setItem(key, JSON.stringify(record));
+  const one = await restoreProofPhoto(actorId, orderId);
+  const two = await restoreProofPhoto(actorId, orderId);
+  expect(one.clientId).toBe('legacy-proof:legacy.jpg');
+  expect(two.clientId).toBe(one.clientId);
+  expect(one.capture.evidence).toEqual(evidence);
+});
+
 test('a fresh reader restores original evidence only for the same delivery and signed-in driver', async () => {
   await offlineSyncService.configureAccount(null);
   await offlineSyncService.configureAccount(actorId);
@@ -51,7 +74,7 @@ test('a fresh reader restores original evidence only for the same delivery and s
   await acceptProofPhoto(original);
   const [key] = await AsyncStorage.getAllKeys();
   expect(JSON.parse(await AsyncStorage.getItem(key))).toEqual({
-    version: 1, actorId, orderId, fileName: 'accepted.jpg', evidence,
+    version: 1, actorId, orderId, fileName: 'accepted.jpg', evidence, clientId: 'proof:accepted',
   });
   await expect(restoreProofPhoto(actorId, otherId)).resolves.toBeNull();
   await offlineSyncService.configureAccount(otherId);
@@ -68,7 +91,7 @@ test('a fresh reader restores original evidence only for the same delivery and s
   await restartedSession.configureAccount(actorId);
   expect(restartedSession.getSessionGeneration()).not.toBe(original.capture.session);
   const restored = await recoveredStore.restoreProofPhoto(actorId, orderId);
-  expect(restored).toEqual({ uri: original.uri, capture: {
+  expect(restored).toEqual({ uri: original.uri, clientId: original.clientId, capture: {
     actorId, orderId, evidence, session: restartedSession.getSessionGeneration(),
   } });
 });

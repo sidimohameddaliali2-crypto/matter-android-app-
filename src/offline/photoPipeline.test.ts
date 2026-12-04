@@ -17,6 +17,8 @@ jest.mock('expo-file-system', () => ({
   makeDirectoryAsync: jest.fn().mockResolvedValue(undefined),
   copyAsync: jest.fn().mockResolvedValue(undefined),
   deleteAsync: jest.fn().mockResolvedValue(undefined),
+  getInfoAsync: jest.fn(),
+  getFreeDiskStorageAsync: jest.fn(),
 }));
 
 const ownerKey = (id: string) => JSON.stringify([id, 'driver-' + id]);
@@ -27,6 +29,8 @@ async function signIn(id: string) {
 
 beforeEach(async () => {
   jest.clearAllMocks();
+  (FileSystem.getInfoAsync as jest.Mock).mockResolvedValue({exists: true, size: 220 * 1024});
+  (FileSystem.getFreeDiskStorageAsync as jest.Mock).mockResolvedValue(1024 * 1024 * 1024);
   await AsyncStorage.clear();
   await signIn('A');
 });
@@ -76,6 +80,19 @@ test('compression stops on the first result that is already small enough', async
   });
   expect(result.passes).toBe(1);
   expect(manipulateAsync).toHaveBeenCalledTimes(1);
+});
+
+test('oversized or interrupted compression removes only its generated temporary files', async () => {
+  let n = 0;
+  const deleted: string[] = [];
+  const deps = {
+    manipulateAsync: async () => ({uri: 'file://pass-' + (++n)}),
+    getInfoAsync: async () => ({exists: true, size: 500 * 1024}),
+    deleteAsync: async (uri: string) => { deleted.push(uri); },
+  };
+  await expect(compressToTarget('file://original', deps)).rejects.toThrow('too large');
+  expect(deleted).toEqual(['file://pass-1', 'file://pass-2', 'file://pass-3']);
+  expect(deleted).not.toContain('file://original');
 });
 
 test('the local file is deleted only after the server returns a url', async () => {
@@ -146,6 +163,7 @@ test('saving a photo records it and notifies the sync hook', async () => {
 test('a truncated durable copy is rejected before acceptance and the camera original survives', async () => {
   const repo = new MemoryOfflineRepository();
   const notify = jest.fn();
+  (FileSystem.getInfoAsync as jest.Mock).mockResolvedValueOnce({exists: true, size: 500}).mockResolvedValueOnce({exists: true, size: 100});
   setPhotoEnqueuedHook(notify);
   await expect(saveCompressedPhoto('del', 'file://camera.jpg', {
     repo,

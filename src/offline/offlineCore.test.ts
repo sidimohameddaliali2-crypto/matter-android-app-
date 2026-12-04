@@ -120,7 +120,7 @@ test('sqlite migration enables wal and creates the offline tables once', async (
   expect(MIGRATION_V1).toContain('CREATE TABLE IF NOT EXISTS outbox');
   expect(MIGRATION_V1).toContain('CREATE TABLE IF NOT EXISTS run_stops');
   expect(MIGRATION_V1).toContain('CREATE TABLE IF NOT EXISTS photos');
-  expect(version).toBe(2);
+  expect(version).toBe(3);
 });
 
 
@@ -140,10 +140,9 @@ test('queue rollback cannot absorb concurrent recording writes or start a nested
       try { await task(); } finally { inTransaction = false; }
     },
     async runAsync(sql) {
-      if (sql.includes('DELETE FROM outbox')) {
+      if (sql.includes('INSERT INTO outbox')) {
         startDelete();
         await holdDelete;
-      } else if (sql.includes('INSERT INTO outbox')) {
         throw new Error('Queue write failed');
       } else if (sql.includes('INSERT INTO gps_points')) {
         expect(inTransaction).toBe(false);

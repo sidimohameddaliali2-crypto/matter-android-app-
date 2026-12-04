@@ -46,14 +46,21 @@ function inOrder<T>(action: () => Promise<T>): Promise<T> {
 }
 
 TaskManager.defineTask<{ locations?: LocationSample[] }>(RUN_LOCATION_TASK, async ({ data, error }) => {
-  if (error || !data?.locations?.length) return;
-  const locations = data.locations;
+  if (!error && !data?.locations?.length) return;
+  const locations = data?.locations ?? [];
   try {
     await inOrder(async () => {
       const repo = await getRepository();
       const run = readRun(await repo.getMeta(ACTIVE_RUN_META));
       if (run && run.ownerKey === (await readDriverSession())?.ownerKey) {
-        await ingestLocations(locations, run, repo);
+        try {
+          if (error) throw error;
+          await ingestLocations(locations, run, repo);
+        } catch (failure) {
+          await repo.setMeta('gps_recording_error:' + run.ownerKey,
+            `Route recording could not save every point at ${new Date().toISOString()}. Check phone storage and location access, then restart recording.`).catch(() => {});
+          throw failure;
+        }
       }
     });
   } catch {
@@ -101,6 +108,7 @@ export function startRun(runId: string, ownerKey: string, repo?: OfflineReposito
       await Location.startLocationUpdatesAsync(RUN_LOCATION_TASK, RUN_LOCATION_OPTIONS);
       await checkSession();
       await store.setMeta(ACTIVE_RUN_META, JSON.stringify({ runId, ownerKey, startedAt }));
+      await store.setMeta('gps_recording_error:' + ownerKey, null);
     } catch (error) {
       await stopTracking(store);
       throw error;
