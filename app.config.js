@@ -11,10 +11,10 @@ module.exports = ({ config }, env = process.env) => {
     ...config,
     name: 'MATTER STAGING PR2+4',
     slug: 'matter-driver-pr2-pr4-staging',
-    version: '1.0.5-staging.reliability.1',
-    android: { ...config.android, package: 'com.matterapp.online.staging.pr2pr4', versionCode: 1002005, config: androidConfig },
+    version: '1.0.6-staging.native.1',
+    android: { ...config.android, package: 'com.matterapp.online.staging.pr2pr4', versionCode: 1002006, config: androidConfig },
     updates: { enabled: false },
     plugins: (config.plugins || []).filter(plugin => (Array.isArray(plugin) ? plugin[0] : plugin) !== '@sentry/react-native/expo'),
-    extra: { apiUrl: STAGING_API, environment: 'staging', buildLabel: 'PR2 4e75417 / PR4 efea826 / Recovery 1' },
+    extra: { apiUrl: STAGING_API, environment: 'staging', buildLabel: 'PR2 4e75417 / PR4 efea826 / Native recovery 2' },
   };
 };

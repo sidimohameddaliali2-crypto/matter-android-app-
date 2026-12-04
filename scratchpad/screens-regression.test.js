@@ -152,16 +152,16 @@ test('storage failure displays error and does not claim offline success', async 
   expect(screen.queryByText('Saved offline — will sync when back online')).toBeNull();
   expect(await offlineSyncService.getSyncQueue()).toHaveLength(0);
 });
-test('return bags: manual entry deduplicates and calls return API', async () => {
+test('return bags: QR scanning deduplicates and calls return API', async () => {
   setup(<BagReturnScreen />);
   fireEvent.press(screen.getByText('Scan Bag QR Code'));
-  fireEvent.changeText(screen.getByPlaceholderText('Printed bag ID'), 'BAG_0042');
-  fireEvent.press(screen.getByText('Add Bag ID'));
-  fireEvent.press(screen.getByText('Add Bag ID'));
-  expect(Alert.alert).toHaveBeenCalledWith('Already Scanned', expect.any(String));
+  expect(screen.queryByPlaceholderText('Printed bag ID')).toBeNull();
+  fireEvent(screen.UNSAFE_getByType('CameraView'), 'barcodeScanned', { data: 'BAG_0042' });
+  fireEvent(screen.UNSAFE_getByType('CameraView'), 'barcodeScanned', { data: 'BAG_0042' });
+  expect(Alert.alert).not.toHaveBeenCalled();
   fireEvent.press(screen.getByText('Done Scanning'));
   fireEvent.press(screen.getByText('Done - Return 1 Bag'));
-  await waitFor(() => expect(bagService.returnBag).toHaveBeenCalledWith('BAG-0042', '', null, { eventId: expect.any(String), acquisition: { method: 'manual' } }));
+  await waitFor(() => expect(bagService.returnBag).toHaveBeenCalledWith('BAG-0042', '', null, { eventId: expect.any(String), acquisition: { method: 'qr', scannedAt: expect.any(String) } }));
 });
 test('return bags: a QR held in view adds one bag silently and scanning can continue', () => {
   jest.useFakeTimers().setSystemTime(new Date(today));
@@ -186,13 +186,12 @@ test('scanner confirms scan without claiming completion', () => {
   jest.useFakeTimers();
   const n = nav();
   setup(<QRScannerScreen navigation={n} route={{ params: { mode: 'delivery', deliveryId: 'a' } }} />);
-  fireEvent.changeText(screen.getByPlaceholderText('Printed bag ID'), 'BAG-0042');
-  fireEvent.press(screen.getByText('Submit Code'));
+  fireEvent(screen.UNSAFE_getByType('CameraView'), 'barcodeScanned', { data: 'BAG-0042' });
   expect(screen.queryByText('Delivery completed successfully')).toBeNull();
-  expect(screen.getByText('Bag ID entered manually. Submitting delivery proof next.')).toBeTruthy();
+  expect(screen.getByText('Bag scanned. Submitting delivery proof next.')).toBeTruthy();
   expect(deliveryService.completeDelivery).not.toHaveBeenCalled();
   act(() => jest.advanceTimersByTime(1500));
-  expect(n.navigate).toHaveBeenCalledWith(expect.objectContaining({ params: { deliveryId: 'a', scannedBagId: 'BAG_0042', acquisition: { method: 'manual' }, qrSkipped: false } }));
+  expect(n.navigate).toHaveBeenCalledWith(expect.objectContaining({ params: { deliveryId: 'a', scannedBagId: 'BAG_0042', acquisition: { method: 'qr', scannedAt: expect.any(String) }, qrSkipped: false } }));
 });
 test('camera handles denied permission', () => {
   mockPermission = { granted: false, canAskAgain: false };
@@ -234,8 +233,7 @@ test('offline bag return removes saved item and does not offer duplicate retry',
   bagService.returnBag.mockRejectedValue(new Error('offline'));
   setup(<BagReturnScreen />);
   fireEvent.press(screen.getByText('Scan Bag QR Code'));
-  fireEvent.changeText(screen.getByPlaceholderText('Printed bag ID'), 'BAG_0042');
-  fireEvent.press(screen.getByText('Add Bag ID'));
+  fireEvent(screen.UNSAFE_getByType('CameraView'), 'barcodeScanned', { data: 'BAG_0042' });
   fireEvent.press(screen.getByText('Done Scanning'));
   fireEvent.press(screen.getByText('Done - Return 1 Bag'));
   await waitFor(() => expect(Alert.alert).toHaveBeenCalledWith('Saved offline', expect.any(String)));
@@ -276,8 +274,7 @@ test('scanner releases camera and cancels pending navigation on blur', () => {
   const store = configureStore({ reducer: { deliveries: deliveriesReducer } });
   const component = () => <Provider store={store}><QRScannerScreen navigation={n} route={{ params: { mode: 'delivery', deliveryId: 'a' } }} /></Provider>;
   const view = render(component());
-  fireEvent.changeText(view.getByPlaceholderText('Printed bag ID'), 'BAG-0042');
-  fireEvent.press(view.getByText('Submit Code'));
+  fireEvent(view.UNSAFE_getByType('CameraView'), 'barcodeScanned', { data: 'BAG-0042' });
   mockFocused = false;
   view.rerender(component());
   expect(view.UNSAFE_queryByType('CameraView')).toBeNull();
@@ -589,10 +586,8 @@ test('camera callback captures a timed acquisition, and ignores a second callbac
 test('placeholder is never submitted; driver can finish with a photo when QR is unavailable', () => {
   const n = nav();
   setup(<QRScannerScreen navigation={n} route={{ params: { mode: 'delivery', deliveryId: 'a' } }} />);
-  const input = screen.getByPlaceholderText('Printed bag ID');
-  expect(input.props.value).toBe('');
-  fireEvent.changeText(input, 'BAG-0');
-  fireEvent.press(screen.getByText('Submit Code'));
+  expect(screen.queryByPlaceholderText('Printed bag ID')).toBeNull();
+  fireEvent(screen.UNSAFE_getByType('CameraView'), 'barcodeScanned', { data: 'BAG-0' });
   expect(n.navigate).not.toHaveBeenCalled();
   expect(Alert.alert).toHaveBeenCalledWith('Invalid QR Code', expect.any(String), expect.any(Array));
   act(() => Alert.alert.mock.calls.at(-1)[2][0].onPress());
@@ -677,8 +672,7 @@ test('standalone review receipt is reported once and removed from return list', 
   bagService.returnBag.mockRejectedValue({ response: { status: 409, data: { bagExceptions: [{ subjectKey: 'return:label' }] } } });
   setup(<BagReturnScreen />);
   fireEvent.press(screen.getByText('Scan Bag QR Code'));
-  fireEvent.changeText(screen.getByPlaceholderText('Printed bag ID'), 'BAG_1234');
-  fireEvent.press(screen.getByText('Add Bag ID'));
+  fireEvent(screen.UNSAFE_getByType('CameraView'), 'barcodeScanned', { data: 'BAG_1234' });
   fireEvent.press(screen.getByText('Done Scanning'));
   fireEvent.press(screen.getByText('Done - Return 1 Bag'));
   await waitFor(() => expect(Alert.alert).toHaveBeenCalledWith('Bag collection', '1 submitted for review. Custody unchanged.'));

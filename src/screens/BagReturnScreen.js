@@ -1,6 +1,6 @@
 ﻿// screens/BagReturnScreen.js
 import React, { useEffect, useRef, useState } from 'react';
-import { View, Text, TouchableOpacity, FlatList, Alert, Modal, ActivityIndicator, TextInput } from 'react-native';
+import { View, Text, TouchableOpacity, FlatList, Alert, Modal, ActivityIndicator } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -18,7 +18,6 @@ const BagReturnScreen = () => {
   const [permission, requestPermission] = useCameraPermissions();
   const lastCameraRead = useRef(0);
   const submitting = useRef(false);
-  const [manualCode, setManualCode] = useState('');
   const [isFlashOn, setIsFlashOn] = useState(false);
 
   useEffect(() => {
@@ -61,15 +60,6 @@ const BagReturnScreen = () => {
     lastCameraRead.current = now;
     handleScanBag(data, 'qr');
 
-  };
-
-  const handleManualSubmit = () => {
-    if (!manualCode.trim()) {
-      Alert.alert('Bag ID Required', 'Enter the ID printed on the bag.');
-      return;
-    }
-
-    handleScanBag(manualCode, 'manual');
   };
 
   const removeBag = (bagId) => {
@@ -255,25 +245,6 @@ const BagReturnScreen = () => {
                 </View>
 
                 <View className="bg-black/55 rounded-2xl p-4">
-                  <Text className="text-white text-sm font-semibold mb-2">Enter Bag ID Manually</Text>
-                  <TextInput
-                    value={manualCode}
-                    onChangeText={setManualCode}
-                    autoCapitalize="characters"
-                    autoCorrect={false}
-                    placeholder="Printed bag ID"
-                    placeholderTextColor="#9CA3AF"
-                    className="bg-matterCard rounded-full px-4 py-3 text-base text-matterText"
-                    editable={!isProcessing}
-                  />
-                  <TouchableOpacity
-                    className="mt-3 rounded-full px-4 py-3 items-center bg-matterBlue"
-                    onPress={handleManualSubmit}
-                    disabled={isProcessing}
-                  >
-                    <Text className="text-matterBgAlt font-bold">Add Bag ID</Text>
-                  </TouchableOpacity>
-
                   <TouchableOpacity
                     className="mt-3 rounded-full px-4 py-3 items-center bg-matterLime"
                     onPress={() => setShowScanner(false)}

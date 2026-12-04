@@ -8,6 +8,7 @@ import { pushTokenService } from '../services/pushTokenService';
 import logger from '../utils/logger';
 import { ReactReduxContext } from 'react-redux';
 import { offlineSyncService } from '../services/offlineSyncService';
+import { trackingService } from '../services/trackingService';
 
 // Registers this device's Expo push token with the server. Fire-and-forget
 // by design — a failure here (permission denied, simulator, network) must
@@ -61,12 +62,18 @@ export const AuthProvider = ({ children }) => {
         if (version !== sessionVersion.current) return;
         const userData = response.data || response;
         if (!userData.user) throw new Error('Session response is missing the user');
+        await trackingService.configureAccount(userData.user.id || userData.user._id, token);
+        if (version !== sessionVersion.current) return;
         await offlineSyncService.configureAccount(userData.user.id || userData.user._id);
+        if (version !== sessionVersion.current) return;
         await AsyncStorage.setItem('authSession', JSON.stringify({ token, ...userData }));
+        if (version !== sessionVersion.current) return;
         logger.log('✅ Auth check - userData:', JSON.stringify(userData, null, 2));
         setUser(userData.user);
         setDriverProfile(userData.driverProfile);
         registerPushNotifications(token);
+      } else {
+        await trackingService.configureAccount(null);
       }
     } catch (error) {
       if (version !== sessionVersion.current) return;
@@ -74,6 +81,8 @@ export const AuthProvider = ({ children }) => {
       // or after a token expires, not an unexpected failure worth an error log.
       if (error.response?.status === 401) {
         logger.log('No valid session found, showing login.');
+        await trackingService.configureAccount(null);
+        if (version !== sessionVersion.current) return;
         await AsyncStorage.multiRemove(['token', 'authSession']);
         await offlineSyncService.configureAccount(null);
         resetSession();
@@ -84,9 +93,14 @@ export const AuthProvider = ({ children }) => {
         // Only a server authentication rejection invalidates a session.
         // A matching saved snapshot lets a driver keep working offline.
         if (cached?.user) {
+          await trackingService.configureAccount(cached.user.id || cached.user._id, token);
+          if (version !== sessionVersion.current) return;
           await offlineSyncService.configureAccount(cached.user.id || cached.user._id);
+          if (version !== sessionVersion.current) return;
           setUser(cached.user);
           setDriverProfile(cached.driverProfile);
+        } else {
+          await trackingService.configureAccount(null);
         }
       }
     } finally {
@@ -95,15 +109,16 @@ export const AuthProvider = ({ children }) => {
   };
 
   const login = async (email, password) => {
+    const version = ++sessionVersion.current;
     try {
       logger.log('🔑 AuthContext: Starting login process...');
       const response = await authService.login(email, password);
-      logger.log('📦 AuthContext: Got response:', response);
+      // Session tokens must never be written to logs.
 
       // The API returns data nested in response.data
       const { token, user, driverProfile } = response.data || response;
       if (!token || !user || !(user.id || user._id)) throw new Error('Login response is incomplete');
-      sessionVersion.current += 1;
+      if (version !== sessionVersion.current) throw new Error('Sign-in was superseded by another account action.');
 
       logger.log('🔍 Extracted token:', !!token);
       logger.log('🔍 User data:', JSON.stringify(user, null, 2));
@@ -113,7 +128,10 @@ export const AuthProvider = ({ children }) => {
 
       await AsyncStorage.setItem('token', token);
       await AsyncStorage.setItem('authSession', JSON.stringify({ token, user, driverProfile }));
+      await trackingService.configureAccount(user.id || user._id, token);
+      if (version !== sessionVersion.current) return;
       await offlineSyncService.configureAccount(user.id || user._id);
+      if (version !== sessionVersion.current) return;
       resetSession();
       setUser(user);
       setDriverProfile(driverProfile);
@@ -132,8 +150,12 @@ export const AuthProvider = ({ children }) => {
     const sessionToken = await AsyncStorage.getItem('token');
     const pushToken = await AsyncStorage.getItem('pushToken');
     if (version !== sessionVersion.current) return;
+    await trackingService.configureAccount(null);
+    if (version !== sessionVersion.current) return;
     await offlineSyncService.configureAccount(null);
+    if (version !== sessionVersion.current) return;
     await AsyncStorage.multiRemove(['token', 'authSession', 'pushToken']);
+    if (version !== sessionVersion.current) return;
     resetSession();
     setUser(null);
     setDriverProfile(null);

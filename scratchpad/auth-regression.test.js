@@ -4,6 +4,7 @@ import { Provider } from 'react-redux';
 import { render, screen, waitFor, act } from '@testing-library/react-native';
 import { configureStore } from '@reduxjs/toolkit';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { trackingService } from '../src/services/trackingService';
 import { AuthProvider, useAuth } from '../src/contexts/AuthContext';
 import { authService } from '../src/services/authService';
 import { notificationService } from '../src/services/notificationService';
@@ -15,6 +16,7 @@ import usePushNotificationDeepLink from '../src/hooks/usePushNotificationDeepLin
 import * as Notifications from 'expo-notifications';
 import { navigate } from '../src/navigation/navigationRef';
 
+jest.mock('../src/services/trackingService', () => ({ trackingService: { configureAccount: jest.fn().mockResolvedValue() } }));
 jest.mock('../src/services/api', () => ({ __esModule: true, default: {}, registerUnauthorizedHandler: jest.fn() }));
 jest.mock('../src/services/authService', () => ({ authService: { getMe: jest.fn(), login: jest.fn(), logout: jest.fn() } }));
 jest.mock('../src/services/notificationService', () => ({ notificationService: { getExpoPushTokenAsync: jest.fn().mockResolvedValue(null), addNotificationResponseListener: jest.fn().mockReturnValue({ remove: jest.fn() }) } }));
@@ -41,6 +43,7 @@ test('fresh install shows logged out', async () => {
   render(<AuthProvider><Probe /></AuthProvider>);
   await waitFor(() => expect(screen.getByText('logged out')).toBeTruthy());
   expect(authService.getMe).not.toHaveBeenCalled();
+  expect(trackingService.configureAccount).toHaveBeenCalledWith(null);
 });
 test('direct me envelope restores stored session', async () => {
   await AsyncStorage.setItem('token', 'test-token');
@@ -69,6 +72,7 @@ test('login accepts wrapped envelope and stores token', async () => {
   await act(async () => context.login('test', 'test'));
   expect(screen.getByText('logged in')).toBeTruthy();
   expect(await AsyncStorage.getItem('token')).toBe('new-token');
+  expect(trackingService.configureAccount).toHaveBeenLastCalledWith('a', 'new-token');
 });
 test('logout clears customer deliveries and inbox while isolating saved work', async () => {
   const store = configureStore({ reducer: { deliveries: deliveriesReducer, notifications: notificationsReducer } });
@@ -83,6 +87,7 @@ test('logout clears customer deliveries and inbox while isolating saved work', a
   await act(async () => context.logout());
   expect(screen.getByText('logged out')).toBeTruthy();
   expect(await AsyncStorage.getItem('token')).toBeNull();
+  expect(trackingService.configureAccount).toHaveBeenLastCalledWith(null);
   expect(await offlineSyncService.getSyncQueue()).toHaveLength(0);
   expect(store.getState().deliveries.deliveries).toHaveLength(0);
   expect(store.getState().notifications.items).toHaveLength(0);
@@ -123,6 +128,7 @@ test('cached session restores offline access for its original account', async ()
   render(<AuthProvider><Probe /></AuthProvider>);
   await waitFor(() => expect(screen.getByText('logged in')).toBeTruthy());
   expect(context.user.id).toBe('driver-a');
+  expect(trackingService.configureAccount).toHaveBeenLastCalledWith('driver-a', 'test-token');
   expect(await AsyncStorage.getItem('token')).toBe('test-token');
 });
 test('cached session with a different token is not restored', async () => {
@@ -132,4 +138,5 @@ test('cached session with a different token is not restored', async () => {
   render(<AuthProvider><Probe /></AuthProvider>);
   await waitFor(() => expect(screen.getByText('logged out')).toBeTruthy());
   expect(await AsyncStorage.getItem('token')).toBe('new-token');
+  expect(trackingService.configureAccount).toHaveBeenLastCalledWith(null);
 });

@@ -3,10 +3,14 @@ import React from 'react';
 import { View, Text, TouchableOpacity, ScrollView, Alert } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '../contexts/AuthContext';
+import { useSelector } from 'react-redux';
+import ShiftTrackingControls from '../components/ShiftTrackingControls';
+import { formatDeliveryRefresh } from '../utils/syncTime';
 
 const ProfileScreen = () => {
   const insets = useSafeAreaInsets();
   const { user, driverProfile, logout } = useAuth();
+  const savedAt = useSelector(state => state.deliveries.savedAt);
 
   const displayName = (() => {
     const candidates = [
@@ -26,7 +30,7 @@ const ProfileScreen = () => {
   const zone = driverProfile?.zone || driverProfile?.profile?.zone || driverProfile?.area || 'N/A';
   const vehicle = driverProfile?.vehicle || driverProfile?.profile?.vehicle || driverProfile?.vehicleNumber || 'N/A';
   const shift = driverProfile?.shift || driverProfile?.profile?.shift || 'N/A';
-  const lastSync = driverProfile?.lastSync || 'Just now';
+  const lastSync = formatDeliveryRefresh(savedAt);
 
   const handleLogout = () => {
     Alert.alert(
@@ -74,8 +78,10 @@ const ProfileScreen = () => {
           <InfoRow label="Zone" value={zone} />
           <InfoRow label="Vehicle" value={vehicle} />
           <InfoRow label="Shift" value={shift} />
-          <InfoRow label="Last sync" value={lastSync} isLast />
+          <InfoRow label="Delivery data updated" value={lastSync} isLast />
         </View>
+
+        <ShiftTrackingControls />
 
         <TouchableOpacity
           className="rounded-full flex-row items-center justify-center mt-6 py-4 border-[1.5px] border-matterDanger"

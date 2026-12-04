@@ -1,6 +1,6 @@
 ﻿// screens/QRScannerScreen.js
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, TouchableOpacity, Alert, Modal, TextInput, ActivityIndicator } from 'react-native';
+import { View, Text, TouchableOpacity, Alert, Modal, ActivityIndicator } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { Ionicons } from '@expo/vector-icons';
 import { useIsFocused } from '@react-navigation/native';
@@ -17,7 +17,6 @@ const QRScannerScreen = ({ navigation, route }) => {
     active.current = isFocused;
     locked.current = false;
     setScanned(false);
-    setManualCode('');
     setShowSuccess(false);
     setReturning(false);
     return () => { active.current = false; clearTimeout(successTimer.current); };
@@ -26,7 +25,6 @@ const QRScannerScreen = ({ navigation, route }) => {
   const [permission, requestPermission] = useCameraPermissions();
   const [scanned, setScanned] = useState(false);
   const [showSuccess, setShowSuccess] = useState(false);
-  const [manualCode, setManualCode] = useState('');
   const [returning, setReturning] = useState(false);
   const [feedback, setFeedback] = useState('');
   const locked = useRef(false);
@@ -90,7 +88,7 @@ const QRScannerScreen = ({ navigation, route }) => {
   };
 
   const handleDeliveryScan = (bagId, acquisition) => {
-    setFeedback(acquisition.method === 'qr' ? 'Bag scanned. Submitting delivery proof next.' : 'Bag ID entered manually. Submitting delivery proof next.');
+    setFeedback('Bag scanned. Submitting delivery proof next.');
     setShowSuccess(true);
     
     successTimer.current = setTimeout(() => {
@@ -141,15 +139,6 @@ const QRScannerScreen = ({ navigation, route }) => {
     Alert.alert('Invalid QR Code', 'Please scan a valid bag QR code', [
       { text: 'Try Again', onPress: () => { locked.current = false; setScanned(false); } }
     ]);
-  };
-
-  const handleManualSubmit = () => {
-    if (!manualCode.trim()) {
-      Alert.alert('QR Code Required', 'Please enter the bag QR code.');
-      return;
-    }
-
-    processBagCode(manualCode, 'manual');
   };
 
   const getTitle = () => mode === 'return' ? 'Scan Bag for Return' : 'Scan Bag QR Code';
@@ -213,28 +202,6 @@ const QRScannerScreen = ({ navigation, route }) => {
           <View className="p-5 items-center pb-10">
             <Text className="text-white text-base text-center mb-3 font-medium">{getInstruction()}</Text>
 
-            <View className="w-full bg-black/55 rounded-2xl p-4 mb-4">
-              <Text className="text-white text-sm font-semibold mb-2">Enter QR Code Manually</Text>
-              <TextInput
-                value={manualCode}
-                onChangeText={setManualCode}
-                autoCapitalize="characters"
-                autoCorrect={false}
-                editable={!showSuccess}
-                placeholder="Printed bag ID"
-                placeholderTextColor="#9CA3AF"
-                className="bg-white rounded-xl px-4 py-3 text-base text-neutral-900"
-              />
-              <TouchableOpacity
-                className="mt-3 rounded-xl px-4 py-3 items-center"
-                style={{ backgroundColor: showSuccess ? '#6B7280' : '#0A84FF' }}
-                onPress={handleManualSubmit}
-                disabled={scanned}
-              >
-                <Text className="text-white font-semibold">Submit Code</Text>
-              </TouchableOpacity>
-            </View>
-            
             {skipButton}
             {!scanned && (
               <View className="flex-row items-center bg-white/10 px-3 py-1.5 rounded-2xl gap-1.5">
