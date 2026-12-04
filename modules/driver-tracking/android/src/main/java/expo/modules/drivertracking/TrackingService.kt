@@ -8,6 +8,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
@@ -32,6 +34,22 @@ class TrackingService : Service(), LocationListener {
   private var shift: String? = null
   private var subscribed = false
   private var lastAcceptedNanos = 0L
+  // Registered only for this live, driver-started service. These broadcasts
+  // never create a service or resume an interrupted/stopped shift.
+  private val providerChanges = object : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {
+      handler.post {
+        synchronized(controlLock) {
+          if (!ownsActiveShift()) return@post
+          val enabled = locations.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+            locations.isProviderEnabled(LocationManager.NETWORK_PROVIDER) ||
+            (Build.VERSION.SDK_INT >= 31 && locations.hasProvider(LocationManager.FUSED_PROVIDER) && locations.isProviderEnabled(LocationManager.FUSED_PROVIDER))
+          if (!enabled) providerDisabled("location")
+          else if (!subscribed && store.failure == "provider_disabled") subscribe()
+        }
+      }
+    }
+  }
   private val heartbeat = object : Runnable {
     override fun run() {
       synchronized(controlLock) {
@@ -49,6 +67,9 @@ class TrackingService : Service(), LocationListener {
     worker = HandlerThread("matter-shift-capture").also { it.start() }
     handler = Handler(worker.looper)
     synchronized(controlLock) { instance = this }
+    val filter = IntentFilter(LocationManager.PROVIDERS_CHANGED_ACTION).apply { addAction(LocationManager.MODE_CHANGED_ACTION) }
+    if (Build.VERSION.SDK_INT >= 33) registerReceiver(providerChanges, filter, Context.RECEIVER_NOT_EXPORTED)
+    else registerReceiver(providerChanges, filter)
   }
   override fun onBind(intent: Intent?): IBinder? = null
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -57,7 +78,7 @@ class TrackingService : Service(), LocationListener {
       val nextOwner = intent?.getStringExtra("account")
       val nextShift = intent?.getStringExtra("shift")
       if (!store.desired || nextOwner == null || nextOwner != store.account || nextShift != store.shift) { stopSelf(startId); return START_NOT_STICKY }
-      if (store.running && owner == nextOwner && shift == nextShift) return START_NOT_STICKY
+      if (TrackingPolicy.subscriptionHealthy(store.running, subscribed, store.failure) && owner == nextOwner && shift == nextShift) return START_NOT_STICKY
       owner = nextOwner; shift = nextShift
       try {
         val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
@@ -81,7 +102,8 @@ class TrackingService : Service(), LocationListener {
   }
   private fun subscribe() {
     synchronized(controlLock) {
-      if (!store.desired || store.account != owner || store.shift != shift || instance !== this) return
+      if (!ownsActiveShift()) return
+      if (TrackingPolicy.subscriptionHealthy(store.running, subscribed, store.failure)) return
       try {
         val fine = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         // Platform fused works where supplied by the device, without assuming Google Play services.
@@ -120,7 +142,6 @@ class TrackingService : Service(), LocationListener {
         store.saveLocation(location, owner ?: return, shift ?: return)
         // Late native fixes remain historical evidence; latest selection uses source monotonic time.
         lastAcceptedNanos = maxOf(lastAcceptedNanos, location.elapsedRealtimeNanos)
-        if (store.failure == "provider_disabled") store.failure = null
       } catch (_: Exception) {
         store.failure = "location_not_saved_storage_pressure"
         try { store.append("tracking.gap", JSONObject().put("reason", "storage_pressure").put("at", TrackingStore.now()), null) } catch (_: Exception) { /* Status remains visibly failed even when the disk is full. */ }
@@ -131,11 +152,21 @@ class TrackingService : Service(), LocationListener {
   }
   override fun onProviderDisabled(provider: String) {
     synchronized(controlLock) {
-      store.failure = "provider_disabled"
-      try { store.append("tracking.health", JSONObject().put("state", "provider_disabled").put("provider", provider), null) } catch (_: Exception) { }
+      if (ownsActiveShift()) providerDisabled(provider)
     }
   }
-  override fun onProviderEnabled(provider: String) { if (!subscribed) handler.post { subscribe() } }
+  private fun ownsActiveShift(): Boolean = instance === this && store.desired && store.account == owner && store.shift == shift
+  private fun providerDisabled(provider: String) {
+    if (store.failure == "provider_disabled" && !subscribed) return
+    subscribed = false
+    store.failure = "provider_disabled"
+    try { store.append("tracking.health", JSONObject().put("state", "provider_disabled").put("provider", provider), null) } catch (_: Exception) { }
+  }
+  override fun onProviderEnabled(provider: String) {
+    handler.post { synchronized(controlLock) {
+      if (ownsActiveShift() && !subscribed && store.failure == "provider_disabled") subscribe()
+    } }
+  }
   @Deprecated("Platform callback retained for API 24 compatibility")
   override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
   private fun detach() {
@@ -144,6 +175,7 @@ class TrackingService : Service(), LocationListener {
     subscribed = false; store.running = false; store.starting = false
   }
   override fun onDestroy() {
+    unregisterReceiver(providerChanges)
     synchronized(controlLock) {
       detach()
       if (instance === this) instance = null

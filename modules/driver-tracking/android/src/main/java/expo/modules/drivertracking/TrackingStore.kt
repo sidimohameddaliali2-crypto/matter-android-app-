@@ -157,6 +157,7 @@ class TrackingStore private constructor(private val context: Context) : SQLiteOp
     val reason = when {
       !desired -> "stopped"
       !running -> "tracking_interrupted"
+      failure != null -> failure
       fix == null -> "no_fix"
       else -> TrackingPolicy.evidenceIssue(age, fix.optDouble("accuracy", Double.NaN).toFloat())
     }

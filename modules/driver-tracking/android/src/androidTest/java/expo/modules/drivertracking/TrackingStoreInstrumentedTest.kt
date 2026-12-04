@@ -58,6 +58,19 @@ class TrackingStoreInstrumentedTest {
     assertNotNull("Operation must fail instead of returning a saved receipt", failure)
   }
 
+  @Test fun providerLossCannotReuseEvenAFreshFixAsCaptureEvidence() {
+    val shift = beginSyntheticShift()
+    store.saveLocation(fix(), "synthetic-account-a", shift)
+    assertEquals(true, store.captureContext()["available"])
+    store.failure = "provider_disabled"
+    assertEquals(false, store.captureContext()["available"])
+    assertEquals("provider_disabled", store.captureContext()["reason"])
+    assertNull(store.captureContext()["location"])
+    assertEquals("failed", store.status()["state"])
+    store.failure = null
+    assertEquals(true, store.captureContext()["available"])
+  }
+
   @Test fun committedIntentSurvivesDiskCloseAndReopenUnchanged() {
     store.begin()
     val result = store.recordAction(action("stable-intent"))

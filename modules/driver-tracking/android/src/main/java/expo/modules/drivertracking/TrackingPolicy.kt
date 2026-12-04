@@ -11,6 +11,9 @@ object TrackingPolicy {
   const val MAX_READ_ROWS = 128
   const val DATABASE_BYTES = 32_000_000L
   const val HISTORY_BYTES = 24_000_000L
+  // A live foreground service is not proof that its location listener works.
+  fun subscriptionHealthy(running: Boolean, subscribed: Boolean, failure: String?): Boolean =
+    running && subscribed && failure == null
   fun uploadState(recorded: String, pending: Long, blocked: Int): String = when {
     blocked > 0 -> "attention_required"
     pending > 0 && recorded == "acknowledged" -> "queued"

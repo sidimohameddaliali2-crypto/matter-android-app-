@@ -174,13 +174,16 @@ test('return bags: QR scanning deduplicates and calls return API', async () => {
   fireEvent.press(screen.getByText('Scan Bag QR Code'));
   expect(screen.queryByPlaceholderText('Printed bag ID')).toBeNull();
   fireEvent(screen.UNSAFE_getByType('CameraView'), 'barcodeScanned', { data: 'BAG_0042' });
+  expect(screen.getByText('Added BAG-0042')).toBeTruthy();
+  expect(screen.getByText('Bags scanned: 1')).toBeTruthy();
+  expect(bagService.returnBag).not.toHaveBeenCalled();
   fireEvent(screen.UNSAFE_getByType('CameraView'), 'barcodeScanned', { data: 'BAG_0042' });
   expect(Alert.alert).not.toHaveBeenCalled();
   fireEvent.press(screen.getByText('Done Scanning'));
   fireEvent.press(screen.getByText('Done - Return 1 Bag'));
   await waitFor(() => expect(bagService.returnBag).toHaveBeenCalledWith('BAG-0042', '', null, { eventId: expect.any(String), acquisition: { method: 'qr', scannedAt: expect.any(String) } }));
 });
-test('return bags: a QR held in view adds one bag silently and scanning can continue', () => {
+test('return bags: a QR held in view shows duplicate feedback without adding another bag', () => {
   jest.useFakeTimers().setSystemTime(new Date(today));
   setup(<BagReturnScreen />);
   fireEvent.press(screen.getByText('Scan Bag QR Code'));
@@ -191,13 +194,45 @@ test('return bags: a QR held in view adds one bag silently and scanning can cont
     act(() => jest.advanceTimersByTime(1000));
     scan(read);
   }
+  expect(screen.getByText('Already scanned BAG-0042')).toBeTruthy();
+  expect(screen.getByText('Bags scanned: 1')).toBeTruthy();
   expect(Alert.alert).not.toHaveBeenCalled();
   act(() => jest.advanceTimersByTime(1000));
   scan('BAG_0043');
+  expect(screen.getByText('Added BAG-0043')).toBeTruthy();
+  expect(screen.getByText('Bags scanned: 2')).toBeTruthy();
   fireEvent.press(screen.getByText('Done Scanning'));
   expect(screen.getByText('Bags to collect (2)')).toBeTruthy();
   expect(screen.getAllByText('BAG-0042')).toHaveLength(1);
   expect(screen.getAllByText('BAG-0043')).toHaveLength(1);
+});
+
+test('return scanner reopening retains the count and clearing allows a fresh scan', () => {
+  jest.useFakeTimers().setSystemTime(new Date(today));
+  setup(<BagReturnScreen />);
+  fireEvent.press(screen.getByText('Scan Bag QR Code'));
+  fireEvent(screen.UNSAFE_getByType('CameraView'), 'barcodeScanned', { data: 'BAG_0042' });
+  fireEvent.press(screen.getByText('Done Scanning'));
+  fireEvent.press(screen.getByText('Scan Bag QR Code'));
+  expect(screen.getByText('Bags scanned: 1')).toBeTruthy();
+  expect(screen.queryByText('Added BAG-0042')).toBeNull();
+  fireEvent.press(screen.getByText('Done Scanning'));
+  fireEvent.press(screen.getByText('Clear All'));
+  fireEvent.press(screen.getByText('Scan Bag QR Code'));
+  act(() => jest.advanceTimersByTime(1000));
+  fireEvent(screen.UNSAFE_getByType('CameraView'), 'barcodeScanned', { data: 'BAG_0042' });
+  expect(screen.getByText('Added BAG-0042')).toBeTruthy();
+  expect(screen.getByText('Bags scanned: 1')).toBeTruthy();
+});
+
+test('return scanner never labels an invalid QR as captured', () => {
+  setup(<BagReturnScreen />);
+  fireEvent.press(screen.getByText('Scan Bag QR Code'));
+  fireEvent(screen.UNSAFE_getByType('CameraView'), 'barcodeScanned', { data: 'not-a-bag' });
+  expect(Alert.alert).toHaveBeenCalledWith('Invalid Scan', 'Could not read a valid bag ID from scan.');
+  expect(screen.getByText('Bags scanned: 0')).toBeTruthy();
+  expect(screen.queryByText(/Added /)).toBeNull();
+  expect(bagService.returnBag).not.toHaveBeenCalled();
 });
 test('scanner confirms scan without claiming completion', () => {
   jest.useFakeTimers();

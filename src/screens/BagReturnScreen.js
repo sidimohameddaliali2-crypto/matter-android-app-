@@ -13,6 +13,8 @@ const BagReturnScreen = () => {
   const dispatch = useDispatch();
   const insets = useSafeAreaInsets();
   const [scannedBags, setScannedBags] = useState([]);
+  const scannedIds = useRef(new Set());
+  const [scanFeedback, setScanFeedback] = useState('');
   const [showScanner, setShowScanner] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
@@ -36,10 +38,8 @@ const BagReturnScreen = () => {
 
     const bagId = toBagResourceId(raw);
 
-    if (scannedBags.some((bag) => bag.id === bagId)) {
-      if (method === 'manual') {
-        Alert.alert('Already Scanned', `Bag ${bagId} is already in the list.`);
-      }
+    if (scannedIds.current.has(bagId)) {
+      setScanFeedback(`Already scanned ${bagId}`);
       return;
     }
 
@@ -48,7 +48,10 @@ const BagReturnScreen = () => {
       ...returnEvidence(bagAcquisition(method)),
     };
 
-    setScannedBags(prev => prev.some(bag => bag.id === bagId) ? prev : [...prev, newBag]);
+    // Camera callbacks can arrive before React renders the first read.
+    scannedIds.current.add(bagId);
+    setScannedBags(prev => [...prev, newBag]);
+    setScanFeedback(`Added ${bagId}`);
   };
 
   const handleBarcodeScanned = ({ data }) => {
@@ -63,10 +66,12 @@ const BagReturnScreen = () => {
   };
 
   const removeBag = (bagId) => {
+    scannedIds.current.delete(bagId);
     setScannedBags((prev) => prev.filter((bag) => bag.id !== bagId));
   };
 
   const clearAll = () => {
+    scannedIds.current.clear();
     setScannedBags([]);
   };
 
@@ -108,6 +113,7 @@ const BagReturnScreen = () => {
     submitting.current = false;
     setIsProcessing(false);
 
+    successfulIds.forEach(id => scannedIds.current.delete(id));
     setScannedBags(prev => prev.filter(bag => failedIds.includes(bag.id)));
     const collected = successfulIds.length - queuedCount - reviewCount;
     const message = [
@@ -129,7 +135,7 @@ const BagReturnScreen = () => {
       <View className="p-5">
         <TouchableOpacity
           className="items-center p-6 border-[1.5px] border-matterBlue border-dashed rounded-3xl bg-matterCard"
-          onPress={() => setShowScanner(true)}
+          onPress={() => { setScanFeedback(''); setShowScanner(true); }}
           disabled={isProcessing}
         >
           <Ionicons name="qr-code-outline" size={40} color={colors.blue} />
@@ -194,7 +200,7 @@ const BagReturnScreen = () => {
         </TouchableOpacity>
       </View>
 
-      <Modal visible={showScanner} animationType="slide">
+      <Modal visible={showScanner} animationType="slide" onRequestClose={() => setShowScanner(false)}>
         <View className="flex-1 bg-black">
           <View className="absolute top-0 left-0 right-0 flex-row justify-between items-center p-5 bg-white z-10">
             <TouchableOpacity onPress={() => setShowScanner(false)}>
@@ -245,6 +251,14 @@ const BagReturnScreen = () => {
                 </View>
 
                 <View className="bg-black/55 rounded-2xl p-4">
+                  <Text accessibilityLiveRegion="polite" className="text-white font-bold text-center text-lg">
+                    Bags scanned: {scannedBags.length}
+                  </Text>
+                  {!!scanFeedback && <View accessibilityLiveRegion="polite" className="mt-2 flex-row items-center justify-center">
+                    <Ionicons name="checkmark-circle" size={24} color={colors.lime} />
+                    <Text style={{ color: colors.lime }} className="font-bold text-center ml-2 flex-shrink">{scanFeedback}</Text>
+                  </View>}
+                  <Text className="text-white/80 text-center mt-2">Submit collection after scanning.</Text>
                   <TouchableOpacity
                     className="mt-3 rounded-full px-4 py-3 items-center bg-matterLime"
                     onPress={() => setShowScanner(false)}

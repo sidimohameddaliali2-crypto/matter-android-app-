@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TrackingPolicyTest {
+  @Test fun failedLiveServiceCannotSkipSubscriptionRecovery() {
+    assertFalse(TrackingPolicy.subscriptionHealthy(true, true, "provider_disabled"))
+    assertFalse(TrackingPolicy.subscriptionHealthy(true, false, null))
+    assertFalse(TrackingPolicy.subscriptionHealthy(false, true, null))
+    assertFalse(TrackingPolicy.subscriptionHealthy(true, true, "permission_denied"))
+    assertTrue(TrackingPolicy.subscriptionHealthy(true, true, null))
+  }
   @Test fun pendingEvidenceCannotReuseAnEarlierAcknowledgedLabel() {
     assertEquals("queued", TrackingPolicy.uploadState("acknowledged", 3, 0))
     assertEquals("acknowledged", TrackingPolicy.uploadState("acknowledged", 0, 0))
