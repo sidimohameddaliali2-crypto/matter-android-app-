@@ -175,7 +175,8 @@ async function uploadUnlocked(deps?: PhotoUploadDeps): Promise<PhotoUploadOutcom
   await repo.updatePhoto(next.clientId, { status: 'syncing' });
   const session = await readDriverSession();
   if (session?.ownerKey !== owner.ownerKey) return 'empty';
-  const upload = deps?.upload ?? ((uri, clientId, token) => deliveryService.uploadPhoto({ uri, clientId }, token));
+  const upload = deps?.upload ?? ((uri, clientId, token) =>
+    deliveryService.uploadPhoto({ uri, clientId, orderId: next.deliveryId }, token));
   const deleteFile = deps?.deleteFile ?? (uri => FileSystem.deleteAsync(uri, { idempotent: true }));
   let url: string;
   try {
