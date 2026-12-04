@@ -172,6 +172,35 @@ class NativeHarnessGuards(unittest.TestCase):
             self.assertEqual(len(names), 16)
             self.assertEqual(names[-2:], ['manual_acknowledgement_survives_restart', 'paired_multi_bag'])
 
+    def test_paired_camera_declines_only_the_verified_location_dialog_then_accepts_the_real_photo(self):
+        def location_prompt(package='com.google.android.gms', message=None):
+            root = ET.Element('hierarchy')
+            ET.SubElement(root, 'node', {'package': package, 'resource-id': 'com.google.android.gms:id/message',
+                'text': message or 'For a better experience, your device will need to use Location Accuracy '})
+            ET.SubElement(root, 'node', {'package': package, 'resource-id': 'android:id/button2', 'text': 'No thanks',
+                'class': 'android.widget.Button', 'enabled': 'true', 'clickable': 'true', 'bounds': '[10,10][80,40]'})
+            return root
+
+        def camera_button(label):
+            root = ET.Element('hierarchy')
+            ET.SubElement(root, 'node', {'package': native.PACKAGE, 'content-desc': label,
+                'enabled': 'true', 'clickable': 'true', 'bounds': '[80,80][160,140]'})
+            return root
+
+        with tempfile.TemporaryDirectory() as directory:
+            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            # A foreign package and a different Google dialog must receive no taps.
+            frames = [camera_button('Take delivery photo'), location_prompt('another.app'),
+                      location_prompt(message='A different optional service'), location_prompt(), location_prompt(),
+                      camera_button('Use Photo')]
+            with patch.object(journey, 'tree', side_effect=frames), patch.object(journey, 'tap_node') as tap, \
+                 patch.object(journey, 'wait_text') as scanner, patch.object(native.time, 'sleep'):
+                journey.capture_paired_photo()
+            self.assertEqual([(c.args[0].get('package'), native.labels(c.args[0])) for c in tap.call_args_list], [
+                (native.PACKAGE, ['Take delivery photo']), ('com.google.android.gms', ['No thanks']),
+                (native.PACKAGE, ['Use Photo'])])
+            scanner.assert_called_once_with('Enter QR Code Manually', exact=True)
+
     def test_incorrect_paired_pickup_stops_before_permission_change_or_ready_marker(self):
         with tempfile.TemporaryDirectory() as directory:
             journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))

@@ -278,9 +278,9 @@ class Journey:
     def tap(self, text, timeout=60, exact=False):
         self.tap_node(self.wait_text(text, timeout=timeout, exact=exact))
 
-    def scroll_to(self, text):
+    def scroll_to(self, text, *, exact=False):
         for _ in range(8):
-            node = find_node(self.tree(), text)
+            node = find_node(self.tree(), text, exact=exact)
             if node is not None:
                 return node
             self.adb('shell', 'input', 'swipe', '540', '1500', '540', '620', '400')
@@ -862,6 +862,37 @@ class Journey:
         (self.results / 'manual-final-server-state.json').write_text(json.dumps(state, indent=2))
         self.diagnostic('15-manual-final-confirmed')
 
+    def capture_paired_photo(self):
+        declined_location_accuracy = False
+        for control in ('Take delivery photo', 'Use Photo'):
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                root = self.tree()
+                gms = [node for node in root.iter('node') if node.get('package') == 'com.google.android.gms']
+                prompt = any(node.get('resource-id') == 'com.google.android.gms:id/message'
+                             and node.get('text', '').strip() == 'For a better experience, your device will need to use Location Accuracy'
+                             for node in gms)
+                if prompt:
+                    decline = next((node for node in gms if node.get('resource-id') == 'android:id/button2'
+                                    and node.get('class') == 'android.widget.Button' and node.get('text') == 'No thanks'
+                                    and node.get('enabled') == 'true' and node.get('clickable') == 'true' and bounds(node)), None)
+                    require(decline is not None, 'Google Location Accuracy prompt has no identifiable decline button.')
+                    if not declined_location_accuracy:
+                        self.tap_node(decline)
+                        declined_location_accuracy = True
+                        self.report['pairedCameraLocationAccuracy'] = 'Optional enhancement declined on emulator'
+                else:
+                    button = find_node(root, control, exact=True)
+                    if button is not None and button.get('package') == PACKAGE:
+                        self.tap_node(button)
+                        break
+                    if find_node(root, 'Photo not saved', exact=True) is not None:
+                        raise AssertionError('The installed app reported that the camera photo could not be saved.')
+                time.sleep(0.2)
+            else:
+                raise AssertionError(f'Camera proof stopped before the installed app presented {control!r}.')
+        self.wait_text('Enter QR Code Manually', exact=True)
+
     def paired_multi_bag(self):
         pickup = self.info.get('successPickup', {})
         order_id, name, bag_ids = pickup.get('id'), pickup.get('customerName'), pickup.get('bagIds')
@@ -887,26 +918,20 @@ class Journey:
         require((self.results / 'web-multibag-assigned.json').is_file(), 'Paired web client did not assign the multi-bag pickup.')
         self.tap(name)
         self.tap_node(self.scroll_to('Complete Delivery'))
-        try:
-            self.tap('Take delivery photo', timeout=35)
-            self.tap('Use Photo', timeout=35)
-        except AssertionError as error:
-            raise AssertionError('Real APK proof capture requires an enabled emulator back camera, a ready shutter and a saved JPEG.') from error
+        self.capture_paired_photo()
         for index, label in enumerate(bag_ids):
             if index:
                 self.tap_node(self.scroll_to('Scan another label'))
+                self.wait_text('Enter QR Code Manually', exact=True)
             self.enter_text(0, label, 'linked_label', 'Printed bag ID')
             self.finish_text_entry(0, label, 'linked-manual-label')
             self.tap('Submit Code')
             self.wait_text('Stop details')
             self.scroll_to(label.replace('-', '_') + ' · Manual entry')
-        self.tap_node(self.scroll_to('Number picked up'))
-        # The visible caption has similar wording. Target the editable control.
-        inputs = [node for node in self.tree().iter('node') if bounds(node) and node.get('class') == 'android.widget.EditText'
-                  and ('Number picked up' in labels(node) or 'Not recorded' in labels(node))]
-        require(len(inputs) == 1, 'The driver cannot enter the picked-up quantity in the native form.')
-        self.tap_node(inputs[0])
-        self.adb('shell', 'input', 'text', '2')
+        quantity_field = self.scroll_to('Number picked up', exact=True)
+        require(quantity_field.get('class') == 'android.widget.EditText' and quantity_field.get('package') == PACKAGE,
+                'The native picked-up quantity control is missing.')
+        self.enter_text(0, '2', 'linked_reported_quantity', 'Not recorded')
         self.finish_text_entry(0, '2', 'linked-reported-quantity')
         self.diagnostic('16-linked-pickup-draft')
 
