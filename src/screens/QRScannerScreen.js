@@ -111,10 +111,10 @@ const QRScannerScreen = ({ navigation, route }) => {
   const handleReturnScan = async (bagId, acquisition) => {
     setReturning(true);
     try {
-      const result = await dispatch(returnBag({ bagId, notes: '', photoUrl: null, ...returnEvidence(acquisition) })).unwrap();
+      const result = await dispatch(returnBag({ bagId, notes: '', photoUrl: null, background: true, ...returnEvidence(acquisition) })).unwrap();
       if (!active.current) return;
       const message = hasBagExceptions(result) ? 'Bag submitted for review.'
-        : result?.queued ? 'Bag collection saved offline.' : 'Bag collection recorded. Warehouse receipt is still required.';
+        : result?.queued ? 'Bag collection saved on this phone. Waiting for server confirmation.' : 'Bag collection recorded. Warehouse receipt is still required.';
       setFeedback(message);
       setShowSuccess(true);
       successTimer.current = setTimeout(() => {

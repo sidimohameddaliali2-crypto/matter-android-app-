@@ -78,29 +78,29 @@ describe('API services and offline operations', () => {
   test('delivery completes with top-level location and bag ID', async () => {
     api.post.mockResolvedValue({ data: { success: true } });
     await store().dispatch(completeDelivery({ deliveryId: 'a', proof: { verified: true }, bagId: 'BAG_0042', location: { lat: 25, lng: 55 } })).unwrap();
-    expect(api.post).toHaveBeenCalledWith('/deliveries/a/complete', { status: 'delivered', proof: { verified: true }, bagId: 'BAG_0042', location: { lat: 25, lng: 55 } });
+    expect(api.post).toHaveBeenCalledWith('/deliveries/a/complete', expect.objectContaining({ status: 'delivered', operationId: expect.any(String), proof: expect.objectContaining({ verified: false }), bagId: 'BAG_0042', location: { lat: 25, lng: 55 } }));
   });
   test('network failure queues completion and later retry succeeds', async () => {
     api.post.mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ data: {} });
     await store().dispatch(completeDelivery({ deliveryId: 'a', proof: {} }));
-    expect((await sync.getSyncQueue())[0].status).toBe('pending');
+    expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'failed', retryable: true });
     await sync.processSyncQueue();
     expect((await sync.getSyncQueue())[0].status).toBe('synced');
   });
-  test('failed sync items are retried without aborting the batch', async () => {
+  test('one dead connection defers remaining work and the next replay recovers the batch', async () => {
     await sync.addToSyncQueue('a', 'completeDelivery', {});
     await sync.addToSyncQueue('b', 'completeDelivery', {});
     api.post.mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ data: {} });
     await sync.processSyncQueue();
-    expect((await sync.getSyncQueue()).map(i => i.status)).toEqual(['failed', 'synced']);
+    expect((await sync.getSyncQueue()).map(i => i.status)).toEqual(['failed', 'pending']);
     await sync.processSyncQueue();
     expect((await sync.getSyncQueue()).map(i => i.status)).toEqual(['synced', 'synced']);
   });
-  test('HTTP 400 validation failure is not queued', async () => {
+  test('HTTP 400 validation failure retains evidence without automatic retry', async () => {
     api.post.mockRejectedValue(httpError(400));
     const result = await store().dispatch(completeDelivery({ deliveryId: 'a', proof: {} }));
     expect(result.meta.requestStatus).toBe('rejected');
-    expect(await sync.getSyncQueue()).toHaveLength(0);
+    expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'failed', retryable: false, lastErrorStatus: 400 });
   });
   test('offline QR bag return normalizes resource ID on retry', async () => {
     api.patch.mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ data: {} });
@@ -260,7 +260,7 @@ describe('Session isolation and durable recovery', () => {
     s.dispatch(fetchDriverDeliveries.fulfilled({ deliveries: [{ _id: 'a', status: 'assigned', displayStatus: 'pending' }], meta: null }));
     api.post.mockRejectedValue(new Error('offline'));
     AsyncStorage.setItem.mockRejectedValueOnce(new Error('disk full'));
-    await expect(s.dispatch(completeDelivery({ deliveryId: 'a', proof: {} })).unwrap()).rejects.toContain('Could not save offline');
+    await expect(s.dispatch(completeDelivery({ deliveryId: 'a', proof: {} })).unwrap()).rejects.toContain('disk full');
     expect(s.getState().deliveries.deliveries[0].displayStatus).toBe('pending');
   });
   test('late fetch response cannot restore previous account data after reset', async () => {
@@ -328,7 +328,7 @@ describe('Bag custody replay', () => {
       expect(path).toBe('/bags/BAG-0042/return');
       expect(data).toEqual(expect.objectContaining({ bagId: 'BAG-0042', ...evidence }));
     }
-    expect((await sync.getSyncQueue())[0]).toEqual(expect.objectContaining({ status: 'synced', bagUnderReview: true }));
+    expect((await sync.getSyncQueue())[0]).toEqual(expect.objectContaining({ status: 'needs_review', collectionOpen: false, bagUnderReview: true }));
   });
 
   test.each(['completeDelivery', 'completeDeliveryWithPhoto'])('old %s submissions keep the ID but lose unsupported QR claims', async action => {

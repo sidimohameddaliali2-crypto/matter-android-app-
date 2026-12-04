@@ -50,6 +50,8 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.1.0'
       - run: npm ci --legacy-peer-deps --no-audit --no-fund
       - name: Generate the actual Android project
         run: npx --no-install expo prebuild --platform android --no-install

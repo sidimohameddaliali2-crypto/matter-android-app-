@@ -88,7 +88,7 @@ export const deliveryService = {
       payload
     });
     
-    const response = await api.put(`/deliveries/${id}/status`, payload);
+    const response = await api.patch(`/deliveries/${id}/status`, payload);
     return response.data;
   },
 
@@ -110,7 +110,8 @@ export const deliveryService = {
     const privateName = typeof photoAsset.uri === 'string' && /\/delivery-photos\/([a-zA-Z0-9_-]+\.jpg)$/.exec(photoAsset.uri)?.[1];
     const clientId = photoInput?.clientId || (privateName ? `legacy-proof:${privateName}` : null);
     if (clientId) formData.append('clientId', clientId);
-    if (photoInput?.capture?.orderId) formData.append('orderId', photoInput.capture.orderId);
+    const orderId = photoInput?.orderId || photoInput?.capture?.orderId;
+    if (orderId) formData.append('orderId', orderId);
 
     const token = sessionToken === undefined ? await AsyncStorage.getItem('token') : sessionToken;
     const uploadUrl = `${api.defaults.baseURL}/upload/delivery-photo`;

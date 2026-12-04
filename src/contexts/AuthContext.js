@@ -46,6 +46,12 @@ export const AuthProvider = ({ children }) => {
   const redux = useContext(ReactReduxContext);
   const resetSession = () => redux?.store.dispatch({ type: 'session/reset' });
   const sessionVersion = useRef(0);
+  const authMutations = useRef(Promise.resolve());
+  const mutateAuth = work => {
+    const result = authMutations.current.then(work);
+    authMutations.current = result.catch(() => {});
+    return result;
+  };
   const [user, setUser] = useState(null);
   const [driverProfile, setDriverProfile] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -64,46 +70,72 @@ export const AuthProvider = ({ children }) => {
         const snapshot = await AsyncStorage.getItem('authSession');
         cached = snapshot ? JSON.parse(snapshot) : null;
         if (cached?.token !== token) cached = null;
+        // A matching saved login unlocks its own local work immediately. The
+        // server check continues, and only verified login resumes held 401s.
+        if (cached?.user?.id || cached?.user?._id) {
+          await mutateAuth(async () => {
+            if (version !== sessionVersion.current) return;
+            await offlineSyncService.configureAccount(cached.user.id || cached.user._id);
+            if (version !== sessionVersion.current) return;
+            setUser(cached.user);
+            setDriverProfile(cached.driverProfile);
+            setLoading(false);
+          });
+        }
+        if (version !== sessionVersion.current) return;
         const response = await authService.getMe();
         if (version !== sessionVersion.current) return;
         const userData = response.data || response;
         if (!userData.user) throw new Error('Session response is missing the user');
-        await offlineSyncService.configureAccount(userData.user.id || userData.user._id);
-        await AsyncStorage.setItem('authSession', JSON.stringify({ token, ...userData }));
-        void reconcileDriverTracking();
-        logger.log('✅ Auth check - userData:', JSON.stringify(userData, null, 2));
-        setUser(userData.user);
-        setDriverProfile(userData.driverProfile);
-        registerPushNotifications(token);
+        await mutateAuth(async () => {
+          if (version !== sessionVersion.current) return;
+          await offlineSyncService.configureAccount(userData.user.id || userData.user._id);
+          await offlineSyncService.resumeAfterAuthentication(userData.user.id || userData.user._id);
+          await AsyncStorage.setItem('authSession', JSON.stringify({ token, ...userData }));
+          if (version !== sessionVersion.current) return;
+          void reconcileDriverTracking();
+          setUser(userData.user);
+          setDriverProfile(userData.driverProfile);
+          registerPushNotifications(token);
+        });
       }
     } catch (error) {
       if (version !== sessionVersion.current) return;
       // A 401 here just means "no valid session" — expected on first launch
       // or after a token expires, not an unexpected failure worth an error log.
-      if (error.response?.status === 401) {
+      if ([401, 403].includes(error.response?.status)) {
         logger.log('No valid session found, showing login.');
-        await AsyncStorage.multiRemove(['token', 'authSession']);
-        void reconcileDriverTracking(true);
-        await offlineSyncService.configureAccount(null);
-        resetSession();
-        setUser(null);
-        setDriverProfile(null);
+        await mutateAuth(async () => {
+          if (version !== sessionVersion.current) return;
+          await AsyncStorage.multiRemove(['token', 'authSession']);
+          await offlineSyncService.configureAccount(null);
+          if (version !== sessionVersion.current) return;
+          void reconcileDriverTracking(true);
+          resetSession();
+          setUser(null);
+          setDriverProfile(null);
+        });
       } else {
         logger.error('Auth check failed:', error);
         // Only a server authentication rejection invalidates a session.
         // A matching saved snapshot lets a driver keep working offline.
         if (cached?.user) {
-          await offlineSyncService.configureAccount(cached.user.id || cached.user._id);
-          setUser(cached.user);
-          setDriverProfile(cached.driverProfile);
+          await mutateAuth(async () => {
+            if (version !== sessionVersion.current) return;
+            await offlineSyncService.configureAccount(cached.user.id || cached.user._id);
+            if (version !== sessionVersion.current) return;
+            setUser(cached.user);
+            setDriverProfile(cached.driverProfile);
+          });
         }
       }
     } finally {
-      setLoading(false);
+      if (version === sessionVersion.current) setLoading(false);
     }
   };
 
   const login = async (email, password) => {
+    const version = ++sessionVersion.current;
     try {
       logger.log('🔑 AuthContext: Starting login process...');
       const response = await authService.login(email, password);
@@ -112,7 +144,7 @@ export const AuthProvider = ({ children }) => {
       // The API returns data nested in response.data
       const { token, user, driverProfile } = response.data || response;
       if (!token || !user || !(user.id || user._id)) throw new Error('Login response is incomplete');
-      sessionVersion.current += 1;
+      if (version !== sessionVersion.current) throw new Error('Sign-in cancelled because the session changed.');
 
       logger.log('🔍 Extracted token:', !!token);
       logger.log('🔍 User data:', JSON.stringify(user, null, 2));
@@ -121,20 +153,27 @@ export const AuthProvider = ({ children }) => {
       logger.log('🔍 Driver Profile fields:', Object.keys(driverProfile || {}));
 
       // Invalidate in-flight queue replay before publishing the new token.
-      await offlineSyncService.configureAccount(null);
-      void reconcileDriverTracking(true);
-      await AsyncStorage.multiSet([
-        ['token', token],
-        ['authSession', JSON.stringify({ token, user, driverProfile })],
-      ]);
-      await offlineSyncService.configureAccount(user.id || user._id);
-      resetSession();
-      setUser(user);
-      setDriverProfile(driverProfile);
-      registerPushNotifications(token);
+      await mutateAuth(async () => {
+        if (version !== sessionVersion.current) return;
+        await offlineSyncService.configureAccount(null);
+        void reconcileDriverTracking(true);
+        await AsyncStorage.multiSet([
+          ['token', token],
+          ['authSession', JSON.stringify({ token, user, driverProfile })],
+        ]);
+        await offlineSyncService.configureAccount(user.id || user._id);
+        await offlineSyncService.resumeAfterAuthentication(user.id || user._id);
+        if (version !== sessionVersion.current) return;
+        resetSession();
+        setUser(user);
+        setDriverProfile(driverProfile);
+        setLoading(false);
+        registerPushNotifications(token);
+      });
       logger.log('✅ AuthContext: Login complete!');
       return response;
     } catch (error) {
+      if (version === sessionVersion.current) setLoading(false);
       logger.error('❌ AuthContext: Login error:', error);
       throw error;
     }
@@ -143,15 +182,21 @@ export const AuthProvider = ({ children }) => {
   const logout = useCallback(async () => {
     sessionVersion.current += 1;
     const version = sessionVersion.current;
-    const sessionToken = await AsyncStorage.getItem('token');
-    const pushToken = await AsyncStorage.getItem('pushToken');
-    if (version !== sessionVersion.current) return;
-    await offlineSyncService.configureAccount(null);
-    await AsyncStorage.multiRemove(['token', 'authSession', 'pushToken']);
-    void reconcileDriverTracking(true);
-    resetSession();
-    setUser(null);
-    setDriverProfile(null);
+    let sessionToken;
+    let pushToken;
+    await mutateAuth(async () => {
+      if (version !== sessionVersion.current) return;
+      sessionToken = await AsyncStorage.getItem('token');
+      pushToken = await AsyncStorage.getItem('pushToken');
+      await offlineSyncService.configureAccount(null);
+      await AsyncStorage.multiRemove(['token', 'authSession', 'pushToken']);
+      if (version !== sessionVersion.current) return;
+      void reconcileDriverTracking(true);
+      resetSession();
+      setUser(null);
+      setDriverProfile(null);
+      setLoading(false);
+    });
     if (pushToken) {
       await pushTokenService.unregisterPushToken(pushToken, sessionToken);
     }

@@ -8,8 +8,8 @@ import * as Clipboard from 'expo-clipboard';
 import * as Location from 'expo-location';
 import { useDispatch, useSelector } from 'react-redux';
 import { deliveryService } from '../services/deliveryService';
-import { offlineSyncService, isRetryableError } from '../services/offlineSyncService';
-import { completeDelivery, updateDeliveryStatus, recordQueuedAction } from '../store/deliveriesSlice';
+import { offlineSyncService } from '../services/offlineSyncService';
+import { completeDelivery, updateDeliveryStatus } from '../store/deliveriesSlice';
 import { attachDisplayStatus, isBagCollectionStop } from '../services/deliveryParser';
 import { foregroundPosition } from '../services/cameraProof';
 import { releaseProofPhoto, restoreProofPhoto } from '../services/photoStorage';
@@ -100,7 +100,7 @@ function belongsToCurrentSession(capture, deliveryId) {
 const savedDeliveryPhoto = delivery => delivery?.proof?.photoUrl || delivery?.proof?.images?.[0] || delivery?.deliveryPhoto || null;
 const hasPendingCompletion = (queue, orderId) => queue.some(item => item.deliveryId === orderId &&
   (item.action === 'completeDelivery' || item.action === 'completeDeliveryWithPhoto') &&
-  (item.status === 'pending' || item.status === 'syncing' || (item.status === 'failed' && item.retryable !== false)));
+  (item.status === 'pending' || item.status === 'syncing' || item.status === 'waiting_auth' || (item.status === 'failed' && item.retryable !== false)));
 const latestReview = (queue, orderId) => queue.slice().reverse().find(item =>
   item.deliveryId === orderId && item.status === 'needs_review');
 
@@ -117,6 +117,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   currentOrder.current = deliveryId;
   const selectedCameraPhoto = useRef(null);
   const pendingSubmission = useRef(null);
+  const consumedScannerResult = useRef(null);
   useEffect(() => () => { currentOrder.current = null; }, []);
   useEffect(() => {
     selectedCameraPhoto.current = null;
@@ -138,6 +139,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   const [acknowledgingChange, setAcknowledgingChange] = useState(false);
   const [recovery, setRecovery] = useState(null);
   const [recoveryAttempt, retryRecovery] = useState(0);
+  const [observedSubmission, setObservedSubmission] = useState(null);
   const review = latestReview(syncQueue, deliveryId) ||
     (photoScope && recovery?.scope === photoScope && recovery.review);
   const cameraPhoto = cameraSelection?.orderId === deliveryId && cameraSelection?.session === session && cameraSelection.photo;
@@ -149,6 +151,22 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   const checkingPhoto = photoScope !== null && recovery?.scope !== photoScope;
   const pendingCompletion = photoScope !== null && recovery?.scope === photoScope && recovery.pendingCompletion;
   const awaitingRemotePhoto = !deliveryPhoto && refreshedOrder !== deliveryId;
+  const queuedSubmission = syncQueue.slice().reverse().find(item => item.deliveryId === deliveryId && item.action !== 'returnBag');
+  const latestSubmission = queuedSubmission || (observedSubmission?.scope === photoScope && observedSubmission.item);
+  useEffect(() => {
+    if (queuedSubmission) setObservedSubmission({ scope: photoScope, item: queuedSubmission });
+  }, [queuedSubmission, photoScope]);
+  useEffect(() => {
+    if (latestSubmission?.status !== 'failed' || latestSubmission.retryable !== false) return;
+    setDelivery(previous => previous && attachDisplayStatus({ ...previous, status: initialDelivery?.status || previous.serverStatus || previous.status }));
+  }, [latestSubmission?.id, latestSubmission?.status, latestSubmission?.retryable, initialDelivery?.status]);
+
+  useEffect(() => {
+    if (latestSubmission?.status !== 'synced' || step !== 'done') return;
+    const failed = latestSubmission.action === 'updateStatus' && latestSubmission.data?.status === 'cancelled';
+    setDoneMode(failed ? 'failed' : latestSubmission.bagUnderReview ? 'delivered-review' : 'delivered');
+  }, [latestSubmission?.id, latestSubmission?.status, step]);
+
 
   useEffect(() => {
     if (!photoScope) return;
@@ -509,60 +527,17 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
         }
       };
       assertCurrent();
-      const photoAsset = cameraPhoto?.uri ? { uri: cameraPhoto.uri } : (usesReviewPhoto && reviewPhoto) || deliveryPhoto;
-      let photoUrl = null;
-
-      // deliveryPhoto is already a remote URL (not a fresh local capture)
-      // when this delivery carries a photo from an earlier attempt — e.g.
-      // the photo uploaded fine but the completion call itself failed, and
-      // the driver is retrying. Re-uploading it as if it were a local file
-      // would fail immediately (it's not a file:// / content:// / data:
-      // URI), and — worse, now that a failure here queues for background
-      // retry — that failure would sit in the sync queue retrying forever
-      // since it can never succeed. Treat an already-remote URL as done.
-      if (typeof deliveryPhoto === 'string' && /^https?:\/\//i.test(deliveryPhoto)) {
-        photoUrl = deliveryPhoto;
-      } else if (deliveryPhoto) {
-        logger.log('📸 Uploading delivery photo...');
-
-        try {
-          photoUrl = await deliveryService.uploadPhoto(photoAsset);
-          assertCurrent();
-        } catch (uploadError) {
-          assertCurrent();
-          if (!isRetryableError(uploadError)) throw uploadError;
-          // The photo upload is a much bigger request than the completion
-          // payload below, so it's the first thing to die on a bad
-          // connection — treat that the same as every other failure in this
-          // flow (queue for background sync) instead of hard-blocking the
-          // driver here. Without this, poor connectivity during just the
-          // photo step dead-ended the driver with no offline fallback,
-          // unlike every other path in this screen.
-          logger.warn('Photo upload deferred:', uploadError?.message);
-          const queueItem = await offlineSyncService.addToSyncQueue(deliveryId, 'completeDeliveryWithPhoto', {
-            photo: photoAsset,
-            proof,
-            bagId,
-            location,
-          }, session);
-          if (capture) await releaseProofPhoto(cameraPhoto, { keepFile: true }).catch(() => logger.warn('Could not release queued photo draft'));
-          assertCurrent();
-          dispatch(recordQueuedAction(queueItem));
-          if (!isCollectionStop) setDelivery((d) => (d ? { ...d, displayStatus: 'delivered' } : d));
-          setDoneMode(isCollectionStop ? 'collection-offline' : 'delivered-offline');
-          setStep('done');
-          return;
-        }
-      }
-
+      const photoAsset = cameraPhoto?.uri ? { uri: cameraPhoto.uri, clientId: cameraPhoto.clientId, orderId: deliveryId }
+        : (usesReviewPhoto && reviewPhoto) || deliveryPhoto;
+      const photoUrl = typeof deliveryPhoto === 'string' && /^https?:\/\//i.test(deliveryPhoto) ? deliveryPhoto : null;
       const proofData = { ...proof, images: photoUrl ? [photoUrl] : [], photoUrl };
-
-      // Routed through the Redux thunk (instead of calling deliveryService
-      // directly) so that a failure here queues into offlineSyncService the
-      // same way every other completion path in the app already does.
       assertCurrent();
-      const photo = photoAsset?.uri ? photoAsset : undefined;
-      const result = await dispatch(completeDelivery({ deliveryId, proof: proofData, photo, photoUrl, bagId, location })).unwrap();
+      const photo = !photoUrl && photoAsset ? (typeof photoAsset === 'string' ? { uri: photoAsset } : photoAsset) : undefined;
+      // The queue owns the JPEG and the original observation before any upload.
+      // Saving succeeds locally; "synced" is shown only after server acceptance.
+      const result = await dispatch(completeDelivery({ deliveryId, proof: proofData, photo, photoUrl, bagId, location,
+        stopType: displayedDelivery?.type, expectedScheduledTime: displayedDelivery?.scheduledTime, background: true,
+      })).unwrap();
       if (capture) await releaseProofPhoto(cameraPhoto, { keepFile: !!(result?.queued || result?.collectionOpen) })
         .catch(() => logger.warn('Could not release uploaded photo draft'));
       assertCurrent();
@@ -594,6 +569,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
       const result = await dispatch(updateDeliveryStatus({
         deliveryId,
         status: 'cancelled',
+        background: true,
         proof: {
           timestamp: new Date().toISOString(),
           failReason,
@@ -614,7 +590,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
     if (retrying) return;
     setRetrying(true);
     try {
-      await dispatch(updateDeliveryStatus({ deliveryId, status: 'pending' })).unwrap();
+      await dispatch(updateDeliveryStatus({ deliveryId, status: 'pending', background: true })).unwrap();
       setDelivery((d) => (d ? { ...d, displayStatus: 'pending' } : d));
     } catch (error) {
       Alert.alert('Retry not saved', typeof error === 'string' ? error : error?.message || 'Please try again.');
@@ -626,11 +602,14 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   useEffect(() => {
     const scannedBagId = route.params?.scannedBagId;
     const skip = route.params?.qrSkipped === true;
-    if ((!scannedBagId && !skip) || checkingPhoto || (photoScope && recovery?.failed)) {
+    if (!scannedBagId && !skip) { consumedScannerResult.current = null; return; }
+    const resultKey = JSON.stringify([deliveryId, session, scannedBagId, skip, route.params?.acquisition]);
+    if (consumedScannerResult.current === resultKey || checkingPhoto || (photoScope && recovery?.failed)) {
       return;
     }
 
     if (!pendingCompletion && awaitingRemotePhoto) return;
+    consumedScannerResult.current = resultKey;
     navigation.setParams({ scannedBagId: undefined, acquisition: undefined, qrSkipped: undefined });
     if (pendingCompletion || delivery?.displayStatus === 'delivered') return;
 
@@ -784,7 +763,9 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
   const collectionNeedsCorrection = review && doneMode === 'collection-offline';
   if ((step === 'done' && !collectionNeedsCorrection) || pendingCompletion) {
     const failedDone = !pendingCompletion && (doneMode === 'failed' || doneMode === 'failed-offline');
-    const offline = pendingCompletion || doneMode.endsWith('-offline');
+    const blocked = latestSubmission?.status === 'failed' && latestSubmission.retryable === false;
+    const waitingAuth = latestSubmission?.status === 'waiting_auth';
+    const offline = !blocked && (pendingCompletion || doneMode.endsWith('-offline'));
     return (
       <View className="flex-1 bg-matterBg items-center justify-center px-8">
         <View
@@ -796,13 +777,13 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
           </Text>
         </View>
         <Text className="text-2xl font-black text-matterText text-center">
-          {failedDone ? 'Reported failed' : (pendingCompletion && isCollectionStop) || doneMode === 'collection-offline' ? 'Collection pending sync' : 'Delivered'}
+          {blocked ? 'Needs attention' : failedDone ? (offline ? 'Report saved' : 'Reported failed') : isCollectionStop ? (offline ? 'Collection pending sync' : 'Collection recorded') : offline ? 'Delivery saved' : 'Delivered'}
         </Text>
         <Text className="text-sm text-matterMuted text-center mt-2">
-          {customerName} · {failedDone ? 'ops notified, stop moved to Failed' : offline ? 'proof saved on this device' : 'proof submitted'}
+          {customerName} · {blocked ? 'saved evidence needs correction' : offline ? 'proof saved on this device' : failedDone ? 'ops notified, stop moved to Failed' : 'proof submitted'}
         </Text>
         <Text className="text-xs font-bold mt-2" style={{ color: offline ? colors.blue : colors.lime }}>
-          {offline ? "Saved offline — will sync when back online" : doneMode === 'delivered-review' ? 'Food delivery saved. Bag submitted for review.' : 'Synced to ops'}
+          {blocked ? latestSubmission.error : waitingAuth ? "Sign in again to send this saved action." : offline ? "Saved on this phone. Waiting for server confirmation." : doneMode === 'delivered-review' ? 'Food delivery saved. Bag submitted for review.' : 'Synced to ops'}
         </Text>
         <TouchableOpacity
           className="rounded-full px-10 py-4 mt-7 bg-matterBlue"

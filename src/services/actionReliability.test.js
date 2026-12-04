@@ -1,0 +1,290 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { configureStore } from '@reduxjs/toolkit';
+import api from './api';
+import { offlineSyncService as sync } from './offlineSyncService';
+import { createActionSyncScheduler } from './actionSyncScheduler';
+import { loadBagDraft, updateBagDraft } from './bagReturnDraft';
+import { loadWorklist, saveWorklist } from './worklistCache';
+import deliveriesReducer, { fetchDriverDeliveries, returnBag, completeDelivery } from '../store/deliveriesSlice';
+import { createOutboxQueueStorage } from '../offline/queueStorage';
+import { MemoryOfflineRepository } from '../offline/memoryRepository';
+
+jest.mock('./api', () => ({ __esModule: true, default: {
+  get: jest.fn(), post: jest.fn(), put: jest.fn(), patch: jest.fn(), defaults: { baseURL: 'https://test.invalid/api' },
+} }));
+jest.mock('@react-native-community/netinfo', () => ({ __esModule: true, default: { addEventListener: jest.fn(() => () => {}) } }));
+jest.mock('../utils/logger', () => ({ __esModule: true, default: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
+const store = () => configureStore({ reducer: { deliveries: deliveriesReducer } });
+const error = status => Object.assign(new Error(`HTTP ${status}`), { response: { status, data: { message: `HTTP ${status}` } } });
+const evidence = { bagId: 'BAG-0042', eventId: 'original-scan', acquisition: { method: 'qr', scannedAt: '2026-12-04T02:10:00.000Z' }, notes: '', photoUrl: null };
+beforeEach(async () => {
+  jest.clearAllMocks();
+  for (const mock of [api.get, api.post, api.put, api.patch]) mock.mockReset();
+  await sync.configureAccount(null);
+  await sync.adoptStorageAdapter(null);
+  await AsyncStorage.clear();
+  await sync.configureAccount('driver-a');
+  await AsyncStorage.setItem('token', 'token-a');
+});
+afterEach(async () => { await sync.adoptStorageAdapter(null); jest.useRealTimers(); jest.restoreAllMocks(); });
+
+test('online worklist cold-reopens offline with exact IDs and unfinished previous-day collections', async () => {
+  const rows = [
+    { _id: 'carry-over', user_id: '000012345678901234567890', type: 'Collection', scheduledTime: '2026-12-03T03:00:00+04:00', status: 'assigned' },
+    { _id: 'today', user_id: 'opaque-id/2', type: 'Delivery', scheduledTime: new Date().toISOString(), status: 'assigned' },
+  ];
+  api.get.mockResolvedValue({ data: { deliveries: rows } });
+  const original = store();
+  await original.dispatch(fetchDriverDeliveries('driver-profile-a')).unwrap();
+  api.get.mockRejectedValue(new Error('offline'));
+  const reopened = store();
+  const result = await reopened.dispatch(fetchDriverDeliveries('driver-profile-a')).unwrap();
+  expect(result.deliveries.map(row => [row._id, row.user_id, row.scheduledTime])).toEqual(rows.map(row => [row._id, row.user_id, row.scheduledTime]));
+  expect(result.worklistStatus).toMatchObject({ source: 'cache', stale: true });
+});
+
+test('the same driver profile under another signed-in owner cannot read the saved worklist', async () => {
+  await saveWorklist('driver-a', 'profile', [{ _id: 'private-stop' }], {});
+  await sync.configureAccount('driver-b');
+  api.get.mockRejectedValue(new Error('offline'));
+  const other = store();
+  await other.dispatch(fetchDriverDeliveries('profile'));
+  expect(other.getState().deliveries.deliveries).toEqual([]);
+});
+
+test('previous-day snapshot is visibly stale without discarding the server carry-over roster', async () => {
+  const time = Date.parse('2026-12-03T19:59:00Z');
+  await saveWorklist('driver-a', 'profile', [{ _id: 'carry', status: 'assigned', type: 'Collection' }], {}, time);
+  const restored = await loadWorklist('driver-a', 'profile', time + 120000);
+  expect(restored.deliveries).toHaveLength(1);
+  expect(restored.worklistStatus).toMatchObject({ serviceDate: '2026-12-03', stale: true });
+  expect(restored.worklistStatus.warning).toContain("confirm today's work");
+});
+
+test('server permission denial clears a previously restored cache view', async () => {
+  await saveWorklist('driver-a', 'profile', [{ _id: 'private-stop' }], {});
+  api.get.mockRejectedValue(error(403));
+  const s = store();
+  await s.dispatch(fetchDriverDeliveries('profile'));
+  expect(s.getState().deliveries.deliveries).toEqual([]);
+});
+
+test('bag batch is durable before network and does not wait for an unreachable server', async () => {
+  api.patch.mockImplementation(() => new Promise(() => {}));
+  const s = store();
+  const started = performance.now();
+  for (let i = 1; i <= 20; i++) await s.dispatch(returnBag({ ...evidence, bagId: `BAG-${String(i).padStart(4, '0')}`, eventId: `scan-${i}`, background: true })).unwrap();
+  const elapsed = performance.now() - started;
+  expect(api.patch).not.toHaveBeenCalled();
+  expect(await sync.getSyncQueue()).toHaveLength(20);
+  expect(elapsed).toBeLessThan(1000);
+  console.log(`20 local bag writes accepted in ${elapsed.toFixed(2)} ms; zero network waits.`);
+});
+
+test('storage failure sends nothing and never claims the collection was saved', async () => {
+  AsyncStorage.setItem.mockRejectedValueOnce(new Error('disk full'));
+  await expect(store().dispatch(returnBag({ ...evidence, background: true })).unwrap()).rejects.toContain('disk full');
+  expect(api.patch).not.toHaveBeenCalled();
+  expect(await sync.getSyncQueue()).toEqual([]);
+});
+
+test('401 waits for successful original-owner login, then sends the original event once', async () => {
+  await store().dispatch(returnBag({ ...evidence, background: true })).unwrap();
+  api.patch.mockRejectedValueOnce(error(401)).mockResolvedValue({ data: { success: true } });
+  await sync.processSyncQueue();
+  expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'waiting_auth', data: { eventId: 'original-scan' } });
+  await sync.configureAccount('driver-b');
+  await sync.resumeAfterAuthentication('driver-b');
+  await sync.processSyncQueue();
+  expect(api.patch).toHaveBeenCalledTimes(1);
+  await sync.configureAccount('driver-a');
+  await AsyncStorage.setItem('token', 'fresh-token-a');
+  await sync.resumeAfterAuthentication('driver-a');
+  await sync.processSyncQueue();
+  expect(api.patch).toHaveBeenCalledTimes(2);
+  expect(api.patch.mock.calls[1][1]).toMatchObject(evidence);
+  expect(api.patch.mock.calls[1][2].headers.Authorization).toBe('Bearer fresh-token-a');
+  expect((await sync.getSyncQueue())[0].status).toBe('synced');
+});
+
+test('403 is held for correction and a new login does not replay it blindly', async () => {
+  await store().dispatch(returnBag({ ...evidence, background: true })).unwrap();
+  api.patch.mockRejectedValue(error(403));
+  await sync.processSyncQueue();
+  await sync.resumeAfterAuthentication('driver-a');
+  await sync.processSyncQueue();
+  expect(api.patch).toHaveBeenCalledTimes(1);
+  expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'failed', retryable: false });
+});
+
+test('429 Retry-After is respected even by manual replay, while 500 recovers with the same operation', async () => {
+  jest.useFakeTimers().setSystemTime(new Date('2026-12-04T02:00:00Z'));
+  await sync.addToSyncQueue('delivery-a', 'completeDelivery', { status: 'delivered', proof: {} });
+  const limited = error(429); limited.response.headers = { 'retry-after': '60' };
+  api.post.mockRejectedValueOnce(limited).mockRejectedValueOnce(error(500)).mockResolvedValue({ data: { success: true } });
+  await sync.processSyncQueue();
+  await sync.processSyncQueue();
+  expect(api.post).toHaveBeenCalledTimes(1);
+  jest.advanceTimersByTime(60001);
+  await sync.processSyncQueue({ automatic: true });
+  jest.advanceTimersByTime(15000);
+  await sync.processSyncQueue({ automatic: true });
+  expect(api.post).toHaveBeenCalledTimes(3);
+  expect(new Set(api.post.mock.calls.map(call => call[1].operationId)).size).toBe(1);
+  expect((await sync.getSyncQueue())[0].status).toBe('synced');
+});
+
+test('changed evidence creates a separate event and preserves the first original proof', async () => {
+  const first = await sync.addToSyncQueue('a', 'completeDelivery', { proof: { bagId: 'BAG_0042' } });
+  const second = await sync.addToSyncQueue('a', 'completeDelivery', { proof: { bagId: 'BAG_0043' } });
+  expect(second.operationId).not.toBe(first.operationId);
+  expect((await sync.getSyncQueue()).map(item => item.data.proof.bagId)).toEqual(['BAG_0042', 'BAG_0043']);
+});
+
+test('reconnection automatically sends a SQLite-backed bag collection without visiting Deliveries', async () => {
+  const repo = new MemoryOfflineRepository();
+  await sync.adoptStorageAdapter(createOutboxQueueStorage(repo));
+  let onNetwork;
+  let scheduled;
+  const publish = jest.fn();
+  const scheduler = createActionSyncScheduler({
+    publish, appState: { currentState: 'active', addEventListener: () => ({ remove() {} }) },
+    network: { addEventListener: cb => { onNetwork = cb; cb({ isConnected: false }); return () => {}; } },
+    setTimer: cb => { scheduled = cb; return 1; }, clearTimer: () => { scheduled = null; },
+  });
+  try {
+    await store().dispatch(returnBag({ ...evidence, background: true })).unwrap();
+    expect(api.patch).not.toHaveBeenCalled();
+    api.patch.mockResolvedValue({ data: { success: true } });
+    onNetwork({ isConnected: true, isInternetReachable: true });
+    expect(scheduled).toBeInstanceOf(Function);
+    scheduled();
+    await scheduler.run();
+    expect(api.patch).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledWith(expect.objectContaining({ ownerId: 'driver-a', queue: [expect.objectContaining({ status: 'synced' })] }));
+    expect(await sync.getSyncQueue()).toEqual([]);
+  } finally { scheduler.dispose(); }
+});
+
+test('canonical Collection sends original capture, labels and time to /collect with one stable receipt ID', async () => {
+  const proof = { timestamp: '2026-12-04T02:10:00Z', type: 'bag_collection', scannedBags: ['BAG_0042'],
+    bagAcquisitions: [{ orderId: 'collection-a', bagId: 'BAG_0042', method: 'qr', scannedAt: '2026-12-04T02:10:00Z' }] };
+  await store().dispatch(completeDelivery({ deliveryId: 'collection-a', stopType: 'Collection', expectedScheduledTime: '2026-12-03T03:00:00Z',
+    proof, photoUrl: 'https://test.invalid/photo.jpg', background: true })).unwrap();
+  api.post.mockResolvedValue({ data: { success: true, data: { status: 'collected' } } });
+  await sync.processSyncQueue();
+  expect(api.post).toHaveBeenCalledWith('/deliveries/collection-a/collect', expect.objectContaining({
+    proof: expect.objectContaining(proof), eventId: expect.any(String), operationId: expect.any(String), occurredAt: proof.timestamp,
+    expectedScheduledTime: '2026-12-03T03:00:00Z', bagIds: ['BAG_0042'],
+  }), expect.anything());
+  const payload = api.post.mock.calls[0][1];
+  expect(payload.eventId).toBe(payload.operationId);
+  expect((await sync.getSyncQueue())[0].confirmedStatus).toBe('collected');
+});
+
+test('unsubmitted bag scans survive reload under their original owner with their original event IDs', async () => {
+  const draft = { id: evidence.bagId, eventId: evidence.eventId, acquisition: evidence.acquisition };
+  await updateBagDraft('driver-a', rows => [...rows, draft]);
+  expect(await loadBagDraft('driver-b')).toEqual([]);
+  expect(await loadBagDraft('driver-a')).toEqual([draft]);
+  await updateBagDraft('driver-a', rows => rows.filter(row => row.eventId !== draft.eventId));
+  expect(await loadBagDraft('driver-a')).toEqual([]);
+});
+
+test('the last acknowledged stop event survives cleanup and offline restart', async () => {
+  await saveWorklist('driver-a', 'profile', [{ _id: 'a', status: 'assigned' }], {});
+  await sync.addToSyncQueue('a', 'updateStatus', { status: 'cancelled' });
+  await sync.addToSyncQueue('a', 'updateStatus', { status: 'pending' });
+  await sync.addToSyncQueue('a', 'completeDelivery', { status: 'delivered', proof: {} });
+  api.patch.mockResolvedValue({ data: { success: true } });
+  api.post.mockResolvedValue({ data: { success: true } });
+  await sync.processSyncQueue();
+  await sync.clearSyncedItems();
+  expect(await sync.getSyncQueue()).toEqual([]);
+  api.get.mockRejectedValue(new Error('offline'));
+  const result = await store().dispatch(fetchDriverDeliveries('profile')).unwrap();
+  expect(result.deliveries[0]).toMatchObject({ _id: 'a', status: 'delivered', displayStatus: 'delivered' });
+  expect(api.patch.mock.calls.map(call => [call[0], call[1].status])).toEqual([
+    ['/deliveries/a/status', 'cancelled'], ['/deliveries/a/status', 'pending'],
+  ]);
+  expect(api.put).not.toHaveBeenCalled();
+});
+
+test('a slow old worklist GET cannot erase a newer acknowledgement after queue cleanup', async () => {
+  const assigned = { _id: 'a', status: 'assigned' };
+  await saveWorklist('driver-a', 'profile', [assigned], {});
+  let finishGet;
+  api.get.mockImplementation(() => new Promise(resolve => { finishGet = resolve; }));
+  const s = store();
+  const fetch = s.dispatch(fetchDriverDeliveries('profile'));
+  while (!finishGet) await Promise.resolve();
+  await s.dispatch(completeDelivery({ deliveryId: 'a', proof: {}, background: true })).unwrap();
+  api.post.mockResolvedValue({ data: { success: true } });
+  await sync.processSyncQueue();
+  await sync.clearSyncedItems();
+  finishGet({ data: { deliveries: [assigned] } });
+  await fetch.unwrap();
+  expect(s.getState().deliveries.deliveries[0].status).toBe('delivered');
+  expect((await loadWorklist('driver-a', 'profile')).deliveries[0].status).toBe('delivered');
+});
+
+test('a transient failure cannot send a later state change ahead of the same stop event', async () => {
+  await sync.addToSyncQueue('a', 'updateStatus', { status: 'cancelled' });
+  await sync.addToSyncQueue('a', 'updateStatus', { status: 'pending' });
+  await sync.addToSyncQueue('b', 'updateStatus', { status: 'cancelled' });
+  api.patch.mockRejectedValueOnce(error(500)).mockResolvedValue({ data: { success: true } });
+  await sync.processSyncQueue();
+  expect(api.patch.mock.calls.map(call => [call[0], call[1].status])).toEqual([
+    ['/deliveries/a/status', 'cancelled'], ['/deliveries/b/status', 'cancelled'],
+  ]);
+  await sync.processSyncQueue();
+  expect(api.patch.mock.calls.slice(2).map(call => call[1].status)).toEqual(['cancelled', 'pending']);
+});
+
+test('an old in-flight 401 cannot strand a freshly authenticated original driver', async () => {
+  await sync.addToSyncQueue(evidence.bagId, 'returnBag', evidence);
+  let rejectOld;
+  api.patch.mockImplementationOnce(() => new Promise((resolve, reject) => { rejectOld = reject; }))
+    .mockResolvedValue({ data: { success: true } });
+  const oldFlight = sync.processSyncQueue();
+  while (!rejectOld) await Promise.resolve();
+  await sync.configureAccount(null);
+  await AsyncStorage.setItem('token', 'new-token-a');
+  await sync.configureAccount('driver-a');
+  await sync.resumeAfterAuthentication('driver-a');
+  rejectOld(error(401));
+  await oldFlight;
+  expect((await sync.getSyncQueue())[0].status).toBe('pending');
+  await sync.processSyncQueue();
+  expect(api.patch.mock.calls[1][2].headers.Authorization).toBe('Bearer new-token-a');
+  expect((await sync.getSyncQueue())[0].status).toBe('synced');
+});
+
+test.each(['AsyncStorage', 'SQLite adapter'])('a lost server response and interrupted send preserve one event through %s restart', async storage => {
+  if (storage === 'SQLite adapter') await sync.adoptStorageAdapter(createOutboxQueueStorage(new MemoryOfflineRepository()));
+  const saved = await sync.addToSyncQueue(evidence.bagId, 'returnBag', evidence);
+  const accepted = new Set();
+  api.patch.mockImplementation(async (_url, payload) => {
+    if (!accepted.has(payload.eventId)) {
+      accepted.add(payload.eventId);
+      throw new Error('connection lost after server commit');
+    }
+    return { data: { success: true, replayed: true } };
+  });
+  await sync.processSyncQueue();
+  await sync.updateSyncItemStatus(saved.id, 'syncing');
+  await sync.configureAccount(null);
+  await sync.configureAccount('driver-a');
+  await sync.processSyncQueue();
+  expect(accepted.size).toBe(1);
+  expect(api.patch.mock.calls.map(call => call[1].eventId)).toEqual(['original-scan', 'original-scan']);
+  expect((await sync.getSyncQueue())[0]).toMatchObject({ id: saved.id, status: 'synced' });
+});
+
+test('a failed draft write preserves the prior accepted scans', async () => {
+  const first = { id: evidence.bagId, eventId: evidence.eventId, acquisition: evidence.acquisition };
+  await updateBagDraft('driver-a', () => [first]);
+  AsyncStorage.setItem.mockRejectedValueOnce(new Error('disk full'));
+  await expect(updateBagDraft('driver-a', rows => [...rows, { ...first, id: 'BAG-0043', eventId: 'second' }])).rejects.toThrow('disk full');
+  expect(await loadBagDraft('driver-a')).toEqual([first]);
+});

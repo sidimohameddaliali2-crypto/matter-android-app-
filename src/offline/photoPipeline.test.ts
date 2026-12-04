@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystem from 'expo-file-system';
 import { MemoryOfflineRepository } from './memoryRepository';
+import { deliveryService } from '../services/deliveryService';
 import {
   compressToTarget,
   PHOTO_START_QUALITY,
@@ -230,6 +231,20 @@ test('the real upload request carries the persisted proof ID and owner credentia
     for (const [, request] of fetch.mock.calls) {
       expect(request.headers.Authorization).toBe('Bearer token-A');
     }
+  } finally {
+    append.mockRestore();
+    fetch.mockRestore();
+  }
+});
+
+test('queued proof upload includes its order binding alongside the stable client ID', async () => {
+  const fetch = jest.spyOn(global, 'fetch').mockResolvedValue({ok: true, text: async () => '{"url":"https://cdn/proof.jpg"}'} as Response);
+  const append = jest.spyOn(FormData.prototype, 'append');
+  try {
+    await deliveryService.uploadPhoto({uri: 'file://documents/delivery-photos/proof.jpg', clientId: 'proof-stable', orderId: 'order-bound'}, 'original-token');
+    expect(append).toHaveBeenCalledWith('clientId', 'proof-stable');
+    expect(append).toHaveBeenCalledWith('orderId', 'order-bound');
+    expect(fetch).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({headers: expect.objectContaining({Authorization: 'Bearer original-token'})}));
   } finally {
     append.mockRestore();
     fetch.mockRestore();

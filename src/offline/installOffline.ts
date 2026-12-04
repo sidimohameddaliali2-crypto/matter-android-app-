@@ -8,6 +8,8 @@ import { createOutboxQueueStorage } from './queueStorage';
 import { hasMigratedActionQueue } from './migrateAsyncQueue';
 import { setPhotoEnqueuedHook } from './photoPipeline';
 import { flush, scheduleFlush } from './syncEngine';
+import { createActionSyncScheduler } from '../services/actionSyncScheduler';
+import { store } from '../store';
 
 const FLUSH_INTERVAL_MS = 60_000;
 let installed = false;
@@ -28,6 +30,10 @@ async function safeFlush(): Promise<void> {
 export function installOfflineFirst(): void {
   if (installed || isTestRuntime()) return;
   installed = true;
+  createActionSyncScheduler({ publish: ({ queue, error, generation }: { queue?: unknown[]; error?: string; generation: number }) => {
+    if (generation !== offlineSyncService.getSessionGeneration()) return;
+    store.dispatch({ type: 'deliveries/queueReconciled', payload: { queue, error } });
+  } });
   setPhotoEnqueuedHook(() => scheduleFlush());
   AppState.addEventListener('change', state => {
     if (state === 'active') void safeFlush();

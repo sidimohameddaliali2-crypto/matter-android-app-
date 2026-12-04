@@ -18,7 +18,6 @@ import { offlineSyncService } from '../services/offlineSyncService';
 import { isBagCollectionStop as isCollectionItem } from '../services/deliveryParser';
 import { useAuth } from '../contexts/AuthContext';
 import { notificationService } from '../services/notificationService';
-import { isAvailableDeliveryDay } from '../utils/uaeTime';
 import { colors } from '../theme/matterTheme';
 
 const STATUS_TABS = [
@@ -60,9 +59,9 @@ const DeliveryItem = ({ item, index, onPress }) => {
   const stopNumber = item.stop ?? item.sequence ?? item.order ?? index + 1;
 
   const isCollection = isCollectionItem(item);
-  const meta = isCollection
-    ? { label: 'Collection', color: colors.purple }
-    : STATUS_META[item.displayStatus] || STATUS_META.pending;
+  const meta = item.localSyncStatus && item.localSyncStatus !== 'synced'
+    ? { label: item.localSyncStatus === 'needs_review' ? 'Review' : item.localSyncStatus === 'failed' ? 'Needs sync' : 'Saved', color: colors.blue }
+    : isCollection ? { label: 'Collection', color: colors.purple } : STATUS_META[item.displayStatus] || STATUS_META.pending;
 
   return (
     <TouchableOpacity
@@ -119,7 +118,7 @@ const DeliveriesScreen = ({ navigation, route }) => {
   const dispatch = useDispatch();
   const insets = useSafeAreaInsets();
   const { user, driverProfile } = useAuth();
-  const { deliveries, loading, showTodayOnly, completedDeliveries, syncQueue, syncError } = useSelector((state) => state.deliveries);
+  const { deliveries, loading, completedDeliveries, syncQueue, syncError, worklistStatus } = useSelector((state) => state.deliveries);
   const [refreshing, setRefreshing] = useState(false);
   const [statusTab, setStatusTab] = useState('pending');
   const [searchTerm, setSearchTerm] = useState('');
@@ -218,9 +217,8 @@ const DeliveriesScreen = ({ navigation, route }) => {
   const filteredDeliveries = useMemo(() => {
     let filtered = deliveries;
 
-    if (showTodayOnly) {
-      filtered = filtered.filter(d => isAvailableDeliveryDay(d.scheduledTime));
-    }
+    // The server's worklist already applies eligibility and includes unfinished
+    // collections carried across midnight. Preserve that roster in offline views.
 
     if (statusTab === 'collection') {
       filtered = filtered.filter(d => isCollectionItem(d) && d.displayStatus === 'pending');
@@ -247,12 +245,10 @@ const DeliveriesScreen = ({ navigation, route }) => {
     }
 
     return filtered;
-  }, [deliveries, statusTab, completedDeliveries, searchTerm, showTodayOnly]);
+  }, [deliveries, statusTab, completedDeliveries, searchTerm]);
 
   const stats = useMemo(() => {
-    const statsDeliveries = showTodayOnly
-      ? deliveries.filter(d => isAvailableDeliveryDay(d.scheduledTime))
-      : deliveries;
+    const statsDeliveries = deliveries;
     const collections = statsDeliveries.filter(d => isCollectionItem(d) && d.displayStatus === 'pending' && !completedDeliveries.includes(d._id));
     const normalDeliveries = statsDeliveries.filter(d => !isCollectionItem(d));
     return {
@@ -261,7 +257,7 @@ const DeliveriesScreen = ({ navigation, route }) => {
       failed: normalDeliveries.filter(d => d.displayStatus === 'cancelled').length,
       collection: collections.length,
     };
-  }, [deliveries, showTodayOnly, completedDeliveries]);
+  }, [deliveries, completedDeliveries]);
 
   const handleOpenDelivery = useCallback((delivery) => {
     if (!delivery?._id) return;
@@ -298,14 +294,18 @@ const DeliveriesScreen = ({ navigation, route }) => {
       {/* ── Fixed header ── */}
       <View style={[styles.fixedHeader, { paddingTop: insets.top + 16 }]}>
         <Text style={styles.screenTitle}>Deliveries</Text>
+        {!!worklistStatus?.fetchedAt && <Text style={{ color: colors.muted, paddingTop: 4 }}>
+          {worklistStatus.source === 'cache' ? 'Saved' : 'Updated'} {new Date(worklistStatus.fetchedAt).toLocaleString('en-GB', { timeZone: 'Asia/Dubai', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}
+        </Text>}
+        {!!worklistStatus?.warning && <Text style={{ color: colors.blue, paddingTop: 4 }}>{worklistStatus.warning}</Text>}
 
         {syncQueue.some(item => item.bagUnderReview && item.status === 'synced') && (
           <Text style={{ color: colors.blue }}>Bag submissions sent for review.</Text>
         )}
-        {(syncError || syncQueue.some(item => ['pending', 'syncing', 'failed'].includes(item.status))) && (
+        {(syncError || syncQueue.some(item => ['pending', 'syncing', 'failed', 'waiting_auth'].includes(item.status))) && (
           <View style={{ paddingVertical: 10 }}>
             <Text style={{ color: syncError ? colors.danger : colors.blue }}>
-              {syncError || 'Saved offline. Pull to refresh to sync.'}
+              {syncError || 'Saved on this phone. Sync resumes automatically when connected.'}
             </Text>
           </View>
         )}
@@ -361,11 +361,11 @@ const DeliveriesScreen = ({ navigation, route }) => {
           const stop = deliveries.find(delivery => (delivery._id || delivery.id) === item.deliveryId);
           return (
             <View key={item.id} style={{ paddingVertical: 8 }}>
-              <Text style={{ color: colors.text }}>Collection awaiting bag review · {stop?.customer?.name || item.deliveryId}</Text>
+              <Text style={{ color: colors.text }}>{item.collectionOpen ? 'Collection awaiting bag review' : 'Bag awaiting review'} · {stop?.customer?.name || item.deliveryId}</Text>
               <Text style={{ color: colors.muted }}>{item.reviewReceipt?.bagExceptions?.[0]?.reason || 'Your submitted bag evidence is saved.'}</Text>
-              <TouchableOpacity accessibilityRole="button" onPress={() => checkReview(item)} style={{ paddingVertical: 8 }}>
+              {item.collectionOpen && <TouchableOpacity accessibilityRole="button" onPress={() => checkReview(item)} style={{ paddingVertical: 8 }}>
                 <Text style={{ color: colors.blue }}>Check collection status</Text>
-              </TouchableOpacity>
+              </TouchableOpacity>}
             </View>
           );
         })}</>}

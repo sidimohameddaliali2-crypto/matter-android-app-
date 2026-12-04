@@ -4,13 +4,18 @@ import { View, Text, TouchableOpacity, FlatList, Alert, Modal, ActivityIndicator
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useDispatch } from 'react-redux';
+import { useDispatch, useSelector } from 'react-redux';
+import { offlineSyncService } from '../services/offlineSyncService';
+import { loadBagDraft, updateBagDraft } from '../services/bagReturnDraft';
 import { returnBag } from '../store/deliveriesSlice';
 import { isBagCode, toBagResourceId, bagAcquisition, returnEvidence, hasBagExceptions } from '../utils/bagId';
 import { colors } from '../theme/matterTheme';
 
 const BagReturnScreen = () => {
   const dispatch = useDispatch();
+  const syncQueue = useSelector(state => state.deliveries.syncQueue);
+  const ownerId = offlineSyncService.getAccountId();
+  const [draftReady, setDraftReady] = useState(false);
   const insets = useSafeAreaInsets();
   const [scannedBags, setScannedBags] = useState([]);
   const [showScanner, setShowScanner] = useState(false);
@@ -20,6 +25,23 @@ const BagReturnScreen = () => {
   const submitting = useRef(false);
   const [manualCode, setManualCode] = useState('');
   const [isFlashOn, setIsFlashOn] = useState(false);
+  useEffect(() => {
+    let active = true;
+    setDraftReady(false);
+    setScannedBags([]);
+    loadBagDraft(ownerId).then(bags => {
+      if (active && ownerId === offlineSyncService.getAccountId()) { setScannedBags(bags); setDraftReady(true); }
+    }).catch(error => { if (active) Alert.alert('Saved scans unavailable', error.message); });
+    return () => { active = false; };
+  }, [ownerId]);
+  const saveDraft = async change => {
+    const generation = offlineSyncService.getSessionGeneration();
+    const bags = await updateBagDraft(ownerId, change);
+    if (generation !== offlineSyncService.getSessionGeneration()) throw new Error('Driver changed. Scans stayed with the original account.');
+    setScannedBags(bags);
+    return bags;
+  };
+
 
   useEffect(() => {
     if (permission && !permission.granted && permission.canAskAgain) {
@@ -27,7 +49,8 @@ const BagReturnScreen = () => {
     }
   }, [permission]);
 
-  const handleScanBag = (bagData, method) => {
+  const handleScanBag = async (bagData, method) => {
+    if (!draftReady || !ownerId) return;
     const raw = (bagData?.data || bagData || '').toString();
 
     if (!isBagCode(raw)) {
@@ -49,7 +72,9 @@ const BagReturnScreen = () => {
       ...returnEvidence(bagAcquisition(method)),
     };
 
-    setScannedBags(prev => prev.some(bag => bag.id === bagId) ? prev : [...prev, newBag]);
+    try {
+      await saveDraft(prev => prev.some(bag => bag.id === bagId) ? prev : [...prev, newBag]);
+    } catch (error) { Alert.alert('Scan not saved', error.message || 'Free storage and try again.'); }
   };
 
   const handleBarcodeScanned = ({ data }) => {
@@ -72,16 +97,18 @@ const BagReturnScreen = () => {
     handleScanBag(manualCode, 'manual');
   };
 
-  const removeBag = (bagId) => {
-    setScannedBags((prev) => prev.filter((bag) => bag.id !== bagId));
+  const removeBag = async bagId => {
+    try { await saveDraft(prev => prev.filter(bag => bag.id !== bagId)); }
+    catch (error) { Alert.alert('Could not update saved scans', error.message); }
   };
 
-  const clearAll = () => {
-    setScannedBags([]);
+  const clearAll = async () => {
+    try { await saveDraft(() => []); } catch (error) { Alert.alert('Could not clear saved scans', error.message); }
   };
 
   const handleDone = async () => {
-    if (submitting.current) return;
+    if (submitting.current || !draftReady || !ownerId) return;
+    const generation = offlineSyncService.getSessionGeneration();
     if (scannedBags.length === 0) {
       Alert.alert('No Bags', 'Please scan at least one bag before pressing Done.');
       return;
@@ -94,8 +121,10 @@ const BagReturnScreen = () => {
     const failedIds = [];
     let queuedCount = 0;
     let reviewCount = 0;
+    let cleanupFailures = 0;
 
     for (const bag of scannedBags) {
+      if (generation !== offlineSyncService.getSessionGeneration()) break;
       try {
         const result = await dispatch(
           returnBag({
@@ -104,12 +133,16 @@ const BagReturnScreen = () => {
             acquisition: bag.acquisition,
             notes: '',
             photoUrl: null,
+            background: true,
           })
         ).unwrap();
 
         if (result?.queued) queuedCount += 1;
         if (hasBagExceptions(result)) reviewCount += 1;
         successfulIds.push(bag.id);
+        // A crash before this cleanup is safe: this exact eventId is replayed.
+        try { await saveDraft(prev => prev.filter(item => item.eventId !== bag.eventId)); }
+        catch { cleanupFailures += 1; }
       } catch (error) {
         failedIds.push(bag.id);
       }
@@ -118,15 +151,16 @@ const BagReturnScreen = () => {
     submitting.current = false;
     setIsProcessing(false);
 
-    setScannedBags(prev => prev.filter(bag => failedIds.includes(bag.id)));
+    if (generation !== offlineSyncService.getSessionGeneration()) return;
     const collected = successfulIds.length - queuedCount - reviewCount;
     const message = [
       collected && `${collected} collected. Warehouse receipt is still required.`,
       reviewCount && `${reviewCount} submitted for review. Custody unchanged.`,
-      queuedCount && `${queuedCount} saved offline for sync.`,
+      queuedCount && `${queuedCount} saved on this phone. Sync continues automatically.`,
       failedIds.length && `${failedIds.length} could not be submitted and remain in the list.`,
+      cleanupFailures && `${cleanupFailures} saved scans could not be removed from the list. Free storage and press Done again; keep the original scans.`,
     ].filter(Boolean).join(' ');
-    Alert.alert(queuedCount === scannedBags.length ? 'Saved offline' : 'Bag collection', message);
+    Alert.alert(queuedCount === scannedBags.length ? 'Saved on this phone' : 'Bag collection', message);
   };
 
   return (
@@ -134,13 +168,23 @@ const BagReturnScreen = () => {
       <View className="p-5 bg-matterCard border-b border-matterBorder" style={{ paddingTop: insets.top + 20 }}>
         <Text className="text-xl font-bold text-matterText">Return Bags</Text>
         <Text className="text-sm text-matterMuted mt-1">Record bags collected from customers. The warehouse confirms receipt separately.</Text>
+        {!draftReady && <Text className="text-sm text-matterMuted mt-2">Loading saved scans…</Text>}
+        {syncQueue.some(item => item.action === 'returnBag' && item.status !== 'synced') && <Text className="text-sm text-matterMuted mt-2">
+          {syncQueue.some(item => item.action === 'returnBag' && item.status === 'needs_review') ? 'Some bags need review. Their evidence is saved.'
+            : syncQueue.some(item => item.action === 'returnBag' && item.status === 'waiting_auth') ? 'Sign in again to send your saved bag collections.'
+            : syncQueue.some(item => item.action === 'returnBag' && item.status === 'failed' && item.retryable === false) ? 'Some bag collections need correction. Their evidence is saved.'
+            : 'Saved collections are waiting for server confirmation.'}
+        </Text>}
+        {syncQueue.filter(item => item.action === 'returnBag' && item.status === 'failed' && item.retryable === false).map(item => (
+          <Text key={item.id} className="text-sm text-matterMuted mt-2">{item.deliveryId}: {item.error}</Text>
+        ))}
       </View>
 
       <View className="p-5">
         <TouchableOpacity
           className="items-center p-6 border-[1.5px] border-matterBlue border-dashed rounded-3xl bg-matterCard"
           onPress={() => setShowScanner(true)}
-          disabled={isProcessing}
+          disabled={isProcessing || !draftReady}
         >
           <Ionicons name="qr-code-outline" size={40} color={colors.blue} />
           <Text className="text-matterBlue text-lg font-bold mt-3">Scan Bag QR Code</Text>
@@ -151,7 +195,7 @@ const BagReturnScreen = () => {
           <View className="flex-row justify-between items-center mb-3">
             <Text className="text-lg font-bold text-matterText">Bags to collect ({scannedBags.length})</Text>
             {scannedBags.length > 0 && (
-              <TouchableOpacity onPress={clearAll} disabled={isProcessing}>
+              <TouchableOpacity onPress={clearAll} disabled={isProcessing || !draftReady}>
                 <Text className="text-matterDanger text-sm font-semibold">Clear All</Text>
               </TouchableOpacity>
             )}
@@ -165,7 +209,7 @@ const BagReturnScreen = () => {
                   <Text className="text-base font-bold text-matterText">{item.id}</Text>
                   <Text className="text-xs text-matterMuted mt-1">{item.acquisition.method === 'qr' ? 'Read by camera' : 'Entered manually'}</Text>
                 </View>
-                <TouchableOpacity className="p-2" onPress={() => removeBag(item.id)} disabled={isProcessing}>
+                <TouchableOpacity className="p-2" onPress={() => removeBag(item.id)} disabled={isProcessing || !draftReady}>
                   <Ionicons name="close-circle" size={24} color={colors.danger} />
                 </TouchableOpacity>
               </View>
@@ -189,7 +233,7 @@ const BagReturnScreen = () => {
         <TouchableOpacity
           className="bg-matterLime py-4 rounded-full flex-row items-center justify-center"
           onPress={handleDone}
-          disabled={isProcessing || scannedBags.length === 0}
+          disabled={isProcessing || !draftReady || scannedBags.length === 0}
           style={{ opacity: isProcessing || scannedBags.length === 0 ? 0.6 : 1 }}
         >
           {isProcessing ? (
@@ -273,7 +317,7 @@ const BagReturnScreen = () => {
                   <TouchableOpacity
                     className="mt-3 rounded-full px-4 py-3 items-center bg-matterBlue"
                     onPress={handleManualSubmit}
-                    disabled={isProcessing}
+                    disabled={isProcessing || !draftReady}
                   >
                     <Text className="text-matterBgAlt font-bold">Add Bag ID</Text>
                   </TouchableOpacity>

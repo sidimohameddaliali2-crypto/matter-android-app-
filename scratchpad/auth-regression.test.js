@@ -151,3 +151,46 @@ test('cached session with a different token is not restored', async () => {
   await waitFor(() => expect(screen.getByText('logged out')).toBeTruthy());
   expect(await AsyncStorage.getItem('token')).toBe('new-token');
 });
+
+test('saved login unlocks local work while the network check is still pending', async () => {
+  await AsyncStorage.setItem('token', 'test-token');
+  await AsyncStorage.setItem('authSession', JSON.stringify({ token: 'test-token', user: { id: 'driver-a' } }));
+  let finish;
+  authService.getMe.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  render(<AuthProvider><Probe /></AuthProvider>);
+  await screen.findByText('logged in');
+  expect(context.user.id).toBe('driver-a');
+  expect(finish).toBeInstanceOf(Function);
+  await act(async () => finish({ user: { id: 'driver-a' } }));
+});
+
+test.each(['verified', 'cached'])('logout during %s restore cannot republish the prior account or credentials', async mode => {
+  await AsyncStorage.setItem('token', 'test-token');
+  if (mode === 'cached') await AsyncStorage.setItem('authSession', JSON.stringify({ token: 'test-token', user: { id: 'driver-a' } }));
+  authService.getMe.mockResolvedValue({ user: { id: 'driver-a' } });
+  const configure = offlineSyncService.configureAccount.bind(offlineSyncService);
+  let release;
+  jest.spyOn(offlineSyncService, 'configureAccount').mockImplementationOnce(async id => {
+    await configure(id);
+    await new Promise(resolve => { release = resolve; });
+  });
+  render(<AuthProvider><Probe /></AuthProvider>);
+  await waitFor(() => expect(release).toBeInstanceOf(Function));
+  let leaving;
+  act(() => { leaving = context.logout(); });
+  await act(async () => { release(); await leaving; });
+  expect(screen.getByText('logged out')).toBeTruthy();
+  expect(offlineSyncService.getAccountId()).toBeNull();
+  expect(await AsyncStorage.getItem('token')).toBeNull();
+  expect(await AsyncStorage.getItem('authSession')).toBeNull();
+});
+
+test('a server 403 invalidates a cached login rather than restoring unauthorized work', async () => {
+  await AsyncStorage.setItem('token', 'test-token');
+  await AsyncStorage.setItem('authSession', JSON.stringify({ token: 'test-token', user: { id: 'driver-a' } }));
+  authService.getMe.mockRejectedValue({ response: { status: 403 } });
+  render(<AuthProvider><Probe /></AuthProvider>);
+  await screen.findByText('logged out');
+  expect(offlineSyncService.getAccountId()).toBeNull();
+  expect(await AsyncStorage.getItem('authSession')).toBeNull();
+});
