@@ -196,56 +196,34 @@ class NativeHarnessGuards(unittest.TestCase):
             self.assertGreater(report['line'], 0)
             self.assertNotIn('must-never-be-logged', outcome.stdout + outcome.stderr + json.dumps(report))
 
-    def test_keyboard_dismissal_requires_observed_visible_ime_and_qa_focus(self):
+    def test_keyboard_facts_distinguish_visibility_from_request_and_window_focus(self):
         focused = 'mCurrentFocus=Window{a u0 com.matterapp.online.qa/com.matterapp.online.qa.MainActivity}'
         for method, window, expected in [
-            ('mInputShown=true mImeWindowVis=0x3', focused, True),
-            ('mInputShown=true mImeWindowVis=3', focused, True),
-            ('mInputShown=false mImeWindowVis=0x3', focused, True),
-            ('mInputShown=false mImeWindowVis=0x0', focused, False),
-            ('mInputShown=true mImeWindowVis=0x1', focused, False),
-            ('mInputShown=true', focused, False),
-            ('mInputShown=true mImeWindowVis=0x3', 'mCurrentFocus=Window{u0 launcher/.Home}', False),
-            ('unrecognized device dump', '', False),
+            ('mInputShown=true mImeWindowVis=0x3', focused, (True, True)),
+            ('mInputShown=true mImeWindowVis=3', focused, (True, True)),
+            ('mInputShown=false mImeWindowVis=0x3', focused, (True, True)),
+            ('mInputShown=false mImeWindowVis=0x0', focused, (False, True)),
+            ('mInputShown=true mImeWindowVis=0x1', focused, (False, True)),
+            ('mInputShown=true', focused, (None, True)),
+            ('mInputShown=true mImeWindowVis=0x3', 'mCurrentFocus=Window{u0 launcher/.Home}', (True, False)),
+            ('unrecognized device dump', '', (None, None)),
         ]:
             with self.subTest(method=method, window=window):
-                self.assertEqual(native.keyboard_state(method, window)['dismiss'], expected)
+                state = native.keyboard_state(method, window)
+                self.assertEqual((state['imeWindowVisible'], state['qaWindowFocused']), expected)
 
-    def test_hidden_keyboard_never_sends_back_and_only_sanitized_state_is_retained(self):
+    def test_keyboard_sampling_never_sends_keys_and_only_sanitized_state_is_retained(self):
         with tempfile.TemporaryDirectory() as directory:
             journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
             with patch.object(journey, 'adb', side_effect=[
                 'mInputShown=false mImeWindowVis=0x0 editorText=private-test-value',
                 'mCurrentFocus=Window{a u0 com.matterapp.online.qa/.MainActivity}',
             ]) as adb:
-                journey.dismiss_keyboard_if_visible('login')
+                journey.read_keyboard_state('login')
             self.assertEqual(adb.call_count, 2)
             report = (Path(directory) / 'journey.json').read_text()
             self.assertNotIn('private-test-value', report)
-            self.assertFalse(json.loads(report)['keyboardChecks'][0]['dismiss'])
-
-    def test_visible_keyboard_uses_one_back_only_for_the_focused_qa_window(self):
-        with tempfile.TemporaryDirectory() as directory:
-            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
-            with patch.object(journey, 'adb', side_effect=[
-                'mInputShown=true mImeWindowVis=0x3',
-                'mCurrentFocus=Window{a u0 com.matterapp.online.qa/.MainActivity}', '',
-            ]) as adb:
-                journey.dismiss_keyboard_if_visible('manual-bag-entry')
-            self.assertEqual(adb.call_count, 3)
-            adb.assert_called_with('shell', 'input', 'keyevent', '4')
-
-    def test_stale_keyboard_observations_cannot_send_back(self):
-        with tempfile.TemporaryDirectory() as directory:
-            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
-            with patch.object(journey, 'adb', side_effect=[
-                'mInputShown=false mImeWindowVis=0x3',
-                'mCurrentFocus=Window{a u0 com.matterapp.online.qa/.MainActivity}',
-            ]) as adb, patch.object(native.time, 'monotonic', side_effect=[100, 104]):
-                journey.dismiss_keyboard_if_visible('login')
-            self.assertEqual(adb.call_count, 2)
-            self.assertEqual(adb.call_args_list[1].args, ('shell', 'dumpsys', 'window'))
-            self.assertFalse(journey.report['keyboardChecks'][0]['dismiss'])
+            self.assertFalse(json.loads(report)['keyboardChecks'][0]['imeWindowVisible'])
 
     def test_password_text_is_removed_from_retained_ui_xml(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -264,7 +242,70 @@ class NativeTextEntryGuards(unittest.TestCase):
 
     def node(self, text, focused=True, secret=False):
         return ET.Element('node', {'class': 'android.widget.EditText', 'text': text,
-            'focused': str(focused).lower(), 'password': str(secret).lower(), 'bounds': '[10,10][300,100]'})
+            'focused': str(focused).lower(), 'password': str(secret).lower(), 'bounds': '[10,10][300,100]',
+            'package': native.PACKAGE})
+
+    def test_ime_death_after_observation_never_turns_into_activity_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            visible = {'qaWindowFocused': True, 'imeWindowVisible': True, 'sampleDurationMs': 20}
+            hidden = {**visible, 'imeWindowVisible': False}
+            # The observed hosted failure killed Gboard after a positive IME
+            # sample. The only injected key must stay an input submit; no
+            # activity navigation key may run even if the keyboard vanished.
+            with patch.object(journey, 'read_keyboard_state', side_effect=[visible, hidden]), \
+                 patch.object(journey, 'edit_field', side_effect=[self.node('BAG_00523'), self.node('BAG_00523', focused=False)]), \
+                 patch.object(journey, 'adb') as adb:
+                journey.finish_text_entry(0, 'BAG_00523', 'manual-bag-entry')
+            adb.assert_called_once_with('shell', 'input', 'keyevent', 'KEYCODE_ENTER')
+
+    def test_input_submit_refuses_changed_unfocused_or_foreign_app_fields(self):
+        nodes = [self.node('BAG_0052'), self.node('BAG_00523', focused=False), self.node('BAG_00523')]
+        nodes[-1].set('package', 'another.app')
+        for field in nodes:
+            with self.subTest(field=field.attrib), tempfile.TemporaryDirectory() as directory:
+                journey = self.journey(directory)
+                with patch.object(journey, 'read_keyboard_state', return_value={
+                    'qaWindowFocused': True, 'imeWindowVisible': True, 'sampleDurationMs': 20}), \
+                     patch.object(journey, 'edit_field', return_value=field), patch.object(journey, 'adb') as adb:
+                    with self.assertRaisesRegex(AssertionError, 'input no longer matches'):
+                        journey.finish_text_entry(0, 'BAG_00523', 'manual-bag-entry')
+                adb.assert_not_called()
+
+    def test_stale_or_unknown_window_prevents_input_submit(self):
+        for focus, duration in [(None, 20), (False, 20), (True, 3001)]:
+            with self.subTest(focus=focus, duration=duration), tempfile.TemporaryDirectory() as directory:
+                journey = self.journey(directory)
+                with patch.object(journey, 'read_keyboard_state', return_value={
+                    'qaWindowFocused': focus, 'imeWindowVisible': True, 'sampleDurationMs': duration}), \
+                     patch.object(journey, 'adb') as adb:
+                    with self.assertRaisesRegex(AssertionError, 'not freshly focused'):
+                        journey.finish_text_entry(0, 'BAG_00523', 'manual-bag-entry')
+                adb.assert_not_called()
+
+    def test_visible_or_unknown_ime_cannot_reach_business_submission(self):
+        for visibility in [True, None]:
+            with self.subTest(visibility=visibility), tempfile.TemporaryDirectory() as directory:
+                journey = self.journey(directory)
+                with patch.object(journey, 'read_keyboard_state', return_value={
+                    'qaWindowFocused': True, 'imeWindowVisible': visibility, 'sampleDurationMs': 20}) as read_state, \
+                     patch.object(journey, 'edit_field', return_value=self.node('BAG_00523')), \
+                     patch.object(journey, 'adb') as adb, patch.object(native.time, 'sleep'):
+                    with self.assertRaisesRegex(AssertionError, 'submission refused without navigation keys'):
+                        journey.finish_text_entry(0, 'BAG_00523', 'manual-bag-entry')
+                self.assertEqual(read_state.call_count, 9)
+                adb.assert_called_once_with('shell', 'input', 'keyevent', 'KEYCODE_ENTER')
+
+    def test_changed_contents_after_input_submit_cannot_reach_business_button(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            with patch.object(journey, 'read_keyboard_state', return_value={
+                'qaWindowFocused': True, 'imeWindowVisible': False, 'sampleDurationMs': 20}), \
+                 patch.object(journey, 'edit_field', side_effect=[self.node('BAG_00523'), self.node('BAG_0052', focused=False)]), \
+                 patch.object(journey, 'adb') as adb:
+                with self.assertRaisesRegex(AssertionError, 'Input contents changed'):
+                    journey.finish_text_entry(0, 'BAG_00523', 'manual-bag-entry')
+            adb.assert_called_once_with('shell', 'input', 'keyevent', 'KEYCODE_ENTER')
 
     def login_form(self, driver, focused=False, extra_character=False, wrong_email=False):
         root = ET.Element('hierarchy')

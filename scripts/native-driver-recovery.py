@@ -83,9 +83,9 @@ def find_node(root, text, *, exact=False):
 
 
 def keyboard_state(input_method, windows):
-    # InputMethodService.IME_VISIBLE is bit 0x2. A request to show input is
-    # insufficient: the emulator may have a hardware keyboard or a restarting
-    # IME. Unknown/hidden state must never turn into a blind activity Back.
+    # InputMethodService.IME_VISIBLE is bit 0x2. These are diagnostics and
+    # readiness facts, never permission to send activity navigation keys:
+    # the IME can die after even a fresh visible-window observation.
     shown = re.search(r'\bmInputShown=(true|false)\b', input_method)
     visible = re.search(r'\bmImeWindowVis=(0x[0-9a-fA-F]+|\d+)\b', input_method)
     focus = re.search(r'^\s*mCurrentFocus=(.*)$', windows, re.M)
@@ -93,15 +93,11 @@ def keyboard_state(input_method, windows):
     state = {'inputShown': None if shown is None else shown.group(1) == 'true',
              'imeWindowVisible': None if window_bits is None else bool(window_bits & 0x2),
              'qaWindowFocused': None if focus is None else PACKAGE + '/' in focus.group(1)}
-    # Android 16's current visible-window flag can be true while the older
-    # input-shown request field is false. Require visible IME + current QA
-    # window, rather than treating that older request flag as visibility.
-    state['dismiss'] = state['imeWindowVisible'] is True and state['qaWindowFocused'] is True
     return state
 
 
-def entered_text_matches(node, expected, secret=False):
-    if node.get('focused') != 'true':
+def entered_text_matches(node, expected, secret=False, *, require_focus=True):
+    if require_focus and node.get('focused') != 'true':
         return False
     observed = node.get('text', '')
     return (node.get('password') == 'true' and len(observed) == len(expected)) if secret else observed == expected
@@ -291,7 +287,7 @@ class Journey:
             time.sleep(0.5)
         raise AssertionError(f'Could not find native button {text!r} after bounded scrolling.')
 
-    def dismiss_keyboard_if_visible(self, stage):
+    def read_keyboard_state(self, stage):
         started = time.monotonic()
         try:
             state = keyboard_state(self.adb('shell', 'dumpsys', 'input_method', timeout=5),
@@ -299,13 +295,35 @@ class Journey:
         except (RuntimeError, subprocess.TimeoutExpired):
             state = keyboard_state('', '')
         state['sampleDurationMs'] = round((time.monotonic() - started) * 1000)
-        state['dismiss'] = state['dismiss'] and state['sampleDurationMs'] <= 3000
         # Keep only derived visibility/focus facts. Raw dumps can include
         # editor contents and are unnecessary to diagnose a dismissal choice.
         self.report.setdefault('keyboardChecks', []).append({'stage': stage, 'at': utc_now(), **state})
         self.save_report()
-        if state['dismiss']:
-            self.adb('shell', 'input', 'keyevent', '4')
+        return state
+
+    def finish_text_entry(self, index, value, stage, secret=False):
+        # Both reviewed RN native implementations (0.77 Java and 0.88 Kotlin)
+        # consume single-line ENTER and hide the keyboard. These two actual
+        # fields have no business onSubmitEditing handler. Unlike BACK, ENTER
+        # cannot close MainActivity if Android kills the IME after observation.
+        state = self.read_keyboard_state(stage + '-before-input-submit')
+        require(state['qaWindowFocused'] is True and state['sampleDurationMs'] <= 3000,
+                'The QA window is not freshly focused; input submission refused.')
+        field = self.edit_field(index)
+        require(field.get('package') == PACKAGE and entered_text_matches(field, value, secret),
+                'The focused QA input no longer matches; input submission refused.')
+        self.adb('shell', 'input', 'keyevent', 'KEYCODE_ENTER')
+        for observation in range(8):
+            state = self.read_keyboard_state(stage + '-after-input-submit')
+            field = self.edit_field(index)
+            require(field.get('package') == PACKAGE
+                    and entered_text_matches(field, value, secret, require_focus=False),
+                    'Input contents changed while finishing entry; business submission refused.')
+            if (state['qaWindowFocused'] is True and state['imeWindowVisible'] is False
+                    and state['sampleDurationMs'] <= 3000):
+                return
+            time.sleep(0.2)
+        raise AssertionError('Keyboard readiness was not observed; business submission refused without navigation keys.')
 
     def edit_field(self, index):
         fields = [node for node in self.tree().iter('node') if node.get('class') == 'android.widget.EditText' and bounds(node)]
@@ -762,7 +780,7 @@ class Journey:
         self.tap('Scan Bag QR Code')
         self.wait_text('Camera permission is required for scanning.')
         self.enter_text(0, 'BAG_00523', 'printed_bag_id', 'Printed bag ID')
-        self.dismiss_keyboard_if_visible('manual-bag-entry')
+        self.finish_text_entry(0, 'BAG_00523', 'manual-bag-entry')
         self.report['manualEntryStartedAt'] = utc_now()
         self.tap('Add Bag ID')
         self.tap('Done Scanning')
@@ -877,9 +895,8 @@ class Journey:
         for index, label in enumerate(bag_ids):
             if index:
                 self.tap_node(self.scroll_to('Scan another label'))
-            self.tap('Printed bag ID')
-            self.adb('shell', 'input', 'text', label)
-            self.dismiss_keyboard_if_visible('linked-manual-label')
+            self.enter_text(0, label, 'linked_label', 'Printed bag ID')
+            self.finish_text_entry(0, label, 'linked-manual-label')
             self.tap('Submit Code')
             self.wait_text('Stop details')
             self.scroll_to(label.replace('-', '_') + ' · Manual entry')
@@ -890,7 +907,7 @@ class Journey:
         require(len(inputs) == 1, 'The driver cannot enter the picked-up quantity in the native form.')
         self.tap_node(inputs[0])
         self.adb('shell', 'input', 'text', '2')
-        self.dismiss_keyboard_if_visible('linked-reported-quantity')
+        self.finish_text_entry(0, '2', 'linked-reported-quantity')
         self.diagnostic('16-linked-pickup-draft')
 
         # Disconnect before submitting to compare the exact durable IDs, clocks
