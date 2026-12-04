@@ -413,6 +413,91 @@ class Api24DeviceGuards(unittest.TestCase):
         self.adb = Mock(side_effect=lambda *args, **kwargs: self.values[args])
         self.environment = {'ANDROID_SERIAL': api24.SERIAL}
 
+    def test_failed_fingerprint_read_requires_a_new_success_and_preserves_both_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(api24.time, 'sleep') as sleep:
+            journey = api24.Api24Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            fingerprint_reads = []
+            def run(command, **kwargs):
+                self.assertEqual(command[:3], ['adb', '-s', api24.SERIAL])
+                self.assertEqual(kwargs['timeout'], 10)
+                args = tuple(command[3:])
+                self.assertIn(args, api24.API24_IDENTITY_READS)
+                if args == ('shell', 'getprop', 'ro.build.fingerprint'):
+                    fingerprint_reads.append(True)
+                    if len(fingerprint_reads) == 1:
+                        return subprocess.CompletedProcess(command, 1, b'old-value\x1b\x00', b'native failure')
+                    return subprocess.CompletedProcess(command, 0, b'fresh-api24-image\n', b'')
+                value = self.values[args]
+                return subprocess.CompletedProcess(command, 0, value if isinstance(value, bytes) else value.encode(), b'')
+            with patch.object(api24.subprocess, 'run', side_effect=run) as mocked:
+                report = api24.validate_api24_device(journey.read_device_identity, self.environment)
+            self.assertEqual(report['androidImageFingerprint'], 'fresh-api24-image')
+            self.assertEqual(mocked.call_count, 8)
+            sleep.assert_called_once_with(0.5)
+            saved = json.loads((Path(directory) / 'journey.json').read_text())
+            reads = saved['deviceIdentityReads']
+            self.assertEqual([item['returnCode'] for item in reads[-2:]], [1, 0])
+            self.assertEqual(reads[-2]['stdout'], 'old-value??')
+            self.assertEqual(reads[-2]['stderr'], 'native failure')
+            self.assertEqual(reads[-1]['stdout'], 'fresh-api24-image\n')
+            kernel = next(item for item in reads if item['query'][0] == 'exec-out')
+            self.assertEqual(kernel['stdoutBytes'], len(auxiliary_vector()))
+            self.assertEqual(kernel['stdoutSha256'], api24.hashlib.sha256(auxiliary_vector()).hexdigest())
+
+    def test_three_failed_identity_reads_never_accept_even_expected_output(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(api24.time, 'sleep'), \
+                patch.object(api24.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, b'1\n', b'')) as run:
+            journey = api24.Api24Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            with self.assertRaisesRegex(RuntimeError, 'three bounded read-only attempts'):
+                api24.validate_api24_device(journey.read_device_identity, self.environment)
+            self.assertEqual(run.call_count, 3)
+            self.assertEqual([item['attempt'] for item in journey.report['deviceIdentityReads']], [1, 2, 3])
+            self.assertTrue(all(item['returnCode'] == 1 for item in journey.report['deviceIdentityReads']))
+            self.assertNotIn('androidApi', journey.report)
+
+    def test_successful_wrong_device_identity_fails_without_retry_or_fallback(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(api24.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'0\n', b'')) as run, \
+                patch.object(api24.time, 'sleep') as sleep:
+            journey = api24.Api24Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            with self.assertRaisesRegex(AssertionError, 'Physical devices'):
+                api24.validate_api24_device(journey.read_device_identity, self.environment)
+            self.assertEqual(run.call_count, 1)
+            sleep.assert_not_called()
+
+    def test_only_whitelisted_identity_reads_and_unmodified_binary_output_are_allowed(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(api24.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, auxiliary_vector(), b'')) as run:
+            journey = api24.Api24Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            self.assertEqual(journey.read_device_identity('exec-out', 'cat', '/proc/self/auxv', binary=True), auxiliary_vector())
+            invalid = [('root',), ('shell', 'setprop', 'ro.kernel.qemu', '1'),
+                       ('shell', 'input', 'tap', '50', '50'), ('shell', 'input', 'text', 'unrelated-secret'),
+                       ('shell', 'am', 'start', api24.PACKAGE), ('shell', 'settings', 'put', 'global', 'x', '1'),
+                       ('shell', 'getprop'), ('shell', 'getprop', 'unreviewed.property'),
+                       ('shell', 'iptables', '-I', 'OUTPUT'), ('shell', 'dumpsys', 'input_method')]
+            for args in invalid:
+                with self.subTest(args=args), self.assertRaises(AssertionError):
+                    journey.read_fixed_query(*args)
+            with self.assertRaises(AssertionError):
+                journey.read_device_identity('shell', 'iptables', '-S')
+            with self.assertRaises(AssertionError):
+                journey.read_device_identity('exec-out', 'cat', '/proc/self/auxv')
+            with self.assertRaises(AssertionError):
+                journey.read_device_identity('shell', 'id', '-u', binary=True)
+            self.assertEqual(run.call_count, 1)
+            stored = (Path(directory) / 'journey.json').read_text()
+            self.assertNotIn('unrelated-secret', stored)
+
+    def test_host_command_error_is_recorded_and_cannot_substitute_for_native_identity(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(api24.time, 'sleep'), \
+                patch.object(api24.subprocess, 'run', side_effect=OSError('native tool unavailable')) as run:
+            journey = api24.Api24Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            with self.assertRaises(RuntimeError):
+                journey.read_device_identity('shell', 'getprop', 'ro.build.fingerprint')
+            self.assertEqual(run.call_count, 3)
+            self.assertTrue(all(item['spawnError'] and item['returnCode'] is None
+                and item['stderr'] == 'native tool unavailable' for item in journey.report['deviceIdentityReads']))
+
     def test_only_exact_disposable_api24_device_passes(self):
         report = api24.validate_api24_device(self.adb, self.environment)
         self.assertEqual(report, {'androidApi': 24, 'androidPageSizeBytes': 4096,
@@ -506,7 +591,7 @@ class Api24JourneyGuards(unittest.TestCase):
         methods = [method for _, method in api24.API24_STEPS if method != 'setup']
         self.assertEqual(methods, ['login_and_cache', 'offline_cold_start', 'save_no_bags', 'pending_after_restart',
             'reconnect', 'server_confirmation', 'acknowledged_restart', 'repeated_resume', 'final_assertions'])
-        for method in methods + ['capture_pending_sqlite', 'restart', 'finish_text_entry']:
+        for method in methods + ['capture_pending_sqlite', 'restart', 'finish_text_entry', 'adb']:
             self.assertIs(getattr(api24.Api24Journey, method), getattr(api24.native.Journey, method))
 
     def test_inherited_login_finishes_email_before_fresh_password_entry_and_keeps_server_assertion(self):

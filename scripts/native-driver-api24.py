@@ -29,6 +29,16 @@ KEYBOARD_IME = KEYBOARD_PACKAGE + '/.LatinIME'
 CONTACTS_PERMISSION = 'android.permission.READ_CONTACTS'
 PERMISSION_UI_PACKAGE = 'com.google.android.packageinstaller'
 PERMISSION_RESOURCE_PREFIX = 'com.android.packageinstaller:id/'
+API24_IDENTITY_READS = frozenset((
+    ('shell', 'getprop', 'ro.kernel.qemu'),
+    ('shell', 'getprop', 'ro.build.version.sdk'),
+    ('shell', 'getprop', 'ro.product.cpu.abi'),
+    ('shell', 'id', '-u'),
+    ('shell', 'am', 'get-current-user'),
+    ('exec-out', 'cat', '/proc/self/auxv'),
+    ('shell', 'getprop', 'ro.build.fingerprint'),
+))
+API24_FENCE_READS = frozenset((('shell', 'iptables', '-S'), ('shell', 'ip6tables', '-S')))
 
 API24_STEPS = (
     ('validate_api24_qa_apk_and_emulator', 'setup'),
@@ -120,7 +130,7 @@ def validate_api24_network_fence(ipv4, ipv6, uid):
             'ipv6ReadbackSha256': hashlib.sha256(ipv6.encode()).hexdigest()}
 
 
-def sanitize_api24_fence_output(value):
+def sanitize_api24_read_output(value):
     text = value.decode(errors='replace') if isinstance(value, bytes) else str(value or '')
     text = ''.join(char if char in '\n\t' or 32 <= ord(char) <= 126 else '?' for char in text)
     return text[:16384] + ('\n[truncated]' if len(text) > 16384 else '')
@@ -264,31 +274,51 @@ class Api24Journey(native.Journey):
         super().__init__(options)
         self.report['scope'] = 'API 24 / 4 KiB emulator: real login, offline no-bags queue and restart recovery'
 
-    def read_network_fence(self, binary):
-        require(binary in ('iptables', 'ip6tables'), 'Only the two read-only firewall queries are allowed.')
-        command = ['adb', '-s', SERIAL, 'shell', binary, '-S']
+    def read_fixed_query(self, *args, binary=False):
+        require(args in API24_IDENTITY_READS or args in API24_FENCE_READS,
+                'Only the fixed API 24 identity and firewall reads may be retried.')
+        require(binary is (args == ('exec-out', 'cat', '/proc/self/auxv')),
+                'Only the kernel auxiliary vector uses the unchanged binary reader.')
+        command = ['adb', '-s', SERIAL, *args]
+        record_key = 'networkFenceReads' if args in API24_FENCE_READS else 'deviceIdentityReads'
         for attempt in range(1, 4):
-            record = {'binary': binary, 'operation': '-S', 'attempt': attempt, 'at': utc_now(), 'timeoutSeconds': 10}
+            record = {'query': list(args), 'attempt': attempt, 'at': utc_now(), 'timeoutSeconds': 10}
+            if args in API24_FENCE_READS:
+                record.update(binary=args[1], operation='-S')
             try:
                 result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         timeout=10, check=False)
-                stdout = result.stdout.decode(errors='replace')
+                stdout = result.stdout
                 record.update(returnCode=result.returncode, timedOut=False,
-                              stdout=sanitize_api24_fence_output(result.stdout),
-                              stderr=sanitize_api24_fence_output(result.stderr))
+                              stdout=sanitize_api24_read_output(result.stdout),
+                              stderr=sanitize_api24_read_output(result.stderr))
             except subprocess.TimeoutExpired as error:
-                stdout = ''
+                stdout = error.stdout or b''
                 record.update(returnCode=None, timedOut=True,
-                              stdout=sanitize_api24_fence_output(error.stdout),
-                              stderr=sanitize_api24_fence_output(error.stderr))
-            self.report.setdefault('networkFenceReads', []).append(record)
+                              stdout=sanitize_api24_read_output(error.stdout),
+                              stderr=sanitize_api24_read_output(error.stderr))
+            except OSError as error:
+                stdout = b''
+                record.update(returnCode=None, timedOut=False, spawnError=True,
+                              stdout='', stderr=sanitize_api24_read_output(str(error)))
+            if binary:
+                record.update(stdoutBytes=len(stdout), stdoutSha256=hashlib.sha256(stdout).hexdigest())
+            self.report.setdefault(record_key, []).append(record)
             self.save_report()
             if record['returnCode'] == 0 and not record['timedOut']:
-                return stdout.strip()
+                return stdout if binary else stdout.decode(errors='replace').strip()
             if attempt < 3:
                 time.sleep(0.5)
-        raise RuntimeError(f'API 24 {binary} -S failed after three bounded read-only attempts; '
+        raise RuntimeError(f'API 24 {" ".join(args)} failed after three bounded read-only attempts; '
                            'return code and sanitized stdout/stderr are retained in journey.json.')
+
+    def read_device_identity(self, *args, binary=False):
+        require(args in API24_IDENTITY_READS, 'Only the fixed device preflight reads are allowed here.')
+        return self.read_fixed_query(*args, binary=binary)
+
+    def read_network_fence(self, binary):
+        require(binary in ('iptables', 'ip6tables'), 'Only the two read-only firewall queries are allowed.')
+        return self.read_fixed_query('shell', binary, '-S')
 
     def verify_network_fence(self, uid):
         ipv4 = self.read_network_fence('iptables')
@@ -389,7 +419,7 @@ class Api24Journey(native.Journey):
         self.adb('shell', 'input', 'keyevent', 'KEYCODE_HOME')
 
     def setup(self):
-        self.report.update(validate_api24_device(self.adb))
+        self.report.update(validate_api24_device(self.read_device_identity))
         self.prepare_keyboard_contacts_denial()
         apks = sorted(Path(self.options.apk_dir).glob('*.apk'))
         require(len(apks) == 1, 'Expected exactly one APK from the same-run build artifact.')

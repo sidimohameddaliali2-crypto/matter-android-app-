@@ -82,8 +82,69 @@ def selection_key(actor, order):
     return 'delivery_photo_selection:' + compact([actor, order])
 
 
+ACTION_RETRY_FIELDS = frozenset(('status', 'retries', 'revision', 'error', 'lastAttempt',
+                                'retryable', 'nextAttemptAt', 'lastErrorStatus'))
+GPS_RETRY_FIELDS = frozenset(('attempts', 'nextAttemptAt', 'blocked', 'message'))
+
+
 def immutable_action(item):
-    return {key: item[key] for key in ('id', 'deliveryId', 'action', 'data', 'timestamp', 'operationId', 'revision') if key in item}
+    # Preserve every other key, including future evidence fields. Queue revision
+    # advances on each status write; it is not the identity of the original act.
+    return {key: value for key, value in item.items() if key not in ACTION_RETRY_FIELDS}
+
+
+def retry_counter(value):
+    require(type(value) is int and 0 <= value <= 2**53 - 1, 'Retry bookkeeping has an invalid numeric counter.')
+    return value
+
+
+def retry_clock(value):
+    if value is None:
+        return None
+    require(isinstance(value, str) and value.endswith('Z'), 'Retry bookkeeping has an invalid UTC clock.')
+    try:
+        return native.millis(value)
+    except (ValueError, OverflowError):
+        raise AssertionError('Retry bookkeeping has an invalid UTC clock.') from None
+
+
+def assert_action_retry_progress(before, after):
+    old_revision = retry_counter(before.get('revision', 0))
+    revision = retry_counter(after.get('revision', 0))
+    old_retries = retry_counter(before.get('retries', 0))
+    retries = retry_counter(after.get('retries', 0))
+    require(revision >= old_revision and retries >= old_retries and revision - old_revision >= retries - old_retries,
+            'Retry revision or count regressed or advanced without a status write.')
+    old_attempt, attempt = retry_clock(before.get('lastAttempt')), retry_clock(after.get('lastAttempt'))
+    retry_clock(before.get('nextAttemptAt'))
+    next_attempt = retry_clock(after.get('nextAttemptAt'))
+    require(old_attempt is None or (attempt is not None and attempt >= old_attempt), 'Retry attempt clock regressed or disappeared.')
+    require(attempt is None or attempt >= native.millis(after['timestamp']), 'Retry attempt predates the original submission.')
+    changed = any((key in before, before.get(key)) != (key in after, after.get(key)) for key in ACTION_RETRY_FIELDS)
+    require(not changed or (revision > old_revision and attempt is not None), 'Changed retry state lacks a new revision and attempt clock.')
+    require(after.get('retryable', True) is True and after.get('lastErrorStatus') is None,
+            'An unreachable fixture cannot acknowledge or permanently reject pending work.')
+    require(after.get('error') is None or isinstance(after['error'], str), 'Retry error state is malformed.')
+    if after['status'] == 'failed':
+        require(attempt is not None and next_attempt is not None and next_attempt > attempt,
+                'A failed retry must retain its attempt and future retry clock.')
+    # An interrupted syncing state can retain the previous retry deadline. That
+    # deadline is a scheduling decision, never a replacement occurrence clock.
+
+
+def assert_gps_retry_progress(before, after):
+    old, new = before.get('gpsHistoryState'), after.get('gpsHistoryState')
+    require((old is None or isinstance(old, dict)) and (new is None or isinstance(new, dict)), 'GPS retry metadata is malformed.')
+    old, new = old or {}, new or {}
+    require({key: value for key, value in old.items() if key not in GPS_RETRY_FIELDS}
+            == {key: value for key, value in new.items() if key not in GPS_RETRY_FIELDS}, 'GPS retry metadata changed an unknown evidence field.')
+    old_attempts, attempts = retry_counter(old.get('attempts', 0)), retry_counter(new.get('attempts', 0))
+    old_next, next_attempt = retry_counter(old.get('nextAttemptAt', 0)), retry_counter(new.get('nextAttemptAt', 0))
+    require(attempts >= old_attempts and next_attempt >= old_next, 'GPS retry count or clock regressed.')
+    require(old == new or (attempts > old_attempts and next_attempt > old_next), 'Changed GPS retry state lacks monotonic attempt progress.')
+    require(new.get('blocked', False) is False and (new.get('message') is None or isinstance(new['message'], str)),
+            'Offline GPS retry state is malformed or unexpectedly blocked.')
+    require(attempts == 0 or next_attempt > native.millis(after['gps']['recorded_at']), 'GPS retry deadline predates its retained point.')
 
 
 def action_for(snapshot, order):
@@ -94,6 +155,9 @@ def action_for(snapshot, order):
 
 
 def assert_pending_retention(before, after):
+    require({key: value for key, value in before.items() if key not in ('actions', 'gpsHistoryState')}
+            == {key: value for key, value in after.items() if key not in ('actions', 'gpsHistoryState')},
+            'Upgrade changed retained native evidence outside retry bookkeeping.')
     for key in ('actorId', 'sqlitePath', 'asyncStoragePath', 'photoPath', 'photoSha256', 'photoBytes', 'draft', 'gps'):
         require(before[key] == after[key], 'Upgrade changed pending evidence: ' + key)
     require(before['photoSha256'] == PHOTO_HASH and before['photoBytes'] == 6485, 'Pending synthetic JPEG bytes changed.')
@@ -105,6 +169,14 @@ def assert_pending_retention(before, after):
     require(first == second, 'Upgrade changed original action identities, payloads or submission clocks.')
     require(all(item['status'] in ('pending', 'syncing', 'failed') for item in after['actions']),
             'Offline pending work was incorrectly acknowledged or put under review.')
+    for old, new in zip(sorted(before['actions'], key=lambda item: item['id']), sorted(after['actions'], key=lambda item: item['id'])):
+        assert_action_retry_progress(old, new)
+    assert_gps_retry_progress(before, after)
+
+
+def assert_stopped_install_retention(before, after):
+    require(before == after, 'Stopped APK installation changed native storage, evidence or retry bookkeeping.')
+    assert_pending_retention(before, after)
 
 
 def seed_databases(offline_path, async_path, actor, order, photo_bytes, recorded_at):
@@ -528,7 +600,7 @@ class UpgradeJourney(native.Journey):
         require(self.find_database('matter-offline.db') == self.sqlite_path and self.find_database('RKStorage') == self.async_path,
                 'The replacement package moved or duplicated native storage.')
         self.after_install = self.snapshot('after-install-before-launch')
-        assert_pending_retention(self.before, self.after_install)
+        assert_stopped_install_retention(self.before, self.after_install)
         self.report['installMode'] = 'adb install -r; no uninstall or data clear'
         self.report['sameApplicationUid'] = True
         self.start('candidate-fixture-recovery')

@@ -117,9 +117,89 @@ class PendingEvidenceRetention(unittest.TestCase):
     def test_native_retry_metadata_may_change_but_evidence_cannot(self):
         before = pending_fixture()
         after = copy.deepcopy(before)
-        after['actions'][0].update(status='failed', retries=3, error='Disconnected')
-        after['gpsHistoryState'] = {'attempts': 2}
+        after['actions'][0].update(status='failed', retries=3, revision=6, error='Disconnected', retryable=True,
+                                   lastAttempt='2026-12-04T09:01:00.000Z', nextAttemptAt='2026-12-04T09:02:00.000Z')
+        after['gpsHistoryState'] = {'attempts': 2, 'nextAttemptAt': 1796374920000, 'blocked': False, 'message': 'Disconnected'}
         upgrade.assert_pending_retention(before, after)
+
+    def retrying(self):
+        snapshot = pending_fixture()
+        snapshot['actions'][0].update(status='failed', retries=1, revision=2, error='Disconnected', retryable=True,
+                                      lastAttempt='2026-12-04T09:01:00.000Z', nextAttemptAt='2026-12-04T09:02:00.000Z')
+        snapshot['gpsHistoryState'] = {'attempts': 2, 'nextAttemptAt': 1796374920000, 'blocked': False, 'message': 'Disconnected'}
+        return snapshot
+
+    def test_observed_runtime_progress_preserves_evidence_without_freezing_status_revision(self):
+        before = self.retrying()
+        after = copy.deepcopy(before)
+        after['actions'][0].update(retries=4, revision=8, lastAttempt='2026-12-04T09:03:00.000Z',
+                                   nextAttemptAt='2026-12-04T09:04:00.000Z')
+        after['gpsHistoryState'].update(attempts=3, nextAttemptAt=1796375040000)
+        upgrade.assert_pending_retention(before, after)
+        with self.assertRaisesRegex(AssertionError, 'Stopped APK installation'):
+            upgrade.assert_stopped_install_retention(before, after)
+
+    def test_stopped_install_requires_the_entire_snapshot_to_stay_identical(self):
+        before = self.retrying()
+        upgrade.assert_stopped_install_retention(before, copy.deepcopy(before))
+        changes = [lambda s: s['actions'][0].update(revision=3),
+                   lambda s: s['actions'][0].update(status='syncing'),
+                   lambda s: s['gpsHistoryState'].update(attempts=3),
+                   lambda s: s.update(unexpectedEvidence='new-field')]
+        for change in changes:
+            after = copy.deepcopy(before)
+            change(after)
+            with self.subTest(change=change), self.assertRaisesRegex(AssertionError, 'Stopped APK installation'):
+                upgrade.assert_stopped_install_retention(before, after)
+
+    def test_corrupt_or_replayed_retry_counters_and_clocks_cannot_pass(self):
+        before = self.retrying()
+        changes = [dict(revision=1), dict(retries=0), dict(revision='3'), dict(revision=True), dict(retries=-1),
+                   dict(retries=2), dict(revision=3, lastAttempt=None),
+                   dict(revision=3, lastAttempt='2026-12-04T08:59:00.000Z'),
+                   dict(revision=3, lastAttempt='not-a-clock'),
+                   dict(revision=3, lastAttempt='2026-12-04T09:03:00.000Z'),
+                   dict(revision=3, retryable=False), dict(revision=3, lastErrorStatus=401)]
+        for values in changes:
+            after = copy.deepcopy(before)
+            after['actions'][0].update(values)
+            with self.subTest(values=values), self.assertRaises(AssertionError):
+                upgrade.assert_pending_retention(before, after)
+
+    def test_unknown_action_or_gps_fields_remain_immutable_evidence(self):
+        before = self.retrying()
+        before['actions'][0]['futureEvidence'] = {'original': 'kept'}
+        before['gpsHistoryState']['futureEvidence'] = {'original': 'kept'}
+        for section in ['action', 'gps']:
+            after = copy.deepcopy(before)
+            target = after['actions'][0] if section == 'action' else after['gpsHistoryState']
+            target['futureEvidence'] = {'original': 'changed'}
+            with self.subTest(section=section), self.assertRaises(AssertionError):
+                upgrade.assert_pending_retention(before, after)
+        after = copy.deepcopy(before)
+        after['actions'][0]['serverReceipt'] = {'invented': True}
+        with self.assertRaises(AssertionError):
+            upgrade.assert_pending_retention(before, after)
+
+    def test_interrupted_sync_retains_prior_deadline_but_cannot_rewrite_occurrence(self):
+        before = self.retrying()
+        after = copy.deepcopy(before)
+        after['actions'][0].update(status='syncing', revision=3, error=None, lastAttempt='2026-12-04T09:03:00.000Z')
+        upgrade.assert_pending_retention(before, after)
+        after['actions'][0]['data']['occurredAt'] = after['actions'][0]['lastAttempt']
+        with self.assertRaises(AssertionError):
+            upgrade.assert_pending_retention(before, after)
+
+    def test_gps_retry_bookkeeping_cannot_reset_regress_or_become_unknown(self):
+        before = self.retrying()
+        for values in [None, [], {}, {'attempts': 1}, {'attempts': '3'},
+                       {'attempts': 3, 'nextAttemptAt': 1796374919999},
+                       {'attempts': 2, 'nextAttemptAt': 1796375040000},
+                       {'attempts': 3, 'nextAttemptAt': 1796375040000, 'blocked': True}]:
+            after = copy.deepcopy(before)
+            after['gpsHistoryState'] = values
+            with self.subTest(values=values), self.assertRaises(AssertionError):
+                upgrade.assert_pending_retention(before, after)
 
     def test_missing_duplicate_changed_or_prematurely_acknowledged_action_fails(self):
         before = pending_fixture()
