@@ -12,6 +12,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('api24_recovery', Path(__file__).with_name('native-driver-api24.py'))
@@ -21,6 +22,182 @@ spec.loader.exec_module(api24)
 
 def auxiliary_vector(page_size=4096, entry_format='<QQ'):
     return b''.join(struct.pack(entry_format, *entry) for entry in ((16, 123), (6, page_size), (11, 0), (0, 0)))
+
+
+def keyboard_package_dump(granted=None, flags='', uid='10053'):
+    record = '' if granted is None else '        android.permission.READ_CONTACTS: granted=' + str(granted).lower()
+    if record and flags:
+        record += ', flags=[ ' + flags + ' ]'
+    return ('Packages:\n  Package [com.android.inputmethod.latin] (abc123):\n    userId=' + uid
+            + '\n    requested permissions:\n      android.permission.READ_CONTACTS\n'
+              '    User 0: installed=true hidden=false\n      runtime permissions:\n' + record + '\n')
+
+
+def keyboard_settings_tree(checked=False):
+    return ET.fromstring('<hierarchy><node package="com.android.inputmethod.latin"><node>'
+        '<node resource-id="android:id/title" text="Suggest Contact names" package="com.android.inputmethod.latin" enabled="true" bounds="[50,300][600,400]"/>'
+        '<node class="android.widget.Switch" package="com.android.inputmethod.latin" enabled="true" checkable="true"'
+        ' checked="' + str(checked).lower() + '" bounds="[750,300][950,400]"/>'
+        '</node></node></hierarchy>')
+
+
+def keyboard_permission_tree(checkbox=None):
+    root = ET.fromstring('<hierarchy><node package="com.google.android.packageinstaller">'
+        '<node resource-id="com.android.packageinstaller:id/permission_message"'
+        ' text="Allow Android Keyboard (AOSP) to access your contacts?" package="com.google.android.packageinstaller"'
+        ' enabled="true" bounds="[244,841][916,942]"/>'
+        '<node resource-id="com.android.packageinstaller:id/permission_deny_button" text="DENY"'
+        ' package="com.google.android.packageinstaller" enabled="true" clickable="true" bounds="[648,950][776,1058]"/>'
+        '<node resource-id="com.android.packageinstaller:id/permission_allow_button" text="ALLOW"'
+        ' package="com.google.android.packageinstaller" enabled="true" clickable="true" bounds="[776,950][916,1058]"/>'
+        '</node></hierarchy>')
+    if checkbox is not None:
+        ET.SubElement(root.find('node'), 'node', {'resource-id': api24.PERMISSION_RESOURCE_PREFIX + 'do_not_ask_checkbox',
+            'package': api24.PERMISSION_UI_PACKAGE, 'class': 'android.widget.CheckBox', 'enabled': 'true',
+            'clickable': 'true', 'checkable': 'true', 'checked': str(checkbox).lower(), 'bounds': '[172,900][916,940]'})
+    return root
+
+
+class Api24KeyboardGuards(unittest.TestCase):
+    def test_only_observed_aosp_ime_components_are_accepted(self):
+        for component in (api24.KEYBOARD_IME, api24.KEYBOARD_PACKAGE + '/' + api24.KEYBOARD_PACKAGE + '.LatinIME'):
+            self.assertEqual(api24.validate_api24_keyboard_ime(component), api24.KEYBOARD_IME)
+        for component in ('null', 'com.google.android.inputmethod.latin/.LatinIME',
+                          api24.KEYBOARD_PACKAGE + '/.settings.SettingsActivity', api24.KEYBOARD_IME + '\nother'):
+            with self.subTest(component=component), self.assertRaises(AssertionError):
+                api24.validate_api24_keyboard_ime(component)
+
+    def test_actual_android7_denied_flags_and_missing_initial_record(self):
+        initial = api24.parse_api24_keyboard_permission(keyboard_package_dump(), require_record=False)
+        self.assertIsNone(initial['granted'])
+        self.assertFalse(api24.parse_api24_keyboard_permission(keyboard_package_dump(False))['granted'])
+        first = api24.parse_api24_keyboard_permission(keyboard_package_dump(False, 'USER_SET'))
+        self.assertEqual((first['granted'], first['userSet'], first['userFixed']), (False, True, False))
+        final = api24.parse_api24_keyboard_permission(keyboard_package_dump(False, 'USER_FIXED'))
+        self.assertEqual((final['granted'], final['userSet'], final['userFixed']), (False, False, True))
+        self.assertEqual((final['uid'], final['permission']), (10053, 'android.permission.READ_CONTACTS'))
+
+    def test_wrong_package_profile_permission_uid_or_policy_state_is_rejected(self):
+        dump = keyboard_package_dump(False, 'USER_FIXED')
+        variants = [dump.replace('[com.android.inputmethod.latin]', '[com.matterapp.online.qa]'),
+                    dump.replace('User 0:', 'User 10:'), dump.replace('userId=10053', 'userId=1000'),
+                    dump.replace('READ_CONTACTS', 'READ_CALENDAR'), dump.replace('USER_FIXED', 'SYSTEM_FIXED'),
+                    dump.replace('USER_FIXED', 'USER_FIXED|POLICY_FIXED'), dump + '    userId=10055\n',
+                    dump + '        android.permission.READ_CONTACTS: granted=true, flags=[ USER_SET ]\n',
+                    dump.replace('runtime permissions:', 'install permissions:'),
+                    dump.replace('    User 0:', '    User 10:') + '    User 0: installed=true\n',
+                    keyboard_package_dump()]
+        for value in variants:
+            with self.subTest(value=value), self.assertRaises(AssertionError):
+                api24.parse_api24_keyboard_permission(value)
+
+    def test_dialog_requires_exact_app_permission_resources_and_native_checkbox(self):
+        deny, checkbox = api24.api24_contacts_dialog(keyboard_permission_tree())
+        self.assertEqual(deny.get('text'), 'DENY')
+        self.assertIsNone(checkbox)
+        with self.assertRaises(AssertionError):
+            api24.api24_contacts_dialog(keyboard_permission_tree(), require_checkbox=True)
+        _, checkbox = api24.api24_contacts_dialog(keyboard_permission_tree(False), require_checkbox=True)
+        self.assertEqual(checkbox.get('checked'), 'false')
+        variants = [('permission_message', 'text', 'Allow Matter to access your contacts?'),
+                    ('permission_message', 'text', 'Allow Android Keyboard (AOSP) to access your location?'),
+                    ('permission_message', 'package', 'unrelated.app'),
+                    ('permission_deny_button', 'enabled', 'false'),
+                    ('permission_deny_button', 'text', 'ALLOW'),
+                    ('permission_deny_button', 'bounds', '[0,0][0,0]'),
+                    ('do_not_ask_checkbox', 'class', 'android.widget.Button')]
+        for resource, key, value in variants:
+            root = keyboard_permission_tree(False)
+            node = next(node for node in root.iter('node') if node.get('resource-id') == api24.PERMISSION_RESOURCE_PREFIX + resource)
+            node.set(key, value)
+            with self.subTest(resource=resource, key=key), self.assertRaises(AssertionError):
+                api24.api24_contacts_dialog(root, require_checkbox=True)
+
+    def test_only_the_exact_off_contacts_switch_can_start_the_request(self):
+        self.assertEqual(api24.api24_contacts_preference(keyboard_settings_tree()).get('text'), 'Suggest Contact names')
+        variants = [keyboard_settings_tree(True), ET.fromstring('<hierarchy/>'), keyboard_settings_tree()]
+        variants[-1].find('.//node[@text]').set('package', 'unrelated.app')
+        for root in variants:
+            with self.subTest(xml=ET.tostring(root)), self.assertRaises(AssertionError):
+                api24.api24_contacts_preference(root)
+
+    def preflight(self, directory, persist_fixed=True, default_ime=api24.KEYBOARD_IME, initial_granted=None):
+        journey = api24.Api24Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+        state = {'screen': 'settings', 'flags': '', 'granted': initial_granted, 'checked': None, 'denials': 0}
+        def adb(*args, **kwargs):
+            if args == ('shell', 'settings', 'get', 'secure', 'default_input_method'):
+                return default_ime
+            if args == ('shell', 'dumpsys', 'package', api24.KEYBOARD_PACKAGE):
+                return keyboard_package_dump(state['granted'], state['flags'])
+            if args == ('shell', 'pm', 'revoke', '--user', '0', api24.KEYBOARD_PACKAGE, api24.CONTACTS_PERMISSION):
+                state['granted'] = False
+                return ''
+            if args == ('shell', 'am', 'start', '-W', '-n', api24.KEYBOARD_PACKAGE + '/.settings.SettingsActivity',
+                        '--es', ':android:show_fragment', api24.KEYBOARD_PACKAGE + '.settings.CorrectionSettingsFragment'):
+                return 'Status: ok'
+            if args == ('shell', 'input', 'keyevent', 'KEYCODE_HOME'):
+                return ''
+            raise AssertionError('Unexpected fixture action: ' + str(args))
+        def tree():
+            return keyboard_settings_tree() if state['screen'] == 'settings' else keyboard_permission_tree(state['checked'])
+        def tap(node):
+            resource = node.get('resource-id')
+            if node.get('text') == 'Suggest Contact names':
+                state.update(screen='permission', checked=False if state['flags'] == 'USER_SET' else None)
+            elif resource == api24.PERMISSION_RESOURCE_PREFIX + 'do_not_ask_checkbox':
+                state['checked'] = True
+            elif resource == api24.PERMISSION_RESOURCE_PREFIX + 'permission_deny_button':
+                state.update(screen='settings', granted=False,
+                             flags='USER_FIXED' if state['checked'] and persist_fixed else 'USER_SET',
+                             denials=state['denials'] + 1)
+            else:
+                raise AssertionError('The preflight attempted an unauthorized control.')
+        journey.adb, journey.tree, journey.tap_node, journey.diagnostic = Mock(side_effect=adb), Mock(side_effect=tree), Mock(side_effect=tap), Mock()
+        return journey, state
+
+    def test_two_legitimate_denials_persist_fixed_state_without_any_contacts_grant(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(api24.time, 'sleep'):
+            journey, state = self.preflight(directory)
+            journey.prepare_keyboard_contacts_denial()
+            report = json.loads((Path(directory) / 'journey.json').read_text())
+            self.assertEqual(state['denials'], 2)
+            self.assertEqual(report['keyboardContactsPreflight'], {'ime': api24.KEYBOARD_IME,
+                'package': api24.KEYBOARD_PACKAGE, 'uid': 10053, 'permission': api24.CONTACTS_PERMISSION,
+                'granted': False, 'userSet': False, 'userFixed': True, 'contactsSuggestionsEnabled': False})
+            self.assertEqual([item['userFixed'] for item in report['keyboardContactsDenials']], [False, True])
+            self.assertTrue((Path(directory) / 'api24-keyboard-permissions-before.txt').exists())
+            self.assertIn('USER_FIXED', (Path(directory) / 'api24-keyboard-permissions-after.txt').read_text())
+            calls = [call.args for call in journey.adb.call_args_list]
+            self.assertFalse(any('grant' in call or 'set-permission-flags' in call or api24.PACKAGE in call for call in calls))
+            self.assertFalse(any('PermissionsActivity' in value for call in calls for value in call))
+            self.assertEqual([node.args[0].get('text') for node in journey.tap_node.call_args_list if node.args[0].get('text') == 'ALLOW'], [])
+
+    def test_wrong_ime_or_preexisting_grant_stops_before_any_mutation(self):
+        for values in ({'default_ime': 'foreign.keyboard/.IME'}, {'initial_granted': True}):
+            with tempfile.TemporaryDirectory() as directory, self.subTest(values=values):
+                journey, _ = self.preflight(directory, **values)
+                with self.assertRaises(AssertionError):
+                    journey.prepare_keyboard_contacts_denial()
+                journey.tap_node.assert_not_called()
+                self.assertFalse(any(call.args[:3] in (('shell', 'pm', 'revoke'), ('shell', 'am', 'start'))
+                                     for call in journey.adb.call_args_list))
+
+    def test_failed_fixed_denial_never_proceeds_to_qa_or_reports_success(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(api24.time, 'sleep'):
+            journey, state = self.preflight(directory, persist_fixed=False)
+            with self.assertRaisesRegex(AssertionError, 'persist'):
+                journey.prepare_keyboard_contacts_denial()
+            self.assertEqual(state['denials'], 2)
+            self.assertNotIn('keyboardContactsPreflight', journey.report)
+            self.assertFalse(any(call.args[-1:] == ('KEYCODE_HOME',) for call in journey.adb.call_args_list))
+
+    def test_an_unrelated_window_never_receives_a_preflight_tap(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(api24.time, 'sleep'):
+            journey, _ = self.preflight(directory)
+            journey.tree = Mock(return_value=ET.fromstring('<hierarchy><node package="unrelated.app"/></hierarchy>'))
+            with self.assertRaisesRegex(AssertionError, 'unrelated window'):
+                journey.prepare_keyboard_contacts_denial()
+            journey.tap_node.assert_not_called()
 
 
 class Api24DeviceGuards(unittest.TestCase):
@@ -117,6 +294,9 @@ class Api24JourneyGuards(unittest.TestCase):
         return {'sourceSha': 'a' * 40, 'backendSha': 'b' * 40, 'status': 'passed', 'skipped': 0,
                 'androidApi': 24, 'androidPageSizeBytes': 4096, 'androidAbi': 'x86_64',
                 'androidPageSizeSource': '/proc/self/auxv:AT_PAGESZ',
+                'keyboardContactsPreflight': {'ime': api24.KEYBOARD_IME, 'package': api24.KEYBOARD_PACKAGE,
+                    'permission': api24.CONTACTS_PERMISSION, 'granted': False, 'userFixed': True,
+                    'contactsSuggestionsEnabled': False, 'verifiedAfterQaLaunch': True},
                 'native16KiBValidation': False, 'steps': [{'name': name, 'status': 'passed'}
                     for name, _ in api24.API24_STEPS], 'receipt': {'timelineCount': 1},
                 'processRestarts': [{'before': str(i), 'after': str(i + 1)} for i in range(3)]}
@@ -125,8 +305,31 @@ class Api24JourneyGuards(unittest.TestCase):
         methods = [method for _, method in api24.API24_STEPS if method != 'setup']
         self.assertEqual(methods, ['login_and_cache', 'offline_cold_start', 'save_no_bags', 'pending_after_restart',
             'reconnect', 'server_confirmation', 'acknowledged_restart', 'repeated_resume', 'final_assertions'])
-        for method in methods + ['capture_pending_sqlite', 'restart']:
+        for method in methods + ['capture_pending_sqlite', 'restart', 'finish_text_entry']:
             self.assertIs(getattr(api24.Api24Journey, method), getattr(api24.native.Journey, method))
+
+    def test_inherited_login_finishes_email_before_fresh_password_entry_and_keeps_server_assertion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            journey.info = {'driverA': {'email': 'drivera@example.invalid', 'password': 'synthetic-password'}}
+            journey.tree = Mock(return_value=ET.fromstring('<hierarchy>'
+                '<node class="android.widget.EditText" bounds="[10,10][100,40]"/>'
+                '<node class="android.widget.EditText" bounds="[10,50][100,80]"/></hierarchy>'))
+            events = []
+            journey.tap = Mock(side_effect=lambda *args, **kwargs: events.append(('tap', args[0])))
+            journey.wait_text, journey.collection_list, journey.diagnostic = Mock(), Mock(), Mock()
+            journey.api = Mock(return_value={'requests': [{'method': 'POST', 'path': '/api/auth/login'}]})
+            with patch.object(api24.native.Journey, 'enter_text',
+                              side_effect=lambda index, value, label, placeholder, secret=False: events.append(('enter', label, secret))), \
+                 patch.object(api24.native.Journey, 'finish_text_entry',
+                              side_effect=lambda index, value, stage, secret=False: events.append(('finish', stage, secret))):
+                journey.login_and_cache()
+                self.assertEqual(events, [('enter', 'email', False), ('finish', 'api24-email', False),
+                    ('enter', 'password', True), ('finish', 'login', True), ('tap', 'Sign in')])
+                journey.api.assert_called_once_with('/__fixture__/state')
+                journey.api.return_value = {'requests': []}
+                with self.assertRaisesRegex(AssertionError, 'never reached the real auth route'):
+                    journey.login_and_cache()
 
     def test_all_ten_required_steps_run_in_order_without_skips(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -167,6 +370,10 @@ class Api24JourneyGuards(unittest.TestCase):
             {'sourceSha': 'c' * 40}, {'backendSha': 'c' * 40}, {'status': 'running'}, {'skipped': 1},
             {'androidApi': 36}, {'androidPageSizeBytes': 16384}, {'androidAbi': 'arm64-v8a'},
             {'androidPageSizeSource': 'assumed'},
+            {'keyboardContactsPreflight': {}},
+            {'keyboardContactsPreflight': {**report['keyboardContactsPreflight'], 'userFixed': False}},
+            {'keyboardContactsPreflight': {**report['keyboardContactsPreflight'], 'granted': True}},
+            {'keyboardContactsPreflight': {**report['keyboardContactsPreflight'], 'verifiedAfterQaLaunch': False}},
             {'native16KiBValidation': True}, {'steps': report['steps'][:-1]},
             {'steps': list(reversed(report['steps']))}, {'steps': [report['steps'][0]] * 10},
             {'receipt': {'timelineCount': 2}}, {'processRestarts': [{}, {}]},

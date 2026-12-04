@@ -149,6 +149,106 @@ class PendingEvidenceRetention(unittest.TestCase):
                 upgrade.assert_pending_retention(before, after)
 
 
+class QaDocumentPathGuards(unittest.TestCase):
+    def journey(self, directory):
+        journey = upgrade.UpgradeJourney(SimpleNamespace(results=directory, apk_dir='unused', source_sha='a' * 40, backend_sha='b' * 40))
+        self.addCleanup(journey.temp.cleanup)
+        journey.original_uid = 'package:' + upgrade.native.PACKAGE + ' uid:10123'
+        return journey
+
+    def observed_adb(self, *, declared=None, canonical=None, metadata=None, package_info=None):
+        paths = tuple(value + '/files' for value in upgrade.QA_DATA_DIRS)
+        declared = declared or upgrade.QA_DATA_DIRS[1]
+        canonical = canonical or dict(zip(paths, paths))
+        metadata = metadata or {path: '253:98765:10123:10123:700' for path in paths}
+
+        def adb(*args):
+            if args == ('shell', 'pm', 'list', 'packages', '-U', upgrade.native.PACKAGE):
+                return package_info or 'package:' + upgrade.native.PACKAGE + ' uid:10123'
+            if args == ('shell', 'dumpsys', 'package', upgrade.native.PACKAGE):
+                return '    dataDir=' + declared + '\n'
+            if args[:3] == ('shell', 'readlink', '-f'):
+                return canonical[args[3]]
+            if args[:5] == ('shell', 'stat', '-L', '-c', '%d:%i:%u:%g:%a'):
+                return metadata[args[5]]
+            raise AssertionError('Unexpected document preflight command')
+        return adb
+
+    def test_bind_mount_or_symlink_aliases_preserve_the_package_declared_path(self):
+        paths = tuple(value + '/files' for value in upgrade.QA_DATA_DIRS)
+        for declared in upgrade.QA_DATA_DIRS:
+            for canonical in [dict(zip(paths, paths)), {path: paths[0] for path in paths}]:
+                with self.subTest(declared=declared, canonical=canonical), tempfile.TemporaryDirectory() as directory:
+                    journey = self.journey(directory)
+                    with patch.object(journey, 'adb', side_effect=self.observed_adb(declared=declared, canonical=canonical)):
+                        self.assertEqual(journey.qa_document_directory('before-seed'), declared + '/files')
+                        self.assertEqual(journey.qa_document_directory('after-upgrade'), declared + '/files')
+                    receipt = json.loads((Path(directory) / 'journey.json').read_text())['storagePathChecks'][0]
+                    self.assertTrue(receipt['validated'])
+                    self.assertEqual([item['canonical'] for item in receipt['aliases']], [canonical[path] for path in paths])
+
+    def test_unknown_canonical_path_is_recorded_and_rejected_without_stat_or_seed(self):
+        paths = tuple(value + '/files' for value in upgrade.QA_DATA_DIRS)
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            foreign = '/data/user/0/another.app/files'
+            with patch.object(journey, 'adb', side_effect=self.observed_adb(canonical={paths[0]: foreign})) as adb:
+                with self.assertRaisesRegex(AssertionError, 'Unexpected canonical QA document path'):
+                    journey.qa_document_directory('before-seed')
+            self.assertFalse(any(call.args[:2] == ('shell', 'stat') for call in adb.call_args_list))
+            receipt = json.loads((Path(directory) / 'journey.json').read_text())['storagePathChecks'][0]
+            self.assertEqual(receipt['aliases'][0]['canonical'], foreign)
+            self.assertNotIn('validated', receipt)
+
+    def test_different_device_inode_owner_group_mode_or_unreadable_identity_is_rejected(self):
+        paths = tuple(value + '/files' for value in upgrade.QA_DATA_DIRS)
+        for changed in ['254:98765:10123:10123:700', '253:98766:10123:10123:700',
+                        '253:98765:0:10123:700', '253:98765:10123:10124:700',
+                        '253:98765:10123:10123:777', '', '253:0:10123:10123:700']:
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
+                journey = self.journey(directory)
+                values = {paths[0]: '253:98765:10123:10123:700', paths[1]: changed}
+                with patch.object(journey, 'adb', side_effect=self.observed_adb(metadata=values)), self.assertRaises(AssertionError):
+                    journey.qa_document_directory('before-seed')
+
+    def test_foreign_declared_path_or_changed_package_uid_fails_before_path_access(self):
+        cases = [{'declared': '/data/user/0/another.app'},
+                 {'declared': '/data/user/0/' + upgrade.native.PACKAGE + '/..'},
+                 {'package_info': 'package:' + upgrade.native.PACKAGE + ' uid:10124'},
+                 {'package_info': 'package:another.app uid:10123'}]
+        for values in cases:
+            with self.subTest(values=values), tempfile.TemporaryDirectory() as directory:
+                journey = self.journey(directory)
+                with patch.object(journey, 'adb', side_effect=self.observed_adb(**values)) as adb, self.assertRaises(AssertionError):
+                    journey.qa_document_directory('before-seed')
+                self.assertEqual(adb.call_count, 2)
+
+    def test_update_cannot_replace_the_original_directory_or_change_its_declared_uri_base(self):
+        paths = tuple(value + '/files' for value in upgrade.QA_DATA_DIRS)
+        for changes in [{'metadata': {path: '253:98766:10123:10123:700' for path in paths}},
+                        {'declared': upgrade.QA_DATA_DIRS[0]}]:
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as directory:
+                journey = self.journey(directory)
+                with patch.object(journey, 'adb', side_effect=self.observed_adb()):
+                    journey.qa_document_directory('before-seed')
+                with patch.object(journey, 'adb', side_effect=self.observed_adb(**changes)), self.assertRaisesRegex(AssertionError, 'app update'):
+                    journey.qa_document_directory('after-upgrade')
+
+    def test_invalid_preflight_stops_before_any_database_seed_or_native_file_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            with patch.object(journey, 'stop'), \
+                 patch.object(journey, 'qa_document_directory', side_effect=AssertionError('invalid path')), \
+                 patch.object(journey, 'find_database') as find, patch.object(upgrade, 'seed_databases') as seed, \
+                 patch.object(journey, 'replace_seed_database') as replace, patch.object(journey, 'adb') as adb:
+                with self.assertRaisesRegex(AssertionError, 'invalid path'):
+                    journey.seed_fixtures()
+            find.assert_not_called()
+            seed.assert_not_called()
+            replace.assert_not_called()
+            adb.assert_not_called()
+
+
 class ActualSqliteSeedPreservation(unittest.TestCase):
     def databases(self, directory):
         offline = Path(directory) / 'matter-offline.db'
