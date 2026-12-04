@@ -12,6 +12,7 @@ import { driverService } from '../services/driverService';
 import { colors } from '../theme/matterTheme';
 import logger from '../utils/logger';
 import { IS_STAGING_BUILD } from '../services/buildEnvironment';
+import { deliveryDetailsTarget } from '../navigation/deliveryNavigation';
 import {
   distanceMeters,
   bearing,
@@ -410,10 +411,7 @@ export default function RouteNavigatorScreen({ navigation }) {
 
   const handleCompleteStop = useCallback(() => {
     if (!activeStop) return;
-    navigation.navigate('Deliveries', {
-      screen: 'DeliveryDetails',
-      params: { deliveryId: activeStop.delivery._id, delivery: activeStop.delivery }
-    });
+    navigation.navigate('Deliveries', deliveryDetailsTarget(activeStop.delivery._id, activeStop.delivery));
   }, [activeStop, navigation]);
 
   // ---- progress along the current route (real GPS, not simulated) ----

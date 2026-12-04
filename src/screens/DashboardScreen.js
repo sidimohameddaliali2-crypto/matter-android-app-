@@ -12,6 +12,7 @@ import DeliveryDataNotice from '../components/DeliveryDataNotice';
 import MatterLogo from '../components/MatterLogo';
 import NotificationsModal from '../components/NotificationsModal';
 import { colors } from '../theme/matterTheme';
+import { deliveryDetailsTarget } from '../navigation/deliveryNavigation';
 
 const DashboardScreen = ({ navigation }) => {
   const dispatch = useDispatch();
@@ -171,10 +172,7 @@ const DashboardScreen = ({ navigation }) => {
         <TouchableOpacity
           style={styles.nextCard}
           activeOpacity={0.85}
-          onPress={() => navigation?.navigate('Deliveries', {
-            screen: 'DeliveryDetails',
-            params: { deliveryId: nextStop._id, delivery: nextStop },
-          })}
+          onPress={() => navigation?.navigate('Deliveries', deliveryDetailsTarget(nextStop._id, nextStop))}
         >
           <View style={styles.nextCardRow}>
             <Text style={styles.nextCardTitle} numberOfLines={1}>

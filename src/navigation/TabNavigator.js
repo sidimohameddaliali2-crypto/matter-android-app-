@@ -4,6 +4,7 @@ import { createStackNavigator } from '@react-navigation/stack';
 import { getFocusedRouteNameFromRoute } from '@react-navigation/native';
 import MatterNavIcon from '../components/MatterNavIcon';
 import { colors } from '../theme/matterTheme';
+import { deliveryTabListeners } from './deliveryNavigation';
 
 // Import screens
 import DashboardScreen from '../screens/DashboardScreen';
@@ -19,7 +20,7 @@ const Tab = createBottomTabNavigator();
 const DeliveryStack = createStackNavigator();
 
 const DeliveryStackNavigator = () => (
-  <DeliveryStack.Navigator screenOptions={{ headerShown: false }}>
+  <DeliveryStack.Navigator initialRouteName="DeliveriesList" screenOptions={{ headerShown: false }}>
     <DeliveryStack.Screen 
       name="DeliveriesList" 
       component={DeliveriesScreen}
@@ -96,6 +97,7 @@ const TabNavigator = () => {
       <Tab.Screen
         name="Deliveries"
         component={DeliveryStackNavigator}
+        listeners={deliveryTabListeners}
         options={({ route }) => ({
           tabBarLabel: 'Delivery',
           tabBarStyle: shouldHideTabBar(route)

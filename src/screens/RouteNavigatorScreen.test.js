@@ -274,6 +274,7 @@ describe('Route Navigator — full simulated driver session', () => {
 
     expect(navigation.navigate).toHaveBeenCalledWith('Deliveries', {
       screen: 'DeliveryDetails',
+      initial: false,
       params: { deliveryId: REAL_DELIVERY._id, delivery: expect.objectContaining({ _id: REAL_DELIVERY._id }) }
     });
   });
@@ -319,6 +320,7 @@ describe('Route Navigator — full simulated driver session', () => {
 
     expect(navigation.navigate).toHaveBeenCalledWith('Deliveries', {
       screen: 'DeliveryDetails',
+      initial: false,
       params: { deliveryId: REAL_DELIVERY._id, delivery: expect.objectContaining({ _id: REAL_DELIVERY._id }) }
     });
   });

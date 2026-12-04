@@ -100,7 +100,7 @@ test('notification taps record inbox item and navigate to delivery', async () =>
   const handler = notificationService.addNotificationResponseListener.mock.calls[0][0];
   await act(async () => handler({ notification: { request: { identifier: 'one', content: { title: 'Assigned', data: { type: 'delivery_created', deliveryId: 'a' } } } } }));
   expect(store.getState().notifications.items[0].read).toBe(true);
-  expect(navigate).toHaveBeenCalledWith('Main', { screen: 'Deliveries', params: { screen: 'DeliveryDetails', params: { deliveryId: 'a' } } });
+  expect(navigate).toHaveBeenCalledWith('Main', { screen: 'Deliveries', params: { screen: 'DeliveryDetails', initial: false, params: { deliveryId: 'a' } } });
 });
 test('removed delivery notification records item without navigating', async () => {
   const store = configureStore({ reducer: { notifications: notificationsReducer } });

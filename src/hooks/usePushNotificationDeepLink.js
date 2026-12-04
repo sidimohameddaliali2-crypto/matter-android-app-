@@ -3,6 +3,7 @@ import { useDispatch } from 'react-redux';
 import * as Notifications from 'expo-notifications';
 import { notificationService } from '../services/notificationService';
 import { navigate } from '../navigation/navigationRef';
+import { deliveryDetailsTarget } from '../navigation/deliveryNavigation';
 import { addNotification } from '../store/notificationsSlice';
 import logger from '../utils/logger';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -38,7 +39,7 @@ const buildHandleResponse = (dispatch) => async (response) => {
 
     navigate('Main', {
       screen: 'Deliveries',
-      params: { screen: 'DeliveryDetails', params: { deliveryId: data.deliveryId } },
+      params: deliveryDetailsTarget(data.deliveryId),
     });
   } catch (error) {
     logger.warn('⚠️ usePushNotificationDeepLink: failed to handle tap:', error?.message || error);

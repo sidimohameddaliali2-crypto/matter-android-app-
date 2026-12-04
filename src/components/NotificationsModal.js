@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react';
+import { deliveryDetailsTarget } from '../navigation/deliveryNavigation';
 import { View, Text, Modal, TouchableOpacity, FlatList } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useDispatch, useSelector } from 'react-redux';
@@ -41,7 +42,7 @@ const NotificationsModal = ({ visible, onClose }) => {
     if (item.deliveryId && item.type !== 'delivery_removed') {
       navigate('Main', {
         screen: 'Deliveries',
-        params: { screen: 'DeliveryDetails', params: { deliveryId: item.deliveryId } },
+        params: deliveryDetailsTarget(item.deliveryId),
       });
     }
   };
