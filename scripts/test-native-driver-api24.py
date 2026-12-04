@@ -11,7 +11,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
@@ -574,6 +574,38 @@ class Api24JourneyGuards(unittest.TestCase):
     def journey(self, directory):
         return api24.Api24Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
 
+    def test_door_camera_declines_only_focused_optional_location_request(self):
+        prompt = ET.fromstring('<hierarchy><node package="com.google.android.gms" resource-id="com.google.android.gms:id/message" '
+                               'text="For a better experience, turn on device location, which uses Google’s location service. " /></hierarchy>')
+        for resource, caption in [('button2', 'NO THANKS'), ('button1', 'OK')]:
+            ET.SubElement(prompt, 'node', {'package': 'com.google.android.gms', 'resource-id': 'android:id/' + resource,
+                          'text': caption, 'class': 'android.widget.Button', 'enabled': 'true', 'clickable': 'true',
+                          'bounds': '[100,100][200,200]'})
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            journey.report['androidApi'] = 24
+            with patch.object(journey, 'read_tree', return_value=prompt), patch.object(journey, 'adb') as adb:
+                self.assertIs(journey.tree(), prompt)
+                adb.assert_not_called()
+            journey.report['steps'] = [{'name': 'explicit_no_bags_saved_offline', 'status': 'running'}]
+            camera = ET.Element('hierarchy')
+            focus = 'mCurrentFocus=Window{abc u0 com.google.android.gms/com.google.android.location.settings.LocationSettingsCheckerActivity}'
+            with patch.object(journey, 'read_tree', side_effect=[prompt, prompt, prompt, camera]), \
+                 patch.object(journey, 'adb', side_effect=['mCurrentFocus=null', focus]), patch.object(journey, 'tap_node') as tap:
+                self.assertIs(journey.tree(), prompt)
+                tap.assert_not_called()
+                self.assertIs(journey.tree(), camera)
+                tap.assert_called_once_with(prompt[1])
+                self.assertEqual(journey.report['optionalLocationChoice'], 'NO THANKS')
+            for key, value in [('text', 'ALLOW'), ('package', 'other.package'), ('enabled', 'false')]:
+                wrong = copy.deepcopy(prompt)
+                wrong[1].set(key, value)
+                with self.subTest(key=key), self.assertRaises(AssertionError):
+                    api24.optional_location_decline(wrong)
+            unrelated = copy.deepcopy(prompt)
+            unrelated[0].set('text', 'Some other prompt')
+            self.assertIsNone(api24.optional_location_decline(unrelated))
+
     def receipt(self):
         return {'sourceSha': 'a' * 40, 'backendSha': 'b' * 40, 'status': 'passed', 'skipped': 0,
                 'androidApi': 24, 'androidPageSizeBytes': 4096, 'androidAbi': 'x86_64',
@@ -604,8 +636,11 @@ class Api24JourneyGuards(unittest.TestCase):
             events = []
             journey.tap = Mock(side_effect=lambda *args, **kwargs: events.append(('tap', args[0])))
             journey.wait_text, journey.collection_list, journey.diagnostic = Mock(), Mock(), Mock()
+            login = {'method': 'POST', 'path': '/api/auth/login'}
+            roster = {'method': 'GET', 'path': '/api/deliveries/driver/today'}
+            baseline = {'requests': [login, roster]}
+            journey.api = Mock(side_effect=[baseline, {'requests': baseline['requests'] + [login, roster]}])
             journey.verify_tab_bar_geometry = Mock(side_effect=lambda stage: events.append(('tab_bounds', stage)))
-            journey.api = Mock(return_value={'requests': [{'method': 'POST', 'path': '/api/auth/login'}]})
             with patch.object(api24.native.Journey, 'enter_text',
                               side_effect=lambda index, value, label, placeholder, secret=False: events.append(('enter', label, secret))), \
                  patch.object(api24.native.Journey, 'finish_text_entry',
@@ -614,10 +649,12 @@ class Api24JourneyGuards(unittest.TestCase):
                 self.assertEqual(events, [('enter', 'email', False), ('finish', 'api24-email', False),
                     ('enter', 'password', True), ('finish', 'login', True), ('tap', 'Sign in'), ('tab_bounds', '02-online')])
                 journey.verify_tab_bar_geometry.assert_called_once_with('02-online')
-                journey.api.assert_called_once_with('/__fixture__/state')
-                journey.api.return_value = {'requests': []}
-                with self.assertRaisesRegex(AssertionError, 'never reached the real auth route'):
-                    journey.login_and_cache()
+                self.assertEqual(journey.api.call_args_list, [call('/__fixture__/state'), call('/__fixture__/state')])
+                for fresh, error in (([roster], 'No new native login POST'), ([login], 'authorized driver roster')):
+                    with self.subTest(fresh=fresh):
+                        journey.api.side_effect = [baseline, {'requests': baseline['requests'] + fresh}]
+                        with self.assertRaisesRegex(AssertionError, error):
+                            journey.login_and_cache()
 
     def test_all_ten_required_steps_run_in_order_without_skips(self):
         with tempfile.TemporaryDirectory() as directory:

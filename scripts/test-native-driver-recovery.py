@@ -30,12 +30,14 @@ class NativeRecoveryAssertions(unittest.TestCase):
         self.saved = '2026-12-04T09:00:02.000Z'
         self.reconnected = '2026-12-04T09:02:00.000Z'
         self.state = {'deliveries': [{'_id': 'collection-a', 'status': 'completed', 'completedAt': self.attempt,
-                        'collectionDetails': {'noBagsAvailable': True, 'collectedAt': None, 'attemptedAt': self.attempt,
+                        'collectionDetails': {'noBagsAvailable': True, 'collectedPhotoUrl': '/uploads/door.jpg', 'collectedAt': None, 'attemptedAt': self.attempt,
                             'completionReceipt': {'eventId': 'collection:test-event', 'actor': 'driver-a',
                               'noBagsAvailable': True, 'occurredAt': self.attempt, 'receivedAt': '2026-12-04T09:02:01.000Z'}},
+                        'proof': {'photoSource': 'camera'},
                         'timeline': [{'operationId': 'collection:test-event', 'newValues': {'noBagsAvailable': True}}]}],
-                      'bags': copy.deepcopy(self.bags), 'reviews': [], 'photoReceipts': [], 'uploadedObjects': 0,
-                      'requests': [{'method': 'POST', 'path': '/api/deliveries/collection-a/collect'}]}
+                      'bags': copy.deepcopy(self.bags), 'reviews': [], 'photoReceipts': [{'orderId': 'collection-a', 'actor': 'driver-a',
+                          'url': '/uploads/door.jpg', 'clientId': 'photo-1'}], 'uploadedObjects': 1,
+                      'requests': [{'method': 'POST', 'path': '/api/deliveries/collection-a/collect/v3'}]}
 
     def check(self):
         return native.assert_receipt(self.state, self.info, self.bags, self.attempt, self.saved, self.reconnected)
@@ -60,7 +62,7 @@ class NativeRecoveryAssertions(unittest.TestCase):
             self.check()
 
     def test_receipt_must_match_exact_native_sqlite_event_and_clock(self):
-        pending = {'eventId': 'collection:test-event', 'occurredAt': self.attempt}
+        pending = {'eventId': 'collection:test-event', 'occurredAt': self.attempt, 'photoId': 'photo-1'}
         native.assert_receipt(self.state, self.info, self.bags, self.attempt, self.saved, self.reconnected, pending)
         pending['eventId'] = 'collection:another-event'
         with self.assertRaisesRegex(AssertionError, 'exact event ID/time'):
@@ -80,6 +82,12 @@ class NativeRecoveryAssertions(unittest.TestCase):
         self.state['deliveries'][0]['collectionDetails']['collectedAt'] = self.attempt
         with self.assertRaisesRegex(AssertionError, 'pickup'):
             self.check()
+
+    def test_missing_or_foreign_door_photo_fails(self):
+        for receipts in ([], [{**self.state['photoReceipts'][0], 'orderId': 'other-stop'}]):
+            with self.subTest(receipts=receipts), self.assertRaisesRegex(AssertionError, 'door photo|Door photo'):
+                self.state['photoReceipts'] = receipts
+                self.check()
 
     def test_changed_custody_fails(self):
         self.state['bags'][0]['custodyVersion'] = 2
@@ -153,7 +161,8 @@ class NativeHarnessGuards(unittest.TestCase):
             journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
             for method in methods:
                 setattr(journey, method, lambda: None)
-            journey.run()
+            with patch.dict(os.environ, PAIRED_COLLECTIONS_BROWSER='0'):
+                journey.run()
             report = json.loads((Path(directory) / 'journey.json').read_text())
             self.assertEqual(report['status'], 'passed')
             self.assertEqual(report['skipped'], 0)
@@ -161,6 +170,96 @@ class NativeHarnessGuards(unittest.TestCase):
             self.assertTrue(all(step['status'] == 'passed' for step in report['steps']))
             self.assertEqual(report['steps'][10]['name'], 'denied_camera_manual_entry_offline')
             self.assertEqual(report['steps'][-1]['name'], 'manual_acknowledgement_survives_restart')
+
+    def test_paired_mode_requires_multi_bag_after_all_existing_recovery_steps(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, PAIRED_COLLECTIONS_BROWSER='1'):
+            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            with patch.object(journey, 'step') as step:
+                journey.run()
+            names = [call.args[0] for call in step.call_args_list]
+            self.assertEqual(len(names), 16)
+            self.assertEqual(names[-2:], ['manual_acknowledgement_survives_restart', 'paired_multi_bag'])
+
+    def test_paired_location_accuracy_uses_one_focused_emulator_choice_and_requires_enabled_location(self):
+        def prompt(package='com.google.android.gms', message=None):
+            root = ET.Element('hierarchy')
+            ET.SubElement(root, 'node', {'package': package, 'resource-id': package + ':id/message',
+                'text': message or 'For a better experience, your device will need to use Location Accuracy '})
+            for detail in ('Device location', 'Location Accuracy, which provides more accurate location for apps and services.'):
+                ET.SubElement(root, 'node', {'package': package, 'resource-id': package + ':id/text', 'text': detail})
+            ET.SubElement(root, 'node', {'package': package, 'resource-id': 'android:id/button1', 'text': 'Turn on',
+                'class': 'android.widget.Button', 'enabled': 'true', 'clickable': 'true', 'bounds': '[10,10][80,40]'})
+            return root
+
+        def app(label):
+            root = ET.Element('hierarchy')
+            ET.SubElement(root, 'node', {'package': native.PACKAGE, 'content-desc': label,
+                'enabled': 'true', 'clickable': 'true', 'bounds': '[80,80][160,140]'})
+            return root
+
+        focus = '  mCurrentFocus=Window{abc u0 com.google.android.gms/com.google.android.location.settings.LocationSettingsCheckerActivity}'
+        with tempfile.TemporaryDirectory() as directory:
+            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            journey.report['steps'].append({'name': 'paired_multi_bag', 'status': 'running'})
+            frames = [app('Take delivery photo'), prompt('another.app'), prompt(message='Different settings'),
+                      prompt(), prompt(), prompt(), prompt(), app('Use Photo'), app('Stop details')]
+            with patch.object(journey, 'read_tree', side_effect=frames), patch.object(journey, 'tap_node') as tap, \
+                 patch.object(journey, 'adb', side_effect=['1', 'mCurrentFocus=null', '1', focus, 'true']) as adb, \
+                 patch.object(native.time, 'sleep'):
+                journey.capture_paired_photo('Take delivery photo')
+                self.assertEqual([native.labels(c.args[0]) for c in tap.call_args_list],
+                                 [['Take delivery photo'], ['Turn on'], ['Use Photo']])
+                adb.assert_called_with('shell', 'cmd', 'location', 'is-location-enabled', '--user', '0')
+            self.assertEqual(journey.report['pairedEmulatorLocation'], {'choice': 'Turn on', 'deviceLocationEnabled': True})
+            with patch.object(journey, 'read_tree', return_value=prompt()), patch.object(journey, 'tap_node') as tap:
+                with self.assertRaisesRegex(AssertionError, 'requested Location Accuracy again'):
+                    journey.tree()
+                for step in ({'name': 'native_login_and_cached_work', 'status': 'running'},
+                             {'name': 'paired_multi_bag', 'status': 'failed'}):
+                    journey.report['steps'][-1] = step
+                    self.assertIsNotNone(native.location_accuracy_turn_on(journey.tree()))
+                tap.assert_not_called()
+            journey.report['steps'][-1] = {'name': 'paired_multi_bag', 'status': 'running'}
+            del journey.report['pairedEmulatorLocation']
+            with patch.object(journey, 'read_tree', return_value=prompt()), patch.object(journey, 'tap_node') as tap, \
+                 patch.object(journey, 'adb', return_value='0'), self.assertRaisesRegex(AssertionError, 'disposable'):
+                journey.tree()
+            tap.assert_not_called()
+            with patch.object(journey, 'read_tree', side_effect=[prompt(), prompt(), app('Use Photo')]), \
+                 patch.object(journey, 'tap_node'), patch.object(journey, 'adb', side_effect=['1', focus, 'false']), \
+                 self.assertRaisesRegex(AssertionError, 'remained disabled'):
+                journey.tree()
+
+    def test_postfailure_diagnostics_match_original_owner_and_emit_only_safe_transport_facts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            journey.paired_diagnostic_identity = ('pickup', 'driver', 'action', 'photo', 1)
+            upload = {'method': 'POST', 'path': '/api/upload/delivery-photo'}
+            state = {'requests': [upload, upload], 'deliveries': [{'_id': 'pickup'}], 'photoReceipts': []}
+            item = {'deliveryId': 'pickup', 'operationId': 'action', 'data': {'photo': {'clientId': 'photo'}},
+                    'status': 'failed', 'retryable': True, 'error': 'SENSITIVE SERVER DETAIL', 'lastErrorStatus': 503}
+            with patch.object(journey, 'api', return_value=state), patch.object(journey, 'adb'), patch.object(
+                journey, 'read_paired_outbox', return_value={'accountKey': 'delivery_sync_queue:driver', 'item': item}
+            ):
+                journey.paired_failure_diagnostics()
+                self.assertEqual(journey.report['pairedFailureDiagnostics'], {
+                    'photoPosts': 1, 'pickupPosts': 0, 'originalPhotoReceipt': False, 'originalPickupReceipt': False,
+                    'originalReviewReceipt': False, 'queueState': 'failed', 'retryable': True, 'uploadUrlSaved': False,
+                    'httpStatus': 503, 'errorKind': 'other'})
+                self.assertNotIn('SENSITIVE', json.dumps(journey.report))
+                item['operationId'] = 'another-owner-action'
+                with self.assertRaisesRegex(AssertionError, 'queue identity differs'):
+                    journey.paired_failure_diagnostics()
+                self.assertNotIn('queueState', journey.report['pairedFailureDiagnostics'])
+
+    def test_incorrect_paired_pickup_stops_before_permission_change_or_ready_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            journey.info = {'successPickup': {'id': 'a' * 24, 'customerName': 'Paired Multi Bag', 'bagIds': ['BAG-00821']}}
+            with patch.object(journey, 'adb') as adb, self.assertRaisesRegex(AssertionError, 'exact synthetic'):
+                journey.paired_multi_bag()
+            adb.assert_not_called()
+            self.assertFalse((Path(directory) / 'phone-multibag-ready.json').exists())
 
     def test_early_setup_failure_retains_stage_and_exit_without_dumping_environment(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -493,6 +592,70 @@ class NativeTextEntryGuards(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, 'Input contents changed'):
                     journey.finish_text_entry(0, 'BAG_00523', 'manual-bag-entry')
             adb.assert_called_once_with('shell', 'input', 'keyevent', 'KEYCODE_ENTER')
+
+    def login_form(self, driver, focused=False, extra_character=False, wrong_email=False):
+        root = ET.Element('hierarchy')
+        for node in [self.node('incorrect' if wrong_email else driver['email'], False),
+                     self.node('•' * (len(driver['password']) + int(extra_character)), not focused, True)]:
+            node.set('package', native.PACKAGE)
+            root.append(node)
+        ET.SubElement(root, 'node', {'package': native.PACKAGE, 'content-desc': 'Sign in',
+            'clickable': 'true', 'focusable': 'true', 'enabled': 'true',
+            'focused': str(focused).lower(), 'bounds': '[64,1214][1016,1326]'})
+        return root
+
+    def test_keyboard_covered_sign_in_activates_only_the_focused_button_with_rechecked_inputs(self):
+        driver = {'email': 'drivera@example.invalid', 'password': 'synthetic-password'}
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            with patch.object(journey, 'tree', side_effect=[self.login_form(driver), self.login_form(driver, True)]), \
+                 patch.object(journey, 'adb') as adb, patch.object(journey, 'tap_node') as tap:
+                journey.activate_native_sign_in(driver)
+                self.assertEqual([c.args[-1] for c in adb.call_args_list], ['KEYCODE_TAB', 'KEYCODE_DPAD_CENTER'])
+                tap.assert_not_called()
+            for form in (self.login_form(driver, True, extra_character=True), self.login_form(driver, True, wrong_email=True)):
+                with patch.object(journey, 'tree', return_value=form), patch.object(journey, 'adb') as adb:
+                    with self.assertRaisesRegex(AssertionError, 'inputs changed'):
+                        journey.activate_native_sign_in(driver)
+                    adb.assert_not_called()
+            with patch.object(journey, 'tree', return_value=self.login_form(driver)), patch.object(journey, 'adb') as adb:
+                with self.assertRaisesRegex(AssertionError, 'did not acquire keyboard focus'):
+                    journey.activate_native_sign_in(driver)
+                self.assertEqual([c.args[-1] for c in adb.call_args_list], ['KEYCODE_TAB'] * 4)
+
+    def test_standalone_login_requires_both_new_untagged_login_and_authorized_roster_requests(self):
+        driver = {'email': 'drivera@example.invalid', 'password': 'synthetic-password'}
+        login = {'method': 'POST', 'path': '/api/auth/login'}
+        roster = {'method': 'GET', 'path': '/api/deliveries/driver/today'}
+        for fresh, error in (([login, roster], None), ([roster], 'No new native login'), ([login], 'authorized driver roster')):
+            with self.subTest(fresh=fresh), tempfile.TemporaryDirectory() as directory:
+                journey = self.journey(directory)
+                journey.info = {'driverA': driver}
+                with patch.dict(os.environ, {'PAIRED_COLLECTIONS_BROWSER': '0'}), \
+                     patch.object(journey, 'tree', return_value=self.login_form(driver)), patch.object(journey, 'enter_text'), \
+                     patch.object(journey, 'finish_text_entry'), patch.object(journey, 'tap'), patch.object(journey, 'wait_text'), \
+                     patch.object(journey, 'verify_tab_bar_geometry'), patch.object(journey, 'collection_list'), patch.object(journey, 'diagnostic'), \
+                     patch.object(journey, 'api', side_effect=[{'requests': [login, roster]}, {'requests': [login, roster] + fresh}]):
+                    if error:
+                        with self.assertRaisesRegex(AssertionError, error):
+                            journey.login_and_cache()
+                    else:
+                        journey.login_and_cache()
+
+    def test_a_previous_driver_login_and_a_new_web_login_do_not_prove_native_sign_in(self):
+        previous_driver = {'method': 'POST', 'path': '/api/auth/login', 'syntheticDriverLogin': True}
+        web_login = {**previous_driver, 'syntheticDriverLogin': False}
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            journey.info = {'driverA': {'email': 'drivera@example.invalid', 'password': 'synthetic-password'}}
+            with patch.object(journey, 'enter_text'), patch.object(journey, 'activate_native_sign_in'), \
+                 patch.object(journey, 'api', side_effect=[{'requests': [previous_driver]},
+                     {'requests': [previous_driver, web_login]}]), \
+                 patch.object(native.time, 'monotonic', side_effect=[0, 1, 46]), patch.object(native.time, 'sleep'), \
+                 patch.object(journey, 'wait_text') as wait_text:
+                with self.assertRaisesRegex(AssertionError, 'no new driver login POST'):
+                    journey.paired_login_and_cache()
+                wait_text.assert_not_called()
 
     def test_exact_readback_rejects_the_observed_dropped_first_character(self):
         self.assertFalse(native.entered_text_matches(self.node('rivera@example.invalid'), 'drivera@example.invalid'))

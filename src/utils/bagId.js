@@ -56,7 +56,8 @@ export const returnClockForReplay = (data, queuedAt) => {
 
 // Only a server response containing an exception receipt confirms that ops has it.
 export const hasBagExceptions = response => Array.isArray(response?.bagExceptions) && response.bagExceptions.length > 0;
-export const bagReviewResponse = error => error?.response?.status === 409 && hasBagExceptions(error.response.data)
+export const bagReviewResponse = error => error?.response?.status === 409 && (hasBagExceptions(error.response.data) ||
+  (error.response.data?.collectionOpen === true && error.response.data?.data?.delivery?.collectionDetails?.syncReview?.eventId))
   ? error.response.data : null;
 
 export default { isBagCode, toBagResourceId, toBagScanCode };

@@ -7,7 +7,7 @@ import { useFocusEffect, useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useDispatch, useSelector } from 'react-redux';
 import Svg, { Path } from 'react-native-svg';
-import { fetchDriverDeliveries } from '../store/deliveriesSlice';
+import { refreshDriverWorklist } from '../store/deliveriesSlice';
 import { useAuth } from '../contexts/AuthContext';
 import { driverService } from '../services/driverService';
 import { colors } from '../theme/matterTheme';
@@ -258,7 +258,7 @@ export default function RouteNavigatorScreen({ navigation }) {
   // in practice, only a full logout/login actually cleared it.
   useFocusEffect(
     useCallback(() => {
-      if (driverId) dispatch(fetchDriverDeliveries(driverId));
+      if (driverId) dispatch(refreshDriverWorklist(driverId)).catch(() => {});
     }, [driverId, dispatch])
   );
 

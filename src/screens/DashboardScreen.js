@@ -4,7 +4,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useDispatch, useSelector } from 'react-redux';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../contexts/AuthContext';
-import { fetchDriverDeliveries } from '../store/deliveriesSlice';
+import { refreshDriverWorklist } from '../store/deliveriesSlice';
 import { isAvailableDeliveryDay } from '../utils/uaeTime';
 import logger from '../utils/logger';
 import PendingHandovers from '../components/PendingHandovers';
@@ -52,10 +52,10 @@ const DashboardScreen = ({ navigation }) => {
   const loadData = async () => {
     try {
       const driverId = driverProfile?.id || user?.id || user?._id;
-      logger.log('📊 Redux DashboardScreen: Dispatching fetchDriverDeliveries for:', driverId);
+      logger.log('📊 Redux DashboardScreen: Dispatching refreshDriverWorklist for:', driverId);
       
       if (driverId) {
-        await dispatch(fetchDriverDeliveries(driverId)).unwrap();
+        await dispatch(refreshDriverWorklist(driverId));
       }
     } catch (error) {
       logger.error('Error loading dashboard data:', error);

@@ -221,6 +221,24 @@ def api24_contacts_dialog(root, require_checkbox=False):
     return deny, checkbox
 
 
+def optional_location_decline(root):
+    package = 'com.google.android.gms'
+    nodes = list(root.iter('node'))
+    message = 'For a better experience, turn on device location, which uses Google’s location service.'
+    prompts = [node for node in nodes if node.get('package') == package and
+               node.get('resource-id') == package + ':id/message' and node.get('text', '').strip() == message]
+    if not prompts:
+        return None
+    require(len(prompts) == 1 and all(node.get('package') == package for node in nodes),
+            'Ambiguous API 24 location dialog.')
+    buttons = [node for node in nodes if node.get('class') == 'android.widget.Button']
+    choices = {(node.get('resource-id'), node.get('text')): node for node in buttons}
+    require(len(buttons) == 2 and set(choices) == {('android:id/button2', 'NO THANKS'), ('android:id/button1', 'OK')}
+            and all(node.get('enabled') == 'true' and node.get('clickable') == 'true' and native.bounds(node)
+                    for node in buttons), 'Unexpected API 24 location dialog choices.')
+    return choices[('android:id/button2', 'NO THANKS')]
+
+
 def api24_keyboard_state(input_method, windows):
     state = native.keyboard_state(input_method, windows)
     methods = re.findall(r'^[ \t]*mCurMethodId=([^\r\n]*)$', input_method, re.M)
@@ -273,6 +291,34 @@ class Api24Journey(native.Journey):
     def __init__(self, options):
         super().__init__(options)
         self.report['scope'] = 'API 24 / 4 KiB emulator: real login, offline no-bags queue and restart recovery'
+
+    def tree(self):
+        root = self.read_tree()
+        steps = self.report['steps']
+        if (self.report.get('androidApi') != 24 or not steps or
+                steps[-1]['name'] != 'explicit_no_bags_saved_offline' or steps[-1]['status'] != 'running'):
+            return root
+        if optional_location_decline(root) is None:
+            return root
+        focus = self.adb('shell', 'dumpsys', 'window', timeout=5)
+        if not re.search(r'^\s*mCurrentFocus=Window\{[^}]* u0 com\.google\.android\.gms/'
+                         r'com\.google\.android\.location\.settings\.LocationSettingsCheckerActivity\}', focus, re.M):
+            return root
+        fresh = self.read_tree()
+        decline = optional_location_decline(fresh)
+        if decline is None:
+            return fresh
+        require('optionalLocationChoice' not in self.report, 'The optional location request returned after NO THANKS.')
+        self.report['optionalLocationChoice'] = 'NO THANKS'
+        self.save_report()
+        self.tap_node(decline)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            fresh = self.read_tree()
+            if optional_location_decline(fresh) is None:
+                return fresh
+            time.sleep(0.2)
+        raise AssertionError('The optional location dialog remained after NO THANKS.')
 
     def read_fixed_query(self, *args, binary=False):
         require(args in API24_IDENTITY_READS or args in API24_FENCE_READS,

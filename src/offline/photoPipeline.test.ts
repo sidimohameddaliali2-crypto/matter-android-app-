@@ -224,12 +224,17 @@ test('the real upload request carries the persisted proof ID and owner credentia
     upload.mockResolvedValueOnce({status: 200, body: '{"url":"https://cdn/ack.jpg"}', headers: {}});
     await expect(uploadNextPendingPhoto({repo, now: 0})).resolves.toBe('failed');
     expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
+    expect((await repo.listPhotos())[0]).toMatchObject({...interrupted, status: 'pending'});
     await expect(uploadNextPendingPhoto({repo, now: 60_000})).resolves.toBe('uploaded');
-    expect(upload.mock.calls.map(([, , request]) => request.parameters.clientId)).toEqual(['proof-id', 'proof-id']);
-    for (const [, file, request] of upload.mock.calls) {
-      expect(file.uri).toBe(interrupted.localUri);
-      expect(request.headers.Authorization).toBe('Bearer token-A');
+    expect(upload).toHaveBeenCalledTimes(2);
+    for (const [url, file, options] of upload.mock.calls) {
+      expect(file).toMatchObject({uri: interrupted.localUri});
+      expect(url).toMatch(/\/upload\/delivery-photo$/);
+      expect(options).toMatchObject({httpMethod: 'POST', fieldName: 'image', uploadType: 1, mimeType: 'image/jpeg',
+        parameters: {clientId: interrupted.clientId, orderId: interrupted.deliveryId},
+        headers: {Authorization: 'Bearer token-A'}});
     }
+    expect((await repo.listPhotos())[0]).toMatchObject({...interrupted, status: 'synced', serverUrl: 'https://cdn/ack.jpg'});
   } finally {
     upload.mockRestore();
   }

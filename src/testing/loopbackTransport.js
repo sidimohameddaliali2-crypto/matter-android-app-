@@ -57,13 +57,12 @@ export async function loopbackPhotoUpload(value, file, options) {
     if (!['clientId', 'orderId'].includes(name) || typeof part !== 'string' || /[\r\n"]/.test(part)) {
       throw new Error('Unexpected native photo parameter.');
     }
-    chunks.push(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"`);
-    chunks.push(`\r\n\r\n${part}\r\n`);
+    chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${part}\r\n`));
   }
-  chunks.push(`--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="proof.jpg"\r\nContent-Type: image/jpeg\r\n\r\nsynthetic-private-jpeg-bytes\r\n`);
-  chunks.push(`--${boundary}--\r\n`);
-  const body = chunks.join('');
-  const response = await requestLoopback(value, { method: options.httpMethod,
-    headers: { ...options.headers, 'Content-Type': `multipart/form-data; boundary=${boundary}`, 'Content-Length': Buffer.byteLength(body) }, body });
-  return { status: response.status, body: response.text, headers: response.headers };
+  chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="proof.jpg"\r\nContent-Type: image/jpeg\r\n\r\n`),
+    Buffer.from([0xff, 0xd8, 0x00, 0x80, 0xff, 0xd9]), Buffer.from(`\r\n--${boundary}--\r\n`));
+  const body = Buffer.concat(chunks);
+  const result = await requestLoopback(value, { method: options.httpMethod,
+    headers: { ...options.headers, 'Content-Type': `multipart/form-data; boundary=${boundary}`, 'Content-Length': body.length }, body });
+  return { status: result.status, body: result.text, headers: result.headers };
 }

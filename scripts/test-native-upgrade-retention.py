@@ -13,6 +13,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from xml.etree import ElementTree as ET
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('upgrade', Path(__file__).with_name('native-upgrade-retention.py'))
@@ -48,6 +49,25 @@ class UpgradeIdentityGuards(unittest.TestCase):
                       baseline_signer='b' * 64, candidate_signer='b' * 64, old_version=2, new_version=2)
         values.update(changes)
         return upgrade.validate_upgrade_identity(**values)
+
+    def test_baseline_no_bag_flow_uses_legacy_controls_and_captures_unsubmitted_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = upgrade.UpgradeJourney(SimpleNamespace(results=directory, apk_dir='unused', source_sha='a' * 40, backend_sha='b' * 40))
+            self.addCleanup(journey.temp.cleanup)
+            journey.info = {'collection': {'id': 'collection'}}
+            journey.original_bags = []
+            state = {'deliveries': [{'_id': 'collection', 'status': 'assigned'}], 'bags': [], 'requests': []}
+            confirm = ET.fromstring('<hierarchy><node text="CONFIRM NO BAGS" bounds="[0,0][90,30]"/></hierarchy>')
+            with patch.object(journey, 'tap'), patch.object(journey, 'scroll_to', return_value='legacy option') as scroll, \
+                 patch.object(journey, 'wait_text') as wait, patch.object(journey, 'tree', return_value=confirm), \
+                 patch.object(journey, 'tap_node') as tap, patch.object(journey, 'api', return_value=state), \
+                 patch.object(journey, 'diagnostic'):
+                journey.save_no_bags()
+            scroll.assert_called_once_with('No bags available')
+            self.assertEqual([call.args[0] for call in wait.call_args_list],
+                             ['No bags available?', 'No-bag report saved', upgrade.native.PENDING_TEXT])
+            self.assertEqual(tap.call_args_list[-1].args[0], confirm[0])
+            self.assertEqual(json.loads((Path(directory) / 'offline-server-state.json').read_text()), state)
 
     def test_only_exact_retained_baseline_and_matching_candidate_signer_pass(self):
         self.check()

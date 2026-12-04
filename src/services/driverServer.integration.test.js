@@ -44,9 +44,9 @@ transportTest('the native transport bridge can send real loopback HTTP and rejec
 transportTest('the production photo uploader sends its stable ID and order through the native transport bridge', async () => {
   let received;
   const server = http.createServer((req, res) => {
-    let body = '';
-    req.on('data', chunk => { body += chunk; });
-    req.on('end', () => { received = { body, headers: req.headers, path: req.url }; res.setHeader('Content-Type', 'application/json'); res.end('{"url":"https://photos.example.invalid/synthetic.jpg"}'); });
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => { received = { body: Buffer.concat(chunks), headers: req.headers, path: req.url }; res.setHeader('Content-Type', 'application/json'); res.end('{"url":"https://photos.example.invalid/synthetic.jpg"}'); });
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const prior = api.defaults.baseURL;
@@ -56,9 +56,11 @@ transportTest('the production photo uploader sends its stable ID and order throu
     const result = await deliveryService.uploadPhoto({ uri: 'file://synthetic/proof.jpg', clientId: 'original-photo-id', orderId: 'original-order' }, 'synthetic-token');
     expect(result).toBe('https://photos.example.invalid/synthetic.jpg');
     expect(received.path).toBe('/api/upload/delivery-photo');
+    expect(received.body.includes(Buffer.from([0xff, 0xd8, 0x00, 0x80, 0xff, 0xd9]))).toBe(true);
+    expect(received.body.toString('latin1')).toContain('Content-Type: image/jpeg');
     expect(received.headers.authorization).toBe('Bearer synthetic-token');
-    expect(received.body).toContain('name="clientId"\r\n\r\noriginal-photo-id');
-    expect(received.body).toContain('name="orderId"\r\n\r\noriginal-order');
+    expect(received.body.toString('latin1')).toContain('name="clientId"\r\n\r\noriginal-photo-id');
+    expect(received.body.toString('latin1')).toContain('name="orderId"\r\n\r\noriginal-order');
   } finally { upload.mockRestore(); api.defaults.baseURL = prior; await new Promise(resolve => server.close(resolve)); }
 });
 
@@ -205,15 +207,31 @@ integration('Android action queue against real Express routes and disposable Mon
     expect((await sync.getSyncQueue())[0].status).toBe('synced');
   }, 30000);
 
-  test('explicit no-bag result records the checked stop without a photo or custody mutation', async () => {
-    await makeStore().dispatch(completeDelivery({ deliveryId: info.collection.id, stopType: 'Collection', noBagsAvailable: true,
-      expectedScheduledTime: info.collection.scheduledTime, proof: { type: 'bag_collection', timestamp: info.occurredAt }, background: true })).unwrap();
+  test('a camera-backed no-bag action keeps the original upload and event across offline restart and replay', async () => {
+    const capture = collection(undefined, true);
+    const { scannedBags, bagAcquisitions, ...proof } = capture.proof;
+    offline = true;
+    const saved = await makeStore().dispatch(completeDelivery({ ...capture, proof, noBagsAvailable: true })).unwrap();
+    await sync.configureAccount(null);
+    await sync.configureAccount(info.driverA.id);
+    expect((await sync.getSyncQueue())[0]).toMatchObject({ id: saved.queueItem.id, data: { photo: capture.photo, proof } });
+    const path = `/api/deliveries/${info.collection.id}/collect/v3`;
+    offline = false;
+    await fixture('fault', { method: 'POST', path, kind: 'drop-response' });
+    await sync.processSyncQueue();
+    expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'failed', retryable: true });
     await sync.processSyncQueue();
     const state = await fixture('state');
-    expect(stateRow(state)).toMatchObject({ status: 'completed', collectionDetails: { noBagsAvailable: true, collectedAt: null } });
+    const visit = stateRow(state);
+    expect(visit).toMatchObject({ status: 'completed', customerId: 'fixture-customer-0007',
+      collectionDetails: { noBagsAvailable: true, collectedAt: null, reportedQuantity: 0,
+        completionReceipt: { eventId: saved.queueItem.operationId, occurredAt: info.occurredAt } },
+      proof: { photoSource: 'camera', photoCapturedAt: info.occurredAt } });
+    expect(visit.collectionDetails.collectedPhotoUrl).toBe(visit.proof.photoUrl);
+    expect(visit.timeline.filter(entry => entry.operationId === saved.queueItem.operationId)).toHaveLength(1);
     expect(state.bags[0].custodyVersion).toBe(1);
     expect(state.bags[0].history).toEqual([]);
-    expect(state.uploadedObjects).toBe(0);
+    expect(state.uploadedObjects).toBe(1);
     expect((await sync.getSyncQueue())[0]).toMatchObject({ status: 'synced', confirmedStatus: 'completed' });
   }, 30000);
 

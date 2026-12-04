@@ -13,9 +13,10 @@ import {
 import { useFocusEffect } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useDispatch, useSelector } from 'react-redux';
-import { fetchDriverDeliveries, markDeliveryCompleted, processSyncQueue, recordQueuedAction, WORKLIST_REQUEST_SUPERSEDED } from '../store/deliveriesSlice';
+import { refreshDriverWorklist, markDeliveryCompleted, processSyncQueue, recordQueuedAction, WORKLIST_REQUEST_SUPERSEDED } from '../store/deliveriesSlice';
 import { offlineSyncService } from '../services/offlineSyncService';
 import { isBagCollectionStop as isCollectionItem } from '../services/deliveryParser';
+import CollectionReceipts from '../components/CollectionReceipts';
 import { useAuth } from '../contexts/AuthContext';
 import { notificationService } from '../services/notificationService';
 import { colors } from '../theme/matterTheme';
@@ -97,10 +98,10 @@ const DeliveryItem = ({ item, index, onPress }) => {
       <View className="flex-row items-center gap-2 mt-[9px]">
         <View className="rounded-full px-[11px] py-1" style={{ backgroundColor: 'rgba(77,158,255,0.16)' }}>
           <Text className="text-[11px] font-bold" style={{ color: colors.blue }}>
-            📦 {bagsAssigned} bag{bagsAssigned === 1 ? '' : 's'}
+            {item.type === 'Collection' ? 'Expected bags: ' + (item.collectionRequest?.expectedQuantity ?? 'Not confirmed') : '📦 ' + bagsAssigned + (bagsAssigned === 1 ? ' bag' : ' bags')}
           </Text>
         </View>
-        <Text className="text-matterMuted text-[13px] font-semibold">⏱ {formatTiming(item.scheduledTime)}</Text>
+        <Text className="text-matterMuted text-[13px] font-semibold">{item.type === 'Collection' ? 'Time not confirmed' : '⏱ ' + formatTiming(item.scheduledTime)}</Text>
       </View>
 
       {!!instructions && (
@@ -160,7 +161,7 @@ const DeliveriesScreen = ({ navigation, route }) => {
     const driverId = driverProfile?.id || user?.id || user?._id;
     try {
       if (driverId) {
-        await dispatch(fetchDriverDeliveries(driverId)).unwrap();
+        await dispatch(refreshDriverWorklist(driverId));
       } else {
         Alert.alert('Error', 'Driver profile not loaded. Please log in again.');
       }
@@ -361,7 +362,7 @@ const DeliveriesScreen = ({ navigation, route }) => {
         keyExtractor={(item) => item._id || item.id}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={loadDeliveries} tintColor={colors.lime} />}
         ListEmptyComponent={renderEmptyState}
-        ListHeaderComponent={<>{openReviews.map(item => {
+        ListHeaderComponent={<>{statusTab === 'collection' && <CollectionReceipts owner={user?.id || user?._id} queue={syncQueue} />}{openReviews.map(item => {
           const stop = deliveries.find(delivery => (delivery._id || delivery.id) === item.deliveryId);
           return (
             <View key={item.id} style={{ paddingVertical: 8 }}>

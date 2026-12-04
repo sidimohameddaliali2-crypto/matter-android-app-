@@ -2,7 +2,7 @@ import React from 'react';
 import { Alert } from 'react-native';
 import { Provider } from 'react-redux';
 import { configureStore } from '@reduxjs/toolkit';
-import { render, waitFor, cleanup } from '@testing-library/react-native';
+import { render, waitFor, cleanup, act } from '@testing-library/react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import DeliveriesScreen from './DeliveriesScreen';
 import api from '../services/api';
@@ -60,16 +60,15 @@ async function show(params) {
 test('focus plus return-route refresh restores cached collections without a false error alert', async () => {
   await saveWorklist('driver-a', 'profile-a', [{ _id: 'original-collection', type: 'Collection', status: 'assigned',
     customerName: 'Synthetic collection', scheduledTime: '2026-12-03T03:00:00.000Z' }], {});
-  const saved = await sync.addToSyncQueue('original-collection', 'completeDelivery', {
-    stopType: 'Collection', noBagsAvailable: true,
-    proof: { type: 'bag_collection', timestamp: '2026-12-04T09:00:00.000Z' },
-  });
+  const saved = { id:'old-no-bag',operationId:'mobile:old-no-bag',deliveryId:'original-collection',action:'completeDelivery',
+    timestamp:'2026-12-04T09:00:00.000Z',status:'pending',retries:0,
+    data:{stopType:'Collection',noBagsAvailable:true,proof:{type:'bag_collection',timestamp:'2026-12-04T09:00:00.000Z'}} };
+  await AsyncStorage.setItem('delivery_sync_queue:driver-a',JSON.stringify([saved]));
   const { view, store, actions, navigation } = await show({ refresh: true, openTab: 'collection' });
   await waitFor(() => expect(actions.filter(action => action.type === fetchDriverDeliveries.fulfilled.type)).toHaveLength(1));
   await waitFor(() => expect(actions.filter(action => action.type === 'deliveries/processSyncQueue/fulfilled')).toHaveLength(2));
-  expect(actions.filter(action => action.type === fetchDriverDeliveries.pending.type)).toHaveLength(2);
-  expect(actions.filter(action => action.type === fetchDriverDeliveries.rejected.type).map(action => action.payload?.code))
-    .toEqual([WORKLIST_REQUEST_SUPERSEDED]);
+  expect(actions.filter(action => action.type === fetchDriverDeliveries.pending.type)).toHaveLength(1);
+  expect(actions.filter(action => action.type === fetchDriverDeliveries.rejected.type)).toHaveLength(0);
   expect(view.getByText('Synthetic collection')).toBeTruthy();
   expect(store.getState().deliveries.worklistStatus.source).toBe('cache');
   expect(navigation.setParams).toHaveBeenCalledWith({ refresh: undefined, openTab: undefined, completedDeliveryId: undefined });
@@ -77,6 +76,23 @@ test('focus plus return-route refresh restores cached collections without a fals
   expect(api.get).toHaveBeenCalledWith('/deliveries/driver/today');
   expect((await sync.getSyncQueue())[0]).toMatchObject({ id: saved.id, operationId: saved.operationId,
     timestamp: saved.timestamp, data: saved.data });
+});
+
+test('a superseded screen refresh cannot alert or replace the current authorized roster', async () => {
+  let rejectOld;
+  api.get.mockImplementationOnce(() => new Promise((resolve, reject) => { rejectOld = reject; }))
+    .mockResolvedValueOnce({ data: { deliveries: [{ _id: 'current-stop', status: 'assigned', customerName: 'Current delivery' }] } });
+  const { view, store, actions } = await show();
+  await waitFor(() => expect(rejectOld).toBeDefined());
+  await act(async () => {
+    await store.dispatch(fetchDriverDeliveries('profile-a')).unwrap();
+    rejectOld(Object.assign(new Error('Older read denied'), { response: { status: 403 } }));
+  });
+  await waitFor(() => expect(actions.filter(action => action.type === fetchDriverDeliveries.rejected.type)
+    .map(action => action.payload?.code)).toEqual([WORKLIST_REQUEST_SUPERSEDED]));
+  expect(view.getByText('Current delivery')).toBeTruthy();
+  expect(store.getState().deliveries.worklistStatus.source).toBe('server');
+  expect(alert).not.toHaveBeenCalled();
 });
 
 test.each([401, 403])('current HTTP%s still alerts and removes the restored private worklist', async status => {

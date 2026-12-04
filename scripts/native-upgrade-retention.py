@@ -530,6 +530,20 @@ class UpgradeJourney(native.Journey):
         self.report['fixtureEvidence']['photoSha256'] = PHOTO_HASH
         self.start('baseline-fixture-recovery')
 
+    def save_no_bags(self):
+        self.tap('Synthetic Customer')
+        self.tap_node(self.scroll_to('No bags available'))
+        self.wait_text('No bags available?')
+        self.report['attemptStartedAt'] = native.utc_now()
+        self.tap_alert_confirmation('Confirm no bags')
+        self.wait_text('No-bag report saved')
+        self.wait_text(native.PENDING_TEXT)
+        self.report['savedAt'] = native.utc_now()
+        state = self.api('/__fixture__/state')
+        native.assert_unsubmitted(state, self.info, self.original_bags)
+        (self.results / 'offline-server-state.json').write_text(json.dumps(state, indent=2))
+        self.diagnostic('04-saved-offline')
+
     def open_meal(self):
         self.open_deliveries()
         self.tap('Pending ·')

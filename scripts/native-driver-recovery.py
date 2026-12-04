@@ -15,6 +15,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -79,6 +80,22 @@ def find_node(root, text, *, exact=False):
             if (label == text) if exact else (text in label):
                 matches.append((len(label), node))
     return min(matches, key=lambda item: item[0])[1] if matches else None
+
+
+def location_accuracy_turn_on(root):
+    gms = [node for node in root.iter('node') if node.get('package') == 'com.google.android.gms']
+    if not any(node.get('resource-id') == 'com.google.android.gms:id/message'
+               and node.get('text', '').strip() == 'For a better experience, your device will need to use Location Accuracy'
+               for node in gms):
+        return None
+    details = [node.get('text', '') for node in gms if node.get('resource-id') == 'com.google.android.gms:id/text']
+    require('Device location' in details and any(line.startswith('Location Accuracy, which provides more accurate location')
+                                                for line in details), 'Unexpected settings in the Google Location Accuracy dialog.')
+    buttons = [node for node in gms if node.get('resource-id') == 'android:id/button1'
+               and node.get('class') == 'android.widget.Button' and node.get('text') == 'Turn on'
+               and node.get('enabled') == 'true' and node.get('clickable') == 'true' and bounds(node)]
+    require(len(buttons) == 1, 'The Google Location Accuracy dialog has no unique Turn on button.')
+    return buttons[0]
 
 
 def tab_bar_geometry(root):
@@ -235,9 +252,16 @@ def assert_receipt(state, info, original_bags, attempt_start, saved_at, reconnec
     require(len(timeline) == 1, 'Restart/replay created duplicate collection timeline receipts.')
     require(timeline[0].get('newValues', {}).get('noBagsAvailable') is True, 'Timeline lost the no-bag result.')
     require(bag_custody(state) == original_bags, 'A no-bag report changed bag custody/history.')
-    require(not state['reviews'] and not state['photoReceipts'] and state['uploadedObjects'] == 0,
-            'The no-bag flow invented bag exceptions or photo evidence.')
-    require(any(request['method'] == 'POST' and request['path'] == '/api/deliveries/' + info['collection']['id'] + '/collect'
+    photos = state['photoReceipts']
+    require(not state['reviews'] and len(photos) == state['uploadedObjects'] == 1,
+            'A no-bag visit requires one door photo and zero bag exceptions.')
+    photo = photos[0]
+    require(photo['orderId'] == collection['_id'] and photo['actor'] == receipt['actor'] and
+            photo.get('url') and photo['url'] == details.get('collectedPhotoUrl') and
+            collection.get('proof', {}).get('photoSource') == 'camera', 'Door photo did not match the original visit.')
+    if native_pending is not None:
+        require(photo['clientId'] == native_pending['photoId'], 'Uploaded a different photo after restart.')
+    require(any(request['method'] == 'POST' and request['path'] == '/api/deliveries/' + info['collection']['id'] + '/collect/v3'
                 for request in collection_requests(state, info)), 'The canonical native collection request was not observed.')
     return {'eventId': receipt['eventId'], 'occurredAt': receipt['occurredAt'], 'receivedAt': receipt['receivedAt'],
             'timelineCount': len(timeline), 'collectionWriteRequests': len(collection_requests(state, info)),
@@ -282,8 +306,10 @@ def assert_manual_receipt(state, info, original_bags, original_collection, entry
             'Manual server receipt must describe the later reconnect, separately from entry time.')
     require(not bag.get('returnedAt') and not bag.get('returnedBy'), 'A driver collection invented a warehouse return receipt.')
     require(collection_from(state, info) == original_collection, 'Standalone collection changed the earlier stop, warehouse receipt or refund.')
-    require(not state['reviews'] and not state['photoReceipts'] and state['uploadedObjects'] == 0,
-            'Manual collection invented review or photo evidence.')
+    original_photo = original_collection.get('collectionDetails', {}).get('collectedPhotoUrl')
+    require(not state['reviews'] and state['uploadedObjects'] == int(bool(original_photo)) and
+            [photo.get('url') for photo in state['photoReceipts']] == ([original_photo] if original_photo else []),
+            'Manual collection changed the previously recorded photo evidence.')
     writes = manual_return_requests(state, info)
     require(writes and all(request['method'] == 'PATCH' for request in writes), 'The actual native return route was not observed.')
     return {'eventId': event['eventId'], 'occurredAt': event['occurredAt'], 'occurredAtSource': event['occurredAtSource'],
@@ -331,6 +357,39 @@ class Journey:
             return json.load(response)
 
     def tree(self):
+        root = self.read_tree()
+        steps = self.report['steps']
+        if not steps or steps[-1]['name'] not in ('explicit_no_bags_saved_offline', 'paired_multi_bag') or steps[-1]['status'] != 'running':
+            return root
+        if location_accuracy_turn_on(root) is None:
+            return root
+        require('pairedEmulatorLocation' not in self.report, 'The emulator requested Location Accuracy again after Turn on.')
+        require(self.adb('shell', 'getprop', 'ro.kernel.qemu') == '1',
+                'Location Accuracy can only be enabled on the disposable paired emulator.')
+        focus = self.adb('shell', 'dumpsys', 'window', timeout=5)
+        if not re.search(r'^\s*mCurrentFocus=Window\{[^}]* u0 com\.google\.android\.gms/'
+                         r'com\.google\.android\.location\.settings\.LocationSettingsCheckerActivity\}', focus, re.M):
+            return root  # The dialog is drawn before Android gives it input focus.
+        fresh = self.read_tree()
+        button = location_accuracy_turn_on(fresh)
+        if button is None:
+            return fresh
+        self.report['pairedEmulatorLocation'] = {'choice': 'Turn on', 'deviceLocationEnabled': False}
+        self.save_report()
+        self.tap_node(button)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            root = self.read_tree()
+            if location_accuracy_turn_on(root) is None:
+                enabled = self.adb('shell', 'cmd', 'location', 'is-location-enabled', '--user', '0')
+                require(enabled == 'true', 'Android device location remained disabled after Turn on.')
+                self.report['pairedEmulatorLocation']['deviceLocationEnabled'] = True
+                self.save_report()
+                return root
+            time.sleep(0.2)
+        raise AssertionError('The focused emulator Location Accuracy dialog stayed open after Turn on.')
+
+    def read_tree(self):
         self.adb('shell', 'uiautomator', 'dump', '/sdcard/matter-qa-window.xml', timeout=15)
         xml = self.adb('exec-out', 'cat', '/sdcard/matter-qa-window.xml')
         require(xml.lstrip().startswith('<?xml'), 'Android did not produce a UI hierarchy.')
@@ -364,9 +423,9 @@ class Journey:
     def tap(self, text, timeout=60, exact=False):
         self.tap_node(self.wait_text(text, timeout=timeout, exact=exact))
 
-    def scroll_to(self, text):
+    def scroll_to(self, text, *, exact=False):
         for _ in range(8):
-            node = find_node(self.tree(), text)
+            node = find_node(self.tree(), text, exact=exact)
             if node is not None:
                 return node
             self.adb('shell', 'input', 'swipe', '540', '1500', '540', '620', '400')
@@ -509,6 +568,11 @@ class Journey:
         except Exception as error:
             entry.update(status='failed', error=str(error))
             self.diagnostic(f'{len(self.report["steps"]):02d}-failed')
+            if name == 'paired_multi_bag' and hasattr(self, 'paired_diagnostic_identity'):
+                try:
+                    self.paired_failure_diagnostics()
+                except Exception as diagnostic_error:
+                    self.report['pairedFailureDiagnosticError'] = type(diagnostic_error).__name__
             raise
         finally:
             entry['finishedAt'] = utc_now()
@@ -559,7 +623,7 @@ class Journey:
         require(item['status'] in ('pending', 'syncing', 'failed'), 'Offline evidence was incorrectly marked acknowledged.')
         self.report['nativePending'] = {'eventId': item.get('operationId') or item['id'],
             'occurredAt': data.get('occurredAt') or data.get('proof', {}).get('timestamp') or item['timestamp'],
-            'status': item['status'], 'noBagsAvailable': True}
+            'status': item['status'], 'noBagsAvailable': True, 'photoId': data['photo']['clientId']}
 
     def capture_manual_pending_sqlite(self):
         # Stopped-process native storage is evidence. Do not mutate it or
@@ -657,20 +721,131 @@ class Journey:
         self.wait_text('Sign in')
         self.diagnostic('01-native-sign-in')
 
+    def activate_native_sign_in(self, driver):
+        # The accessibility bounds can extend behind the IME. Hardware focus
+        # and activation operate on the real button even when its center is covered.
+        for move in range(5):
+            root = self.tree()
+            require(find_node(root, 'Sign in', exact=True) is not None, 'The native sign-in form is missing.')
+            button = next((node for node in root.iter('node') if node.get('package') == PACKAGE
+                           and 'Sign in' in labels(node) and node.get('clickable') == 'true'
+                           and node.get('enabled') == 'true' and node.get('focusable') == 'true'
+                           and node.get('focused') == 'true' and bounds(node)), None)
+            if button is not None:
+                fields = [node for node in root.iter('node') if node.get('package') == PACKAGE
+                          and node.get('class') == 'android.widget.EditText' and bounds(node)]
+                require(len(fields) == 2 and fields[0].get('text') == driver['email']
+                        and fields[1].get('password') == 'true'
+                        and len(fields[1].get('text', '')) == len(driver['password']),
+                        'Native sign-in inputs changed before activation; submission refused.')
+                self.adb('shell', 'input', 'keyevent', 'KEYCODE_DPAD_CENTER')
+                self.report['nativeLogin'] = {'focusedControlActivated': True, 'emailExact': True,
+                    'maskedPasswordLengthMatched': True}
+                return
+            if move < 4:
+                self.adb('shell', 'input', 'keyevent', 'KEYCODE_TAB')
+        raise AssertionError('The actual native Sign in button did not acquire keyboard focus; submission refused.')
+
     def login_and_cache(self):
+        if os.environ.get('PAIRED_COLLECTIONS_BROWSER') == '1':
+            self.paired_login_and_cache()
+            return
         fields = [node for node in self.tree().iter('node') if node.get('class') == 'android.widget.EditText' and bounds(node)]
         require(len(fields) == 2, 'Expected the actual email and password login controls.')
         self.enter_text(0, self.info['driverA']['email'], 'email', 'driver@matter.com')
         self.enter_text(1, self.info['driverA']['password'], 'password', '••••••••', secret=True)
         self.finish_text_entry(1, self.info['driverA']['password'], 'login', secret=True)
+        baseline = len(self.api('/__fixture__/state')['requests'])
         self.tap('Sign in', exact=True)
         self.wait_text('Dashboard', timeout=75)
         self.verify_tab_bar_geometry('02-online')
         self.collection_list()
-        state = self.api('/__fixture__/state')
-        require(any(request['method'] == 'POST' and request['path'] == '/api/auth/login' for request in state['requests']),
-                'The native login never reached the real auth route.')
+        # Standalone fixtures have one client and record only method and path.
+        requests = self.api('/__fixture__/state')['requests'][baseline:]
+        require(any(r['method'] == 'POST' and r['path'] == '/api/auth/login' for r in requests),
+                'No new native login POST reached the standalone fixture.')
+        require(any(r['method'] == 'GET' and r['path'] == '/api/deliveries/driver/today' for r in requests),
+                'The installed app did not fetch its authorized driver roster after standalone login.')
         self.diagnostic('02-online-cached-work')
+
+    def paired_login_and_cache(self):
+        driver = self.info['driverA']
+        self.enter_text(0, driver['email'], 'email', 'driver@matter.com')
+        self.enter_text(1, driver['password'], 'password', '••••••••', secret=True)
+        # The paired browser may already have logged in. Only consider requests
+        # made after input entry, and independently require the driver's roster.
+        baseline = len(self.api('/__fixture__/state')['requests'])
+        self.activate_native_sign_in(driver)
+        until = time.monotonic() + 45
+        while time.monotonic() < until:
+            requests = self.api('/__fixture__/state')['requests'][baseline:]
+            if any(r['method'] == 'POST' and r['path'] == '/api/auth/login'
+                   and r.get('syntheticDriverLogin') is True for r in requests):
+                self.report['nativeLogin']['newDriverLoginPostObserved'] = True
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError('Sign in was activated but no new driver login POST reached the loopback fixture.')
+        self.wait_text('Dashboard', timeout=75)
+        self.verify_tab_bar_geometry('02-online')
+        self.collection_list()
+        requests = self.api('/__fixture__/state')['requests'][baseline:]
+        require(any(r['method'] == 'GET' and r['path'] == '/api/deliveries/driver/today' for r in requests),
+                'The installed driver app did not fetch its authorized roster after login.')
+        self.report['nativeLogin'].update(dashboardObserved=True, driverRosterObserved=True)
+        self.diagnostic('02-online-cached-work')
+        self.paired_worklist_refresh()
+
+    def paired_worklist_refresh(self):
+        name = self.info['assignmentPickup']['customerName']
+        require(name == 'Paired Assignment', 'Use only the named synthetic pickup.')
+
+        def mark(name, values=None):
+            path = self.results / (name + '.json')
+            path.with_suffix('.tmp').write_text(json.dumps(values or {}, indent=2))
+            path.with_suffix('.tmp').replace(path)
+
+        def wait_marker(name):
+            until = time.monotonic() + 60
+            while time.monotonic() < until:
+                if (self.results / 'web-failure.json').is_file():
+                    raise AssertionError('The paired staff client stopped. See web-failure.json.')
+                if (self.results / (name + '.json')).is_file():
+                    return
+                time.sleep(0.1)
+            raise AssertionError('Paired browser did not reach ' + name)
+
+        def observe(visible, driver, budget, resumed_at=None):
+            until = time.monotonic() + 60
+            while time.monotonic() < until:
+                present = find_node(self.tree(), name) is not None
+                observed_at = round(time.time() * 1000)
+                notice = self.api('/__fixture__/state').get('assignmentNotice')
+                if present == visible and notice and notice['driverId'] == driver:
+                    elapsed = observed_at - (resumed_at or notice['at'])
+                    require(0 <= elapsed < budget, f'Installed foreground roster took {elapsed} ms (target {budget} ms).')
+                    return elapsed
+            raise AssertionError('Installed roster did not converge on the web assignment.')
+
+        require(find_node(self.tree(), name) is None, 'Synthetic pickup should start unassigned.')
+        wait_marker('web-ready')
+        mark('phone-ready')
+        assigned = observe(True, self.info['driverA']['id'], 5000)
+        mark('phone-assigned', {'ms': assigned})
+        removed = observe(False, self.info['driverB']['id'], 5000)
+        mark('phone-removed', {'ms': removed})
+        self.adb('shell', 'input', 'keyevent', '3')
+        time.sleep(1)
+        mark('phone-background')
+        wait_marker('web-missed-assigned')
+        resumed_at = round(time.time() * 1000)
+        self.adb('shell', 'am', 'start', '-W', '-n', self.component, timeout=30)
+        recovered = observe(True, self.info['driverA']['id'], 30000, resumed_at)
+        mark('phone-recovered', {'ms': recovered})
+        wait_marker('web-assignment-finished')
+        observe(False, self.info['driverB']['id'], 5000)
+        self.report['foregroundWorklist'] = {'assignmentMs': assigned, 'reassignmentMs': removed, 'missedEventResumeMs': recovered}
+        self.save_report()
 
     def offline_cold_start(self):
         self.adb('reverse', '--remove', 'tcp:4011')
@@ -684,17 +859,21 @@ class Journey:
         assert_unsubmitted(self.api('/__fixture__/state'), self.info, self.original_bags)
         self.diagnostic('03-offline-cold-start')
 
+    def tap_alert_confirmation(self, caption):
+        matches = [node for node in self.tree().iter('node')
+                   if any(label.casefold() == caption.casefold() for label in labels(node)) and bounds(node)]
+        require(len(matches) == 1, f'Missing or ambiguous confirmation: {caption}')
+        self.tap_node(matches[0])
+
     def save_no_bags(self):
         self.tap('Synthetic Customer')
-        self.tap_node(self.scroll_to('No bags available'))
-        self.wait_text('No bags available?')
         self.report['attemptStartedAt'] = utc_now()
-        # Android may uppercase native Alert button labels.
-        root = self.tree()
-        confirm = next((node for node in root.iter('node')
-                        if any(label.casefold() == 'confirm no bags' for label in labels(node)) and bounds(node)), None)
-        require(confirm is not None, 'The explicit no-bags confirmation is missing.')
-        self.tap_node(confirm)
+        self.adb('shell', 'pm', 'grant', PACKAGE, 'android.permission.CAMERA')
+        self.tap_node(self.scroll_to('Bag not there'))
+        self.capture_paired_photo('Take door photo')
+        self.tap_node(self.scroll_to('Confirm no bags'))
+        self.wait_text('No bags available?')
+        self.tap_alert_confirmation('Confirm no bags')
         self.wait_text('No-bag report saved')
         self.wait_text(PENDING_TEXT)
         self.report['savedAt'] = utc_now()
@@ -885,6 +1064,196 @@ class Journey:
         (self.results / 'manual-final-server-state.json').write_text(json.dumps(state, indent=2))
         self.diagnostic('15-manual-final-confirmed')
 
+    def capture_paired_photo(self, shutter):
+        for control in (shutter, 'Use Photo'):
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                root = self.tree()
+                button = find_node(root, control, exact=True)
+                if button is not None and button.get('package') == PACKAGE:
+                    self.tap_node(button)
+                    break
+                if find_node(root, 'Photo not saved', exact=True) is not None:
+                    raise AssertionError('The installed app reported that the camera photo could not be saved.')
+                time.sleep(0.2)
+            else:
+                raise AssertionError(f'Camera proof stopped before the installed app presented {control!r}.')
+        self.wait_text('Stop details', exact=True)
+
+    def read_paired_outbox(self, order_id):
+        require(not self.adb('shell', 'pidof', PACKAGE, check=False), 'Cannot verify the queued pickup while its process is writing.')
+        root = '/data/data/' + PACKAGE + '/files'
+        databases = self.adb('shell', 'find', root, '-type', 'f', '-name', 'matter-offline.db').splitlines()
+        require(len(databases) == 1 and databases[0].startswith(root + '/'), 'Paired pickup requires the QA native SQLite outbox.')
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / 'matter-offline.db'
+            for suffix in ('', '-wal', '-shm'):
+                remote = databases[0] + suffix
+                if not suffix or self.adb('shell', 'test', '-f', remote, '&&', 'echo', 'present', check=False) == 'present':
+                    self.adb('pull', remote, str(db_path) + suffix)
+            with sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True) as db:
+                rows = db.execute('SELECT payload FROM outbox WHERE resource_id = ? AND kind = ?',
+                                  (order_id, 'completeDeliveryWithPhoto')).fetchall()
+        require(len(rows) == 1, 'Expected one durable multi-label pickup with its original photo.')
+        return json.loads(rows[0][0])
+
+    def paired_failure_diagnostics(self):
+        order_id, owner, operation, photo_id, baseline = self.paired_diagnostic_identity
+        state = self.api('/__fixture__/state')
+        requests = state['requests'][baseline:]
+        delivery = next(row for row in state['deliveries'] if row['_id'] == order_id)
+        details = delivery.get('collectionDetails') or {}
+        diag = {
+            'photoPosts': sum(r['method'] == 'POST' and r['path'] == '/api/upload/delivery-photo' for r in requests),
+            'pickupPosts': sum(r['method'] == 'POST' and r['path'] == '/api/deliveries/' + order_id + '/collect/v2' for r in requests),
+            'originalPhotoReceipt': any(row.get('orderId') == order_id and row.get('actor') == owner and row.get('clientId') == photo_id
+                                        for row in state['photoReceipts']),
+            'originalPickupReceipt': (details.get('completionReceipt') or {}).get('eventId') == operation,
+            'originalReviewReceipt': (details.get('syncReview') or {}).get('eventId') == operation,
+        }
+        self.report['pairedFailureDiagnostics'] = diag
+        self.adb('shell', 'am', 'force-stop', PACKAGE)
+        payload = self.read_paired_outbox(order_id)
+        item = payload['item']
+        require(payload.get('accountKey') == 'delivery_sync_queue:' + owner and item.get('deliveryId') == order_id
+                and item.get('operationId') == operation and item.get('data', {}).get('photo', {}).get('clientId') == photo_id,
+                'Postfailure queue identity differs from the original owner, pickup and photo.')
+        errors = {'Unsupported FormDataPart implementation': 'unsupported_multipart',
+                  'Network request failed': 'network', 'Photo upload timed out. Please try again.': 'upload_timeout',
+                  'Photo upload returned no image URL. Please try again.': 'missing_photo_url'}
+        status = item.get('status')
+        diag.update(queueState=status if status in ('pending', 'syncing', 'failed', 'waiting_auth', 'needs_review', 'synced') else 'unknown',
+                    retryable=item.get('retryable') is True, uploadUrlSaved=bool(item.get('data', {}).get('photoUrl')),
+                    httpStatus=item.get('lastErrorStatus') if isinstance(item.get('lastErrorStatus'), int) else None,
+                    errorKind=errors.get(item.get('error'), 'other') if item.get('error') else None)
+
+    def paired_multi_bag(self):
+        pickup = self.info.get('successPickup', {})
+        order_id, name, bag_ids = pickup.get('id'), pickup.get('customerName'), pickup.get('bagIds')
+        require(name == 'Paired Multi Bag' and bag_ids == ['BAG-00821', 'BAG-00822']
+                and re.fullmatch(r'[a-f0-9]{24}', order_id or ''), 'Missing exact synthetic multi-bag pickup fixture.')
+        def record(state):
+            rows = [row for row in state['deliveries'] if row['_id'] == order_id]
+            require(len(rows) == 1, 'Expected exactly one synthetic multi-bag pickup.')
+            return rows[0]
+        before = self.api('/__fixture__/state')
+        require(record(before).get('driver') == self.info['driverB']['id'], 'Multi-bag pickup was assigned before its paired step.')
+        self.adb('shell', 'pm', 'clear-permission-flags', PACKAGE, 'android.permission.CAMERA', 'user-set', 'user-fixed')
+        self.adb('shell', 'pm', 'grant', PACKAGE, 'android.permission.CAMERA')
+        require('android.permission.CAMERA: granted=true' in self.adb('shell', 'dumpsys', 'package', PACKAGE),
+                'Camera permission could not be restored on the disposable QA package.')
+        self.open_deliveries()
+        self.tap('Collection ·')
+        self.wait_text('No collection deliveries')
+        (self.results / 'phone-multibag-ready.json').write_text(json.dumps({'requestId': order_id}))
+        until = time.monotonic() + 75
+        while not (self.results / 'web-multibag-assigned.json').is_file() and time.monotonic() < until:
+            time.sleep(0.15)
+        require((self.results / 'web-multibag-assigned.json').is_file(), 'Paired web client did not assign the multi-bag pickup.')
+        self.tap(name)
+        self.tap_node(self.scroll_to('Scan bag'))
+        self.wait_text('Enter QR Code Manually', exact=True)
+        for index, label in enumerate(bag_ids):
+            if index:
+                self.tap_node(self.scroll_to('Scan another label'))
+                self.wait_text('Enter QR Code Manually', exact=True)
+            self.enter_text(0, label, 'linked_label', 'Printed bag ID')
+            self.finish_text_entry(0, label, 'linked-manual-label')
+            self.tap('Submit Code')
+            if index == 0:
+                self.capture_paired_photo('Take delivery photo')
+            self.wait_text('Stop details')
+            self.scroll_to(label.replace('-', '_') + ' · Manual entry')
+        quantity_field = self.scroll_to('Number picked up', exact=True)
+        require(quantity_field.get('class') == 'android.widget.EditText' and quantity_field.get('package') == PACKAGE,
+                'The native picked-up quantity control is missing.')
+        self.enter_text(0, '2', 'linked_reported_quantity', 'Not recorded')
+        self.finish_text_entry(0, '2', 'linked-reported-quantity')
+        self.diagnostic('16-linked-pickup-draft')
+
+        # Disconnect before submitting to compare the exact durable IDs, clocks
+        # and original JPEG with the subsequent real server acknowledgement.
+        self.adb('reverse', '--remove', 'tcp:4011')
+        self.adb('shell', 'svc', 'wifi', 'disable')
+        self.adb('shell', 'svc', 'data', 'disable')
+        self.tap_node(self.scroll_to('Submit pickup'))
+        self.wait_text('Confirm pickup?')
+        self.tap_alert_confirmation('Confirm pickup')
+        self.wait_text(PENDING_TEXT)
+        self.adb('shell', 'am', 'force-stop', PACKAGE)
+        payload = self.read_paired_outbox(order_id)
+        item, owner = payload['item'], self.info['driverA']['id']
+        data, operation_id = item['data'], item['operationId']
+        photo, proof = data['photo'], data['proof']
+        require(payload['accountKey'] == 'delivery_sync_queue:' + owner and operation_id == data.get('operationId')
+                and data.get('reportedQuantity') == 2 and data.get('incompleteIdentification') is False,
+                'Durable native pickup lost its owner, operation ID or quantity.')
+        require(proof.get('scannedBags') == [bag.replace('-', '_') for bag in bag_ids]
+                and len(proof.get('bagAcquisitions', [])) == 2
+                and all(a['orderId'] == order_id and a.get('method') == 'manual' and a.get('enteredAt') and not a.get('scannedAt')
+                        for a in proof['bagAcquisitions']), 'Original manual acquisitions must survive without invented camera scan times.')
+        photo_path = photo.get('uri', '').removeprefix('file://')
+        require(re.fullmatch(r'/data/(?:data|user/0)/com\.matterapp\.online\.qa/files/delivery-photos/[\w-]+\.jpg', photo_path)
+                and photo.get('clientId') and photo.get('orderId') == order_id, 'Native camera photo is missing its owner-bound ID or private JPEG.')
+        original = self.adb('exec-out', 'cat', photo_path, binary=True)
+        require(original[:2] == bytes.fromhex('ffd8') and original[-2:] == bytes.fromhex('ffd9'), 'Saved camera proof is not a complete JPEG.')
+        photo_hash = hashlib.sha256(original).hexdigest()
+        self.paired_diagnostic_identity = (order_id, owner, operation_id, photo['clientId'], len(before['requests']))
+        require(not record(self.api('/__fixture__/state')).get('collectionDetails', {}).get('completionReceipt'),
+                'The pickup was acknowledged before reconnect.')
+        self.adb('reverse', 'tcp:4011', 'tcp:4011')
+        self.adb('shell', 'svc', 'wifi', 'enable')
+        self.adb('shell', 'svc', 'data', 'enable')
+        self.adb('shell', 'am', 'start', '-W', '-n', self.component, timeout=30)
+        self.wait_text('Dashboard')
+        self.open_deliveries()
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            state = self.api('/__fixture__/state')
+            result = record(state)
+            details = result.get('collectionDetails', {})
+            require(not (details.get('syncReview') or {}).get('eventId'), 'Original evidence was retained for review; this pickup has no success receipt.')
+            if details.get('completionReceipt', {}).get('eventId'):
+                break
+            self.tree()  # Handle a repeated location dialog after foreground recovery.
+            time.sleep(1)
+        receipt = details.get('completionReceipt', {})
+        require(result['status'] == 'collected' and receipt.get('eventId') == operation_id and receipt.get('actor') == owner
+                and receipt.get('occurredAt') == proof.get('timestamp') and receipt.get('receivedAt')
+                and details.get('reportedQuantity') == 2 and details.get('validatedLabelCount') == 2 and not details.get('partialReturn'),
+                'The real backend did not return the exact native action, quantity and two validated labels.')
+        require(sorted(details.get('bagIds', [])) == sorted(bag_ids)
+                and result.get('proof', {}).get('bagAcquisitions') == proof['bagAcquisitions']
+                and sum(event.get('operationId') == operation_id for event in result.get('timeline', [])) == 1,
+                'Server evidence differs from the original distinct native labels or action.')
+        receipts = [row for row in state['photoReceipts'] if row.get('orderId') == order_id and row.get('clientId') == photo['clientId']]
+        require(len(receipts) == 1 and receipts[0].get('actor') == owner and receipts[0].get('contentHash') == photo_hash
+                and receipts[0].get('url') == details.get('collectedPhotoUrl') and state['uploadedObjects'] == before['uploadedObjects'] + 1,
+                'Server photo receipt does not match the JPEG saved on this phone.')
+        require(any(req['method'] == 'POST' and req['path'] == '/api/deliveries/' + order_id + '/collect/v2' for req in state['requests']),
+                'The compiled mobile client did not use the linked pickup route.')
+        for bag_id in bag_ids:
+            bag = next(row for row in state['bags'] if row['bagId'] == bag_id)
+            old = next(row for row in before['bags'] if row['bagId'] == bag_id)
+            require(bag['custodyVersion'] == old['custodyVersion'] + 1 and bag['location'] == 'driver'
+                    and bag['assignedTo']['driver'] == owner and bag['history'][-1].get('acquisition') == 'manual',
+                    'Expected exactly one validated collection movement per original label.')
+        self.open_deliveries()
+        self.tap('Collection ·')
+        self.tap('Recent pickup receipts')
+        self.wait_text(order_id)
+        self.wait_text('Pickup recorded · Synced')
+        self.wait_text('Validated labels: 2')
+        self.wait_text('Reported bags: 2')
+        self.diagnostic('16-linked-pickup-receipt')
+        result = {'requestId': order_id, 'eventId': operation_id, 'occurredAt': receipt['occurredAt'],
+                  'receivedAt': receipt['receivedAt'], 'photoClientId': photo['clientId'], 'jpegSha256': photo_hash,
+                  'reportedQuantity': 2, 'validatedLabelCount': 2, 'bagIds': bag_ids}
+        self.report['pairedMultiBag'] = result
+        marker = self.results / 'phone-multibag-complete.json'
+        marker.with_suffix('.tmp').write_text(json.dumps(result))
+        marker.with_suffix('.tmp').replace(marker)
+
     def run(self):
         steps = [('validate_qa_apk_and_emulator', self.setup), ('native_login_and_cached_work', self.login_and_cache),
                  ('offline_cold_start', self.offline_cold_start), ('explicit_no_bags_saved_offline', self.save_no_bags),
@@ -896,6 +1265,8 @@ class Journey:
                  ('manual_queue_survives_process_restart', self.manual_pending_after_restart),
                  ('manual_reconnect_records_one_custody_event', self.manual_reconnect),
                  ('manual_acknowledgement_survives_restart', self.manual_acknowledged_restart)]
+        if os.environ.get('PAIRED_COLLECTIONS_BROWSER') == '1':
+            steps.append(('paired_multi_bag', self.paired_multi_bag))
         try:
             for name, work in steps:
                 self.step(name, work)
