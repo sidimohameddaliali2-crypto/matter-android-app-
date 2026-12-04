@@ -170,14 +170,14 @@ jobs:
     with:
       artifact-name: matter-qa-apk-${{ github.sha }}
       source-sha: ${{ github.sha }}
-      backend-ref: 3dffd0ae3b6fa1b5c4533d48b28313435ba8f19d
+      backend-ref: 52dcddfe5cbe2384cb942dc295ad2795731d1f4d
   native-api24:
     needs: android-apk
     uses: ./.github/workflows/native-driver-api24.yml
     with:
       artifact-name: matter-qa-apk-${{ github.sha }}
       source-sha: ${{ github.sha }}
-      backend-ref: 3dffd0ae3b6fa1b5c4533d48b28313435ba8f19d
+      backend-ref: 52dcddfe5cbe2384cb942dc295ad2795731d1f4d
   native-upgrade:
     # One-time SDK58 migration gate. Future upgrade PRs require a newly
     # reviewed retained baseline instead of depending on an expired artifact.
