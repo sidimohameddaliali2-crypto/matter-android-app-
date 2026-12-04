@@ -93,7 +93,7 @@ class TrackingStoreInstrumentedTest {
     assertTrue(store.readEvents(128).isEmpty())
     store.recordAction(action("owned-by-b").put("accountId", "synthetic-account-b"))
     assertEquals(listOf("owned-by-b"), store.readEvents(128).map { it["eventId"] })
-    assertEquals(2, store.pendingCount()) // Global count is update-safety metadata, not disclosure.
+    assertEquals(1, store.pendingCount()) // The active driver's count excludes other accounts' retained work.
     expectFailure { store.recordAction(action("owned-by-a")) }
     store.configure("synthetic-account-a")
     assertEquals(listOf("owned-by-a"), store.readEvents(128).map { it["eventId"] })
