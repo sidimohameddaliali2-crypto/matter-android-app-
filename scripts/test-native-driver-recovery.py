@@ -634,5 +634,109 @@ prepare_native_kvm "$2"
         self.assertTrue((results / 'acceleration.txt').exists())
 
 
+class NativeAdbRootReadinessGuards(unittest.TestCase):
+    def run_setup(self, mode, serial='emulator-5554'):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        tools, results = root / 'bin', root / 'results'
+        tools.mkdir()
+        results.mkdir()
+        (tools / 'adb').write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys
+args=sys.argv[1:]
+root=pathlib.Path(os.environ['ROOT_TEST_STATE'])
+mode=os.environ['ROOT_TEST_MODE']
+with open(root/'commands.jsonl','a') as log: log.write(json.dumps(args)+'\\n')
+if args==['wait-for-device']:
+ count=root/'observations'
+ number=int(count.read_text())+1 if count.exists() else 1
+ count.write_text(str(number))
+ sys.exit(1 if mode=='offline' or (mode=='delayed-transport' and number==1) else 0)
+elif args==['get-serialno']:
+ print('another-device' if mode=='foreign-serial' else 'emulator-5554')
+elif args==['shell','getprop','ro.kernel.qemu']:
+ print('0' if mode=='not-emulator' else '1')
+elif args==['shell','id','-u']:
+ if mode=='unknown-uid': print('private-unrecognized-output')
+ elif mode=='wrong-uid': print('1000')
+ elif mode=='already-root' or ((root/'requested').exists() and mode!='stays-shell'): print('0')
+ else: print('2000')
+elif args==['root']:
+ (root/'requested').touch()
+ print('private-unrecognized-output',file=sys.stderr)
+ sys.exit(1 if mode in ('closed-then-root','delayed-transport') else 0)
+else: raise AssertionError('Unexpected ADB command: '+repr(args))
+''')
+        (tools / 'sleep').write_text('#!/bin/sh\nexit 0\n')
+        for tool in tools.iterdir():
+            tool.chmod(0o755)
+        helper = Path(__file__).resolve().parents[1] / '.github/scripts/native-adb-root.sh'
+        env = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'ANDROID_SERIAL': serial,
+               'ROOT_TEST_MODE': mode, 'ROOT_TEST_STATE': str(root)}
+        outcome = subprocess.run(['bash', '-c', 'set -Eeuo pipefail; source "$1"; prepare_native_adb_root "$2"',
+                                  'root-test', str(helper), str(results)], env=env, text=True, capture_output=True, timeout=8)
+        commands = [json.loads(line) for line in (root/'commands.jsonl').read_text().splitlines()] if (root/'commands.jsonl').exists() else []
+        diagnostic = (results/'adb-root.txt').read_text()
+        self.assertNotIn('private-unrecognized-output', diagnostic + outcome.stdout + outcome.stderr)
+        return outcome, commands, diagnostic
+
+    def test_closed_root_response_requires_a_new_verified_root_observation(self):
+        outcome, commands, diagnostic = self.run_setup('closed-then-root')
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertEqual(commands.count(['root']), 1)
+        self.assertEqual(commands.count(['wait-for-device']), 2)
+        self.assertIn('root_request_exit=1', diagnostic)
+        self.assertIn('observation=2', diagnostic)
+        self.assertIn('uid=0', diagnostic)
+        self.assertIn('verified_root=true', diagnostic)
+
+    def test_transient_unavailable_transport_is_reobserved_without_blind_root_request(self):
+        outcome, commands, diagnostic = self.run_setup('delayed-transport')
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertEqual(commands[:2], [['wait-for-device'], ['wait-for-device']])
+        self.assertEqual(commands.count(['root']), 1)
+        self.assertIn('observation=1 wait_exit=1', diagnostic)
+        self.assertIn('observation=3', diagnostic)
+
+    def test_already_root_still_requires_exact_emulator_identity(self):
+        outcome, commands, diagnostic = self.run_setup('already-root')
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertNotIn(['root'], commands)
+        self.assertIn(['get-serialno'], commands)
+        self.assertIn(['shell', 'getprop', 'ro.kernel.qemu'], commands)
+        self.assertIn('verified_root=true', diagnostic)
+
+    def test_wrong_selected_device_stops_before_any_adb_command(self):
+        outcome, commands, _ = self.run_setup('already-root', serial='physical-test-device')
+        self.assertNotEqual(outcome.returncode, 0)
+        self.assertEqual(commands, [])
+
+    def test_foreign_serial_non_emulator_or_wrong_uid_can_never_request_root(self):
+        for mode in ('foreign-serial', 'not-emulator', 'wrong-uid'):
+            with self.subTest(mode=mode):
+                outcome, commands, diagnostic = self.run_setup(mode)
+                self.assertNotEqual(outcome.returncode, 0)
+                self.assertNotIn(['root'], commands)
+                self.assertNotIn('verified_root=true', diagnostic)
+
+    def test_successful_root_command_never_substitutes_for_actual_root_uid(self):
+        outcome, commands, diagnostic = self.run_setup('stays-shell')
+        self.assertNotEqual(outcome.returncode, 0)
+        self.assertEqual(commands.count(['root']), 3)
+        self.assertEqual(commands.count(['wait-for-device']), 4)
+        self.assertIn('root_request_exit=0', diagnostic)
+        self.assertNotIn('verified_root=true', diagnostic)
+
+    def test_unknown_uid_or_unavailable_device_fail_after_bounded_observations(self):
+        for mode in ('unknown-uid', 'offline'):
+            with self.subTest(mode=mode):
+                outcome, commands, diagnostic = self.run_setup(mode)
+                self.assertNotEqual(outcome.returncode, 0)
+                self.assertEqual(commands.count(['wait-for-device']), 4)
+                self.assertNotIn(['root'], commands)
+                self.assertNotIn('verified_root=true', diagnostic)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

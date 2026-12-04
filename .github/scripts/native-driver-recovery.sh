@@ -76,8 +76,8 @@ for attempt in {1..90}; do
 done
 [[ $(timeout 10 adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]
 native_stage=rooted_emulator_and_page_size
-adb root > "$results/adb-root.txt"
-timeout 30 adb wait-for-device
+source "$mobile_root/.github/scripts/native-adb-root.sh"
+prepare_native_adb_root "$results"
 [[ $(adb shell id -u | tr -d '\r') == 0 ]]
 [[ $(adb shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]]
 adb shell cat /proc/meminfo > "$results/emulator-meminfo-after-boot.txt"
