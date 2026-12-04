@@ -144,11 +144,15 @@ test('a photo that stays over the size cap never becomes accepted proof', async 
   } finally { alert.mockRestore(); }
 });
 
-test('retaking returns the second exposure to the original delivery route without duplicating it', async () => {
+test.each([['complete-delivery', true], ['collection-door', true], ['collection-door', false]])(
+  'retaking a %s photo returns the second exposure to its original stop (EXIF %s)', async (source, hasExif) => {
   const orderId = 'b'.repeat(24);
   const actorId = 'a'.repeat(24);
   const p = props();
   p.route.params.deliveryId = orderId;
+  p.route.params.source = source;
+  p.route.params.expectedScheduledTime = '2024-06-15T00:00:00+04:00';
+  const shutterButton = source === 'collection-door' ? 'Take door photo' : 'Take delivery photo';
   const originalDelivery = { _id: orderId, type: 'Collection' };
   p.navigation = createDeliveryStackNavigation([
     { key: 'original-list', name: 'DeliveriesList' },
@@ -164,25 +168,33 @@ test('retaking returns the second exposure to the original delivery route withou
       DateTimeOriginal: '2024:06:15 08:30:' + second, OffsetTimeOriginal: '+00:00',
     } });
     const fix = (time, lat) => ({ timestamp: time, coords: { latitude: lat, longitude: -11, accuracy: 7 } });
-    mockCapture.mockResolvedValueOnce(shot(20)).mockResolvedValueOnce(shot(22));
+    mockCapture.mockResolvedValueOnce(shot(20)).mockImplementationOnce(async () => {
+      now.mockReturnValue(start + 2250);
+      return hasExif ? shot(22) : { ...shot(22), exif: {} };
+    });
     Location.getCurrentPositionAsync.mockResolvedValueOnce(fix(start, 11)).mockResolvedValueOnce(fix(start + 2000, 12));
     persistProofPhoto.mockResolvedValueOnce({ uri: 'file://first.jpg' }).mockResolvedValueOnce({ uri: 'file://second.jpg' });
     const view = await render(<CameraScreen {...p} />);
-    await ready(view); await fireEvent.press(view.getByLabelText('Take delivery photo'));
+    await ready(view); await fireEvent.press(view.getByLabelText(shutterButton));
     await waitFor(() => expect(view.getByText('Retake')).toBeTruthy());
     await fireEvent.press(view.getByText('Retake'));
     expect(deletePhotoFile).toHaveBeenCalledWith('file://first.jpg');
 
     now.mockReturnValue(start + 2000);
-    await ready(view); await fireEvent.press(view.getByLabelText('Take delivery photo'));
+    await ready(view); await fireEvent.press(view.getByLabelText(shutterButton));
     await waitFor(() => expect(view.getByText('Use Photo')).toBeTruthy());
     await act(async () => await fireEvent.press(view.getByText('Use Photo')));
     const asset = p.navigation.popTo.mock.calls[0][1].capturedPhoto;
     expect(mockCapture).toHaveBeenLastCalledWith(expect.objectContaining({ exif: true, base64: false, skipProcessing: true }));
     expect(Location.getCurrentPositionAsync).toHaveBeenCalledTimes(2);
     expect(asset.uri).toBe('file://second.jpg');
+    if (source === 'collection-door') expect(asset.capture).toMatchObject({purpose:source,expectedScheduledTime:p.route.params.expectedScheduledTime});
+    else expect(asset.capture.purpose).toBeUndefined();
     const capturedAt = new Date(start + 2000).toISOString();
-    expect(asset.capture.evidence).toEqual({ cameraBinding: { orderId, actorId, capturedAt }, photoSource: 'camera',
+    if (!hasExif) expect(asset.capture.evidence).toEqual({ photoSource: 'camera', cameraCaptureInterval: {
+      orderId, actorId, startedAt: capturedAt, finishedAt: new Date(start + 2250).toISOString(),
+    } });
+    else expect(asset.capture.evidence).toEqual({ cameraBinding: { orderId, actorId, capturedAt }, photoSource: 'camera',
       photoCapturedAt: capturedAt, location: { lat: 12, lng: -11 }, handsetFix: { version: 1, observedAt: capturedAt, accuracyMetres: 7 } });
     const state = p.navigation.getState();
     expect(state.routes.map(({ key }) => key)).toEqual(['original-list', 'original-details']);

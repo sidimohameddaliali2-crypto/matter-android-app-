@@ -13,7 +13,8 @@ import { compressToTarget, defaultCompressDeps } from '../offline/photoPipeline'
 import { ensureProofStorageSpace } from '../offline/storageHealth';
 
 const CameraScreen = ({ navigation, route }) => {
-  const { source, deliveryId } = route.params || {};
+  const { source, deliveryId, expectedScheduledTime } = route.params || {};
+  const door = source === 'collection-door';
   const [permission, requestPermission] = useCameraPermissions();
   const [isFlashOn, setIsFlashOn] = useState(false);
   const [photo, setPhoto] = useState(null);
@@ -41,7 +42,7 @@ const CameraScreen = ({ navigation, route }) => {
       ownedPhoto.current = null;
       deletePhotoFile(abandoned?.uri);
     };
-  }, [isFocused, deliveryId]);
+  }, [isFocused, deliveryId, source, expectedScheduledTime]);
 
   useEffect(() => {
     if (!isFocused || !permission?.granted || !canBindCamera(deliveryId, offlineSyncService.getAccountId())) return;
@@ -81,9 +82,11 @@ const CameraScreen = ({ navigation, route }) => {
       saved = await persistProofPhoto(compressed.uri, { expectedBytes: compressed.bytes });
       if (!isCurrent()) return;
       if (deliveryId) {
-        const evidence = cameraEvidence({ orderId: deliveryId, actorId, exif: raw.exif, started, finished, position: await position });
+        const evidence = cameraEvidence({ orderId: deliveryId, actorId, exif: raw.exif, started, finished, position: await position, collectionDoor: door });
         if (!isCurrent()) return;
-        saved = { ...saved, capture: { orderId: deliveryId, actorId, session, evidence } };
+        if (door && (!(evidence.cameraBinding || evidence.cameraCaptureInterval) || !expectedScheduledTime)) throw new Error('The visit or camera time could not be confirmed. Reopen this stop and retake the door photo.');
+        saved = { ...saved, capture: { orderId: deliveryId, actorId, session, evidence,
+          ...(door && {purpose:source, expectedScheduledTime}) } };
       }
       ownedPhoto.current = saved;
       setIsCameraReady(false);
@@ -245,12 +248,13 @@ const CameraScreen = ({ navigation, route }) => {
 
         {/* Capture button */}
         <View style={styles.captureArea}>
+          {door && <Text style={styles.readyText}>Photograph the customer’s door or pickup location.</Text>}
           {!isCameraReady && (
             <Text style={styles.readyText}>Camera initializing...</Text>
           )}
           <TouchableOpacity
             style={[styles.captureBtn, isBusy && styles.captureBtnBusy]}
-            accessibilityLabel="Take delivery photo"
+            accessibilityLabel={door ? 'Take door photo' : 'Take delivery photo'}
             onPress={handleCapture}
             activeOpacity={0.7}
             disabled={isBusy || !isCameraReady}

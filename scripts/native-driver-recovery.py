@@ -175,9 +175,16 @@ def assert_receipt(state, info, original_bags, attempt_start, saved_at, reconnec
     require(len(timeline) == 1, 'Restart/replay created duplicate collection timeline receipts.')
     require(timeline[0].get('newValues', {}).get('noBagsAvailable') is True, 'Timeline lost the no-bag result.')
     require(bag_custody(state) == original_bags, 'A no-bag report changed bag custody/history.')
-    require(not state['reviews'] and not state['photoReceipts'] and state['uploadedObjects'] == 0,
-            'The no-bag flow invented bag exceptions or photo evidence.')
-    require(any(request['method'] == 'POST' and request['path'] == '/api/deliveries/' + info['collection']['id'] + '/collect'
+    photos = state['photoReceipts']
+    require(not state['reviews'] and len(photos) == state['uploadedObjects'] == 1,
+            'A no-bag visit requires one door photo and zero bag exceptions.')
+    photo = photos[0]
+    require(photo['orderId'] == collection['_id'] and photo['actor'] == receipt['actor'] and
+            photo.get('url') and photo['url'] == details.get('collectedPhotoUrl') and
+            collection.get('proof', {}).get('photoSource') == 'camera', 'Door photo did not match the original visit.')
+    if native_pending is not None:
+        require(photo['clientId'] == native_pending['photoId'], 'Uploaded a different photo after restart.')
+    require(any(request['method'] == 'POST' and request['path'] == '/api/deliveries/' + info['collection']['id'] + '/collect/v3'
                 for request in collection_requests(state, info)), 'The canonical native collection request was not observed.')
     return {'eventId': receipt['eventId'], 'occurredAt': receipt['occurredAt'], 'receivedAt': receipt['receivedAt'],
             'timelineCount': len(timeline), 'collectionWriteRequests': len(collection_requests(state, info)),
@@ -222,8 +229,10 @@ def assert_manual_receipt(state, info, original_bags, original_collection, entry
             'Manual server receipt must describe the later reconnect, separately from entry time.')
     require(not bag.get('returnedAt') and not bag.get('returnedBy'), 'A driver collection invented a warehouse return receipt.')
     require(collection_from(state, info) == original_collection, 'Standalone collection changed the earlier stop, warehouse receipt or refund.')
-    require(not state['reviews'] and not state['photoReceipts'] and state['uploadedObjects'] == 0,
-            'Manual collection invented review or photo evidence.')
+    original_photo = original_collection.get('collectionDetails', {}).get('collectedPhotoUrl')
+    require(not state['reviews'] and state['uploadedObjects'] == int(bool(original_photo)) and
+            [photo.get('url') for photo in state['photoReceipts']] == ([original_photo] if original_photo else []),
+            'Manual collection changed the previously recorded photo evidence.')
     writes = manual_return_requests(state, info)
     require(writes and all(request['method'] == 'PATCH' for request in writes), 'The actual native return route was not observed.')
     return {'eventId': event['eventId'], 'occurredAt': event['occurredAt'], 'occurredAtSource': event['occurredAtSource'],
@@ -273,7 +282,7 @@ class Journey:
     def tree(self):
         root = self.read_tree()
         steps = self.report['steps']
-        if not steps or steps[-1]['name'] != 'paired_multi_bag' or steps[-1]['status'] != 'running':
+        if not steps or steps[-1]['name'] not in ('explicit_no_bags_saved_offline', 'paired_multi_bag') or steps[-1]['status'] != 'running':
             return root
         if location_accuracy_turn_on(root) is None:
             return root
@@ -520,7 +529,7 @@ class Journey:
         require(item['status'] in ('pending', 'syncing', 'failed'), 'Offline evidence was incorrectly marked acknowledged.')
         self.report['nativePending'] = {'eventId': item.get('operationId') or item['id'],
             'occurredAt': data.get('occurredAt') or data.get('proof', {}).get('timestamp') or item['timestamp'],
-            'status': item['status'], 'noBagsAvailable': True}
+            'status': item['status'], 'noBagsAvailable': True, 'photoId': data['photo']['clientId']}
 
     def capture_manual_pending_sqlite(self):
         # Stopped-process native storage is evidence. Do not mutate it or
@@ -754,17 +763,21 @@ class Journey:
         assert_unsubmitted(self.api('/__fixture__/state'), self.info, self.original_bags)
         self.diagnostic('03-offline-cold-start')
 
+    def tap_alert_confirmation(self, caption):
+        matches = [node for node in self.tree().iter('node')
+                   if any(label.casefold() == caption.casefold() for label in labels(node)) and bounds(node)]
+        require(len(matches) == 1, f'Missing or ambiguous confirmation: {caption}')
+        self.tap_node(matches[0])
+
     def save_no_bags(self):
         self.tap('Synthetic Customer')
-        self.tap_node(self.scroll_to('No bags available'))
-        self.wait_text('No bags available?')
         self.report['attemptStartedAt'] = utc_now()
-        # Android may uppercase native Alert button labels.
-        root = self.tree()
-        confirm = next((node for node in root.iter('node')
-                        if any(label.casefold() == 'confirm no bags' for label in labels(node)) and bounds(node)), None)
-        require(confirm is not None, 'The explicit no-bags confirmation is missing.')
-        self.tap_node(confirm)
+        self.adb('shell', 'pm', 'grant', PACKAGE, 'android.permission.CAMERA')
+        self.tap_node(self.scroll_to('Bag not there'))
+        self.capture_paired_photo('Take door photo')
+        self.tap_node(self.scroll_to('Confirm no bags'))
+        self.wait_text('No bags available?')
+        self.tap_alert_confirmation('Confirm no bags')
         self.wait_text('No-bag report saved')
         self.wait_text(PENDING_TEXT)
         self.report['savedAt'] = utc_now()
@@ -954,8 +967,8 @@ class Journey:
         (self.results / 'manual-final-server-state.json').write_text(json.dumps(state, indent=2))
         self.diagnostic('15-manual-final-confirmed')
 
-    def capture_paired_photo(self):
-        for control in ('Take delivery photo', 'Use Photo'):
+    def capture_paired_photo(self, shutter):
+        for control in (shutter, 'Use Photo'):
             deadline = time.monotonic() + 45
             while time.monotonic() < deadline:
                 root = self.tree()
@@ -968,7 +981,7 @@ class Journey:
                 time.sleep(0.2)
             else:
                 raise AssertionError(f'Camera proof stopped before the installed app presented {control!r}.')
-        self.wait_text('Enter QR Code Manually', exact=True)
+        self.wait_text('Stop details', exact=True)
 
     def read_paired_outbox(self, order_id):
         require(not self.adb('shell', 'pidof', PACKAGE, check=False), 'Cannot verify the queued pickup while its process is writing.')
@@ -1041,8 +1054,8 @@ class Journey:
             time.sleep(0.15)
         require((self.results / 'web-multibag-assigned.json').is_file(), 'Paired web client did not assign the multi-bag pickup.')
         self.tap(name)
-        self.tap_node(self.scroll_to('Complete Delivery'))
-        self.capture_paired_photo()
+        self.tap_node(self.scroll_to('Scan bag'))
+        self.wait_text('Enter QR Code Manually', exact=True)
         for index, label in enumerate(bag_ids):
             if index:
                 self.tap_node(self.scroll_to('Scan another label'))
@@ -1050,6 +1063,8 @@ class Journey:
             self.enter_text(0, label, 'linked_label', 'Printed bag ID')
             self.finish_text_entry(0, label, 'linked-manual-label')
             self.tap('Submit Code')
+            if index == 0:
+                self.capture_paired_photo('Take delivery photo')
             self.wait_text('Stop details')
             self.scroll_to(label.replace('-', '_') + ' · Manual entry')
         quantity_field = self.scroll_to('Number picked up', exact=True)
@@ -1065,6 +1080,8 @@ class Journey:
         self.adb('shell', 'svc', 'wifi', 'disable')
         self.adb('shell', 'svc', 'data', 'disable')
         self.tap_node(self.scroll_to('Submit pickup'))
+        self.wait_text('Confirm pickup?')
+        self.tap_alert_confirmation('Confirm pickup')
         self.wait_text(PENDING_TEXT)
         self.adb('shell', 'am', 'force-stop', PACKAGE)
         payload = self.read_paired_outbox(order_id)

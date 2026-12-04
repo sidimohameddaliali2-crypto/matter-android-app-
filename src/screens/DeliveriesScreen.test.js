@@ -60,10 +60,10 @@ async function show(params) {
 test('focus plus return-route refresh restores cached collections without a false error alert', async () => {
   await saveWorklist('driver-a', 'profile-a', [{ _id: 'original-collection', type: 'Collection', status: 'assigned',
     customerName: 'Synthetic collection', scheduledTime: '2026-12-03T03:00:00.000Z' }], {});
-  const saved = await sync.addToSyncQueue('original-collection', 'completeDelivery', {
-    stopType: 'Collection', noBagsAvailable: true,
-    proof: { type: 'bag_collection', timestamp: '2026-12-04T09:00:00.000Z' },
-  });
+  const saved = { id:'old-no-bag',operationId:'mobile:old-no-bag',deliveryId:'original-collection',action:'completeDelivery',
+    timestamp:'2026-12-04T09:00:00.000Z',status:'pending',retries:0,
+    data:{stopType:'Collection',noBagsAvailable:true,proof:{type:'bag_collection',timestamp:'2026-12-04T09:00:00.000Z'}} };
+  await AsyncStorage.setItem('delivery_sync_queue:driver-a',JSON.stringify([saved]));
   const { view, store, actions, navigation } = await show({ refresh: true, openTab: 'collection' });
   await waitFor(() => expect(actions.filter(action => action.type === fetchDriverDeliveries.fulfilled.type)).toHaveLength(1));
   await waitFor(() => expect(actions.filter(action => action.type === 'deliveries/processSyncQueue/fulfilled')).toHaveLength(2));

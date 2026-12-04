@@ -60,7 +60,7 @@ cat /proc/meminfo > "$results/host-memory-before.txt"
 # memory below; this configured amount is not a physical-device memory claim.
 printf '{"androidApi":24,"memoryMiB":2048,"cores":2}\n' > "$results/emulator-configuration.json"
 emulator -avd matter-native-recovery -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
-  -gpu swiftshader_indirect -memory 2048 -cores 2 -camera-back none -camera-front none > "$results/emulator.log" 2>&1 &
+  -gpu swiftshader_indirect -memory 2048 -cores 2 -camera-back emulated -camera-front none > "$results/emulator.log" 2>&1 &
 emulator_pid=$!
 timeout 180 adb wait-for-device
 for attempt in {1..90}; do

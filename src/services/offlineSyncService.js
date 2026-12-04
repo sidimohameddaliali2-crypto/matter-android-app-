@@ -4,7 +4,7 @@ import { backoffDelayMs } from '../offline/backoff';
 import { acknowledgeWorklist } from './worklistCache';
 import api from './api';
 import { deliveryService } from './deliveryService';
-import { completionRequestForServer } from './cameraProof';
+import { completionRequestForServer, doorVisitTime } from './cameraProof';
 import {
   account, generation, configureAccount, keyForAccount, locked, readQueue,
   writeQueue, removeQueue, initializeStorage, adoptStorageAdapter,
@@ -35,6 +35,7 @@ function completionPayload(item, photoUrl) {
   const operationId = operationIdFor(item);
   if (stopType === 'Collection') return {
     eventId: operationId, operationId, proof,
+    ...(data.noBagPhotoContract === 3 && { photoClientId: photo.clientId }),
     ...(data.reportedQuantity !== undefined && { reportedQuantity: data.reportedQuantity }),
     ...(data.incompleteIdentification !== undefined && { incompleteIdentification: data.incompleteIdentification }),
     photoUrl: photoUrl || data.photoUrl || proof?.photoUrl,
@@ -45,8 +46,36 @@ function completionPayload(item, photoUrl) {
   };
   return { ...data, operationId, proof, ...(photoUrl && { photoUrl }) };
 }
-const extendedPickup = item => item.data.stopType === 'Collection' && item.data.noBagsAvailable !== true &&
-  (item.data.reportedQuantity !== undefined || item.data.incompleteIdentification !== undefined);
+function collectionContract(item) {
+  if (item.data.stopType !== 'Collection') return null;
+  if (item.data.noBagPhotoContract === 3) return 3;
+  if (item.data.noBagsAvailable !== true &&
+      (item.data.reportedQuantity !== undefined || item.data.incompleteIdentification !== undefined)) return 2;
+  return 1;
+}
+
+function noBagCapture(data, deliveryId) {
+  const { proof, photo } = data;
+  const visitTime = doorVisitTime(proof, deliveryId, account);
+  const interval = proof?.cameraCaptureInterval;
+  if (data.bagId || proof?.bagId || proof?.scannedBags?.length || proof?.bagAcquisitions?.length ||
+      proof?.bagIds?.length || proof?.returnedBags?.length) {
+    throw new Error('A no-bag report cannot include collected bag labels. Keep the original scan for review.');
+  }
+  if (!account || !deliveryId || typeof photo?.uri !== 'string' || !photo.uri.startsWith('file://') ||
+      typeof photo.clientId !== 'string' || !photo.clientId.trim() || photo.orderId !== deliveryId ||
+      data.photoUrl || proof?.photoUrl || proof?.images?.length || proof?.photoSource !== 'camera' ||
+      !visitTime || (interval && (data.location || proof.timestamp !== visitTime || (data.occurredAt && data.occurredAt !== visitTime)))) {
+    throw new Error('A no-bag report needs the original door photo taken for this driver and collection.');
+  }
+  if (data.location && !proof.handsetFix) {
+    throw new Error('The no-bag photo cannot use a location recorded after capture.');
+  }
+  if (data.incompleteIdentification || (data.reportedQuantity != null && data.reportedQuantity !== 0)) {
+    throw new Error('A no-bag report must record zero bags.');
+  }
+  return { ...data, ...(interval && { occurredAt: visitTime }), noBagPhotoContract: 3, reportedQuantity: 0, incompleteIdentification: false };
+}
 
 const collectionReview = receipt => ({
   status: 'needs_review', collectionOpen: true, bagUnderReview: true, retryable: false, reviewReceipt: receipt,
@@ -99,7 +128,11 @@ export const offlineSyncService = {
   },
   async addToSyncQueue(deliveryId, action, data, expectedGeneration = generation, reviewReceipt = null) {
     const key = keyForAccount();
-    const normalized = action === 'returnBag' ? { ...data, bagId: toBagResourceId(data.bagId) } : data;
+    let normalized = action === 'returnBag' ? { ...data, bagId: toBagResourceId(data.bagId) } : data;
+    if (data.stopType === 'Collection' && data.noBagsAvailable === true) {
+      if (action !== 'completeDeliveryWithPhoto') throw new Error('A no-bag report requires a door photo.');
+      normalized = noBagCapture(data, deliveryId);
+    }
     const captureId = normalized.stopType === 'Collection' ? normalized.operationId : null;
     const resourceId = action === 'returnBag' ? normalized.bagId : deliveryId;
     const saved = await locked(async () => {
@@ -173,12 +206,19 @@ export const offlineSyncService = {
   async syncItem(item, key = keyForAccount(), currentGeneration = generation) {
     if (currentGeneration !== generation) return;
     await this.updateSyncItemStatus(item.id, 'syncing', null, { key });
+    const submittingDriver = account;
     let attemptToken = null;
     try {
       const token = await AsyncStorage.getItem('token');
       attemptToken = token;
       const options = token ? { headers: { Authorization: `Bearer ${token}` } } : undefined;
       if (currentGeneration !== generation) return;
+      const interval = item.data?.proof?.cameraCaptureInterval;
+      if (interval && (collectionContract(item) !== 3 || item.data.noBagsAvailable !== true ||
+          !doorVisitTime(item.data.proof, item.deliveryId, account) || interval.finishedAt !== item.data.occurredAt ||
+          interval.finishedAt !== item.data.proof.timestamp || item.data.location)) {
+        throw Object.assign(new Error('The saved door photo does not match this visit or account.'), { retryable: false });
+      }
       const binding = item.data?.proof?.cameraBinding;
       if (binding && (binding.orderId !== item.deliveryId || binding.actorId !== account)) {
         throw Object.assign(new Error('Photo belongs to another delivery or account.'), { retryable: false });
@@ -201,10 +241,19 @@ export const offlineSyncService = {
           }
           if (currentGeneration !== generation) return;
           const payload = completionPayload(item, photoUrl);
-          const versioned = extendedPickup(item);
-          const endpoint = versioned ? 'collect/v2' : item.data.stopType === 'Collection' ? 'collect' : 'complete';
+          const contract = collectionContract(item);
+          const endpoint = contract > 1 ? `collect/v${contract}` : contract === 1 ? 'collect' : 'complete';
           response = options ? await api.post(`/deliveries/${item.deliveryId}/${endpoint}`, payload, options) : await api.post(`/deliveries/${item.deliveryId}/${endpoint}`, payload);
-          if (versioned && response.data?.data?.delivery?.collectionDetails?.completionReceipt?.eventId !== operationIdFor(item)) {
+          const delivery = response.data?.data?.delivery;
+          const receipt = delivery?.collectionDetails?.completionReceipt;
+          if (contract === 3 && (String(response.headers?.['x-matter-collection-contract']) !== '3' ||
+              delivery?._id !== item.deliveryId || !submittingDriver || receipt?.actor !== submittingDriver ||
+              receipt.noBagsAvailable !== true || receipt.eventId !== operationIdFor(item) ||
+              !photoUrl || delivery.collectionDetails.collectedPhotoUrl !== photoUrl ||
+              (interval && Date.parse(receipt.occurredAt) !== Date.parse(interval.finishedAt)))) {
+            throw new Error('The server did not confirm the original door photo and visit. The evidence is still saved on this phone.');
+          }
+          if (contract === 2 && receipt?.eventId !== operationIdFor(item)) {
             throw new Error('The server did not confirm the original pickup receipt. The evidence is still saved on this phone.');
           }
           break;
@@ -233,7 +282,9 @@ export const offlineSyncService = {
     } catch (error) {
       if (error?.queueStorageFailure) throw error;
       const status = errorStatus(error);
-      if (extendedPickup(item) && status === 404 && String(error.response?.headers?.['x-matter-collection-contract']) !== '2') {
+      const contract = collectionContract(item);
+      const unsupportedRoute = status === 404 || (contract === 3 && status === 405);
+      if (contract > 1 && unsupportedRoute && String(error.response?.headers?.['x-matter-collection-contract']) !== String(contract)) {
         await this.updateSyncItemStatus(item.id, 'failed', 'Pickup evidence is saved. Waiting for server support for this capture.', {
           key, retryable: true, lastErrorStatus: status, incrementRetry: true,
           nextAttemptAt: new Date(Date.now() + 5 * 60_000).toISOString(),
@@ -241,7 +292,7 @@ export const offlineSyncService = {
         throw error;
       }
       const review = bagReviewResponse(error);
-      if (review && (!extendedPickup(item) || review.data?.delivery?.collectionDetails?.syncReview?.eventId === operationIdFor(item)) &&
+      if (review && contract !== 3 && (contract !== 2 || review.data?.delivery?.collectionDetails?.syncReview?.eventId === operationIdFor(item)) &&
           ['returnBag', 'completeDelivery', 'completeDeliveryWithPhoto'].includes(item.action)) {
         if (item.action === 'returnBag') {
           await this.updateSyncItemStatus(item.id, 'needs_review', null, { key, reviewReceipt: review, collectionOpen: false });
