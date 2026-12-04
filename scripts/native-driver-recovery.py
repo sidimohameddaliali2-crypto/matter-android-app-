@@ -244,9 +244,19 @@ class Journey:
         (self.results / 'journey.json').write_text(json.dumps(self.report, indent=2) + '\n')
 
     def adb(self, *args, timeout=20, check=True, binary=False):
-        result = subprocess.run(['adb', '-s', SERIAL, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                timeout=timeout, check=False)
+        secret_input = args[:3] == ('shell', 'input', 'text')
+        try:
+            result = subprocess.run(['adb', '-s', SERIAL, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            if secret_input:
+                raise RuntimeError('adb shell input text [REDACTED] timed out; input values withheld.') from None
+            raise
         if check and result.returncode:
+            if secret_input:
+                # Native-tool errors may echo their argv in stderr too. Retain
+                # only the operation and status, including for synthetic input.
+                raise RuntimeError(f'adb shell input text [REDACTED] failed (exit {result.returncode}); input values withheld.')
             raise RuntimeError('adb ' + ' '.join(args[:4]) + ': ' + result.stderr.decode(errors='replace')[-600:])
         return result.stdout if binary else result.stdout.decode(errors='replace').strip()
 
@@ -604,6 +614,23 @@ class Journey:
         raise AssertionError('The actual native Sign in button did not acquire keyboard focus; submission refused.')
 
     def login_and_cache(self):
+        if os.environ.get('PAIRED_COLLECTIONS_BROWSER') == '1':
+            self.paired_login_and_cache()
+            return
+        fields = [node for node in self.tree().iter('node') if node.get('class') == 'android.widget.EditText' and bounds(node)]
+        require(len(fields) == 2, 'Expected the actual email and password login controls.')
+        self.enter_text(0, self.info['driverA']['email'], 'email', 'driver@matter.com')
+        self.enter_text(1, self.info['driverA']['password'], 'password', '••••••••', secret=True)
+        self.finish_text_entry(1, self.info['driverA']['password'], 'login', secret=True)
+        self.tap('Sign in', exact=True)
+        self.wait_text('Dashboard', timeout=75)
+        self.collection_list()
+        state = self.api('/__fixture__/state')
+        require(any(request['method'] == 'POST' and request['path'] == '/api/auth/login' for request in state['requests']),
+                'The native login never reached the real auth route.')
+        self.diagnostic('02-online-cached-work')
+
+    def paired_login_and_cache(self):
         driver = self.info['driverA']
         self.enter_text(0, driver['email'], 'email', 'driver@matter.com')
         self.enter_text(1, driver['password'], 'password', '••••••••', secret=True)
@@ -628,8 +655,7 @@ class Journey:
                 'The installed driver app did not fetch its authorized roster after login.')
         self.report['nativeLogin'].update(dashboardObserved=True, driverRosterObserved=True)
         self.diagnostic('02-online-cached-work')
-        if os.environ.get('PAIRED_COLLECTIONS_BROWSER') == '1':
-            self.paired_worklist_refresh()
+        self.paired_worklist_refresh()
 
     def paired_worklist_refresh(self):
         name = self.info['assignmentPickup']['customerName']

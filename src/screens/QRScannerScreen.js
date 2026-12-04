@@ -162,7 +162,7 @@ const QRScannerScreen = ({ navigation, route }) => {
   return (
     <View className="flex-1 bg-black">
       {cameraReady && <CameraView
-        style={StyleSheet.absoluteFillObject}
+        style={StyleSheet.absoluteFill}
         facing={facing}
         enableTorch={facing === 'back' && isFlashOn}
         onBarcodeScanned={scanned ? undefined : handleBarcodeScanned}

@@ -1,7 +1,7 @@
 import React from 'react';
 import { Provider } from 'react-redux';
 import { configureStore } from '@reduxjs/toolkit';
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react-native';
+import { render, screen, fireEvent, waitFor, act, userEvent } from '@testing-library/react-native';
 import * as Location from 'expo-location';
 import RouteNavigatorScreen from '../src/screens/RouteNavigatorScreen';
 import deliveriesReducer, { fetchDriverDeliveries } from '../src/store/deliveriesSlice';
@@ -19,7 +19,7 @@ jest.mock('react-native-maps', () => {
   }), Marker: React.forwardRef((props, ref) => {
     React.useImperativeHandle(ref, () => ({ redraw: jest.fn() }));
     return <View {...props} />;
-  }), Polyline: 'Polyline', PROVIDER_GOOGLE: 'google' };
+  }), Polyline: props => <View {...props} testID="route-polyline" />, PROVIDER_GOOGLE: 'google' };
 });
 jest.mock('@react-navigation/native', () => ({ useIsFocused: () => mockFocused, useFocusEffect: callback => require('react').useEffect(() => mockFocused ? callback() : undefined, [mockFocused, callback]) }));
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }));
@@ -29,12 +29,12 @@ jest.mock('../src/services/driverService', () => ({ driverService: { getTodayDel
 jest.mock('../src/utils/logger', () => ({ __esModule: true, default: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
 
 const delivery = { _id: 'a', customerName: 'Test Stop', status: 'assigned', displayStatus: 'pending', gpsLocation: { lat: 20.03, lng: -139.984 } };
-function setup(data = [delivery]) {
+async function setup(data = [delivery]) {
   const initial = deliveriesReducer(undefined, { type: 'init' });
   const store = configureStore({ reducer: { deliveries: deliveriesReducer }, preloadedState: { deliveries: { ...initial, deliveries: data } } });
   const navigation = { navigate: jest.fn() };
   const tree = () => <Provider store={store}><RouteNavigatorScreen navigation={navigation} /></Provider>;
-  return { ...render(tree()), tree, store };
+  return { ...(await render(tree())), tree, store };
 }
 beforeEach(() => {
   jest.clearAllMocks();
@@ -45,15 +45,15 @@ beforeEach(() => {
 });
 
 test('GPS watcher restarts after switching away and back', async () => {
-  const view = setup();
+  const view = await setup();
   await waitFor(() => expect(Location.getCurrentPositionAsync).toHaveBeenCalled());
-  fireEvent.press(screen.getByText('Start route'));
+  await fireEvent.press(screen.getByText('Start route'));
   await waitFor(() => expect(Location.watchPositionAsync).toHaveBeenCalledTimes(1));
   mockFocused = false;
-  view.rerender(view.tree());
+  await view.rerender(view.tree());
   expect(mockWatchRemove).toHaveBeenCalledTimes(1);
   mockFocused = true;
-  view.rerender(view.tree());
+  await view.rerender(view.tree());
   await waitFor(() => expect(driverService.getTodayDeliveries).toHaveBeenCalledTimes(2));
   await waitFor(() => expect(Location.watchPositionAsync).toHaveBeenCalledTimes(2));
   expect(screen.getByText('Navigating')).toBeTruthy();
@@ -63,16 +63,16 @@ test('late previous-stop directions cannot overwrite current-stop route', async 
   driverService.getTodayDeliveries.mockResolvedValue([delivery, nextDelivery]);
   const resolvers = [];
   driverService.getRouteDirections.mockImplementation(() => new Promise(r => { resolvers.push(r); }));
-  const view = setup([delivery, nextDelivery]);
+  const view = await setup([delivery, nextDelivery]);
   await waitFor(() => expect(Location.getCurrentPositionAsync).toHaveBeenCalled());
-  fireEvent.press(screen.getByText('Start route'));
+  await userEvent.setup().press(screen.getByText('Start route'));
   await waitFor(() => expect(resolvers).toHaveLength(1));
-  act(() => view.store.dispatch(fetchDriverDeliveries.fulfilled({ deliveries: [nextDelivery], meta: null })));
+  await act(() => view.store.dispatch(fetchDriverDeliveries.fulfilled({ deliveries: [nextDelivery], meta: null })));
   await waitFor(() => expect(resolvers).toHaveLength(2));
   const nextRoute = { ...routeFixture, polyline: [{ latitude: 20, longitude: -140 }, { latitude: 20.04, longitude: -139.98 }] };
   await act(async () => resolvers[1](nextRoute));
-  expect(view.UNSAFE_getByType('Polyline').props.coordinates).toEqual(nextRoute.polyline);
+  expect(view.getByTestId('route-polyline').props.coordinates).toEqual(nextRoute.polyline);
   await act(async () => resolvers[0](routeFixture));
   expect(screen.getByText('Next Stop')).toBeTruthy();
-  expect(view.UNSAFE_getByType('Polyline').props.coordinates).toEqual(nextRoute.polyline);
+  expect(view.getByTestId('route-polyline').props.coordinates).toEqual(nextRoute.polyline);
 });

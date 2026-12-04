@@ -16,7 +16,7 @@ jest.mock('../services/offlineSyncService', () => ({ offlineSyncService: { getAc
 jest.mock('../store/deliveriesSlice', () => ({ refreshDriverWorklist: jest.fn() }));
 jest.mock('@react-native-community/netinfo', () => ({ addEventListener: jest.fn() }));
 
-test('foreground subscription follows the current owner, missed events, suspension and revoked sessions', () => {
+test('foreground subscription follows the current owner, missed events, suspension and revoked sessions', async () => {
   jest.useFakeTimers();
   const priorState = AppState.currentState;
   AppState.currentState = 'active';
@@ -37,34 +37,34 @@ test('foreground subscription follows the current owner, missed events, suspensi
   sync.getSessionGeneration.mockReturnValue(1);
   const dispatch = jest.fn(() => Promise.resolve());
   useDispatch.mockReturnValue(dispatch);
-  const hook = renderHook(useDriverWorklistSync);
+  const hook = await renderHook(useDriverWorklistSync);
   try {
     expect(io).toHaveBeenCalledTimes(1);
     expect(io).toHaveBeenCalledWith('http://127.0.0.1:4011/driver-sync', expect.objectContaining({ path: '/socket.io', auth: { token: 'fixture-token' } }));
     const first = sockets[0];
-    act(() => { first.handlers.connect(); first.handlers['worklist:invalidate'](); hook.result.current(); });
+    await act(() => { first.handlers.connect(); first.handlers['worklist:invalidate'](); hook.result.current(); });
     expect(refreshDriverWorklist.mock.calls.map(call => call[1])).toEqual([false, true, true, true]);
-    act(() => { jest.advanceTimersByTime(25_000); });
+    await act(() => { jest.advanceTimersByTime(25_000); });
     expect(dispatch).toHaveBeenCalledTimes(5);
-    act(() => appChange('background'));
+    await act(() => appChange('background'));
     expect(first.disconnect).toHaveBeenCalledTimes(1);
-    act(() => { first.handlers['worklist:invalidate'](); jest.advanceTimersByTime(30_000); });
+    await act(() => { first.handlers['worklist:invalidate'](); jest.advanceTimersByTime(30_000); });
     expect(dispatch).toHaveBeenCalledTimes(5);
-    act(() => appChange('active'));
+    await act(() => appChange('active'));
     expect(io).toHaveBeenCalledTimes(2);
-    act(() => { networkChange({ isConnected: false }); networkChange({ isConnected: true }); });
+    await act(() => { networkChange({ isConnected: false }); networkChange({ isConnected: true }); });
     expect(io).toHaveBeenCalledTimes(3);
     const before = dispatch.mock.calls.length;
     sync.getSessionGeneration.mockReturnValue(2);
-    act(() => sockets.at(-1).handlers['worklist:invalidate']());
+    await act(() => sockets.at(-1).handlers['worklist:invalidate']());
     expect(dispatch).toHaveBeenCalledTimes(before);
     useAuth.mockReturnValue({});
-    hook.rerender();
+    await hook.rerender();
     expect(sockets.at(-1).disconnect).toHaveBeenCalledTimes(1);
     expect(unsubscribe).toHaveBeenCalledTimes(1);
     expect(remove).toHaveBeenCalledTimes(1);
   } finally {
-    hook.unmount();
+    await hook.unmount();
     AppState.currentState = priorState;
     jest.restoreAllMocks();
     jest.useRealTimers();

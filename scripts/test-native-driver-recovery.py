@@ -288,6 +288,19 @@ class NativeTextEntryGuards(unittest.TestCase):
             'focused': str(focused).lower(), 'password': str(secret).lower(), 'bounds': '[10,10][300,100]',
             'package': native.PACKAGE})
 
+    def test_failed_or_timed_out_adb_input_never_echoes_injected_values(self):
+        value = 'synthetic-secret-must-stay-private'
+        failures = [SimpleNamespace(returncode=1, stdout=b'', stderr=('Rejected input: ' + value).encode()),
+                    subprocess.TimeoutExpired(['adb', 'shell', 'input', 'text', value], 20)]
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__), tempfile.TemporaryDirectory() as directory:
+                journey = self.journey(directory)
+                mock = {'side_effect': failure} if isinstance(failure, Exception) else {'return_value': failure}
+                with patch.object(native.subprocess, 'run', **mock), self.assertRaises(RuntimeError) as caught:
+                    journey.adb('shell', 'input', 'text', value)
+                self.assertNotIn(value, str(caught.exception))
+                self.assertIn('[REDACTED]', str(caught.exception))
+
     def test_ime_death_after_observation_never_turns_into_activity_back(self):
         with tempfile.TemporaryDirectory() as directory:
             journey = self.journey(directory)
@@ -392,7 +405,7 @@ class NativeTextEntryGuards(unittest.TestCase):
                  patch.object(native.time, 'monotonic', side_effect=[0, 1, 46]), patch.object(native.time, 'sleep'), \
                  patch.object(journey, 'wait_text') as wait_text:
                 with self.assertRaisesRegex(AssertionError, 'no new driver login POST'):
-                    journey.login_and_cache()
+                    journey.paired_login_and_cache()
                 wait_text.assert_not_called()
 
     def test_exact_readback_rejects_the_observed_dropped_first_character(self):

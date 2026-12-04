@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
 import { MemoryOfflineRepository } from './memoryRepository';
 import { deliveryService } from '../services/deliveryService';
 import {
@@ -13,7 +13,7 @@ import {
 } from './photoPipeline';
 import type { PhotoRecord } from './types';
 
-jest.mock('expo-file-system', () => ({
+jest.mock('expo-file-system/legacy', () => ({
   documentDirectory: 'file://documents/',
   makeDirectoryAsync: jest.fn().mockResolvedValue(undefined),
   copyAsync: jest.fn().mockResolvedValue(undefined),

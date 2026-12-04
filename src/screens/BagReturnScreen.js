@@ -275,7 +275,7 @@ const BagReturnScreen = () => {
         <View className="flex-1 bg-black">
           {cameraReady && (
             <CameraView
-              style={StyleSheet.absoluteFillObject}
+              style={StyleSheet.absoluteFill}
               facing="back"
               enableTorch={isFlashOn}
               onBarcodeScanned={handleBarcodeScanned}

@@ -210,7 +210,7 @@ const CameraScreen = ({ navigation, route }) => {
       {/* Camera fills the whole screen — no pointerEvents manipulation */}
       <CameraView
         ref={cameraRef}
-        style={StyleSheet.absoluteFillObject}
+        style={StyleSheet.absoluteFill}
         facing="back"
         pictureSize={Platform.OS === 'android' ? '1600x1200' : undefined}
         enableTorch={isFlashOn}
@@ -228,7 +228,7 @@ const CameraScreen = ({ navigation, route }) => {
       />
 
       {/* UI overlay sits OUTSIDE <Camera> — normal touch handling */}
-      <View style={[StyleSheet.absoluteFillObject, styles.overlay]}>
+      <View style={[StyleSheet.absoluteFill, styles.overlay]}>
         {/* Header */}
         <View style={styles.header}>
           <TouchableOpacity style={styles.iconBtn} onPress={() => navigation.goBack()}>
