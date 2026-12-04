@@ -177,6 +177,44 @@ class NativeHarnessGuards(unittest.TestCase):
             self.assertGreater(report['line'], 0)
             self.assertNotIn('must-never-be-logged', outcome.stdout + outcome.stderr + json.dumps(report))
 
+    def test_keyboard_dismissal_requires_observed_visible_ime_and_qa_focus(self):
+        focused = 'mCurrentFocus=Window{a u0 com.matterapp.online.qa/com.matterapp.online.qa.MainActivity}'
+        for method, window, expected in [
+            ('mInputShown=true mImeWindowVis=0x3', focused, True),
+            ('mInputShown=true mImeWindowVis=3', focused, True),
+            ('mInputShown=false mImeWindowVis=0x0', focused, False),
+            ('mInputShown=true mImeWindowVis=0x1', focused, False),
+            ('mInputShown=true', focused, False),
+            ('mInputShown=true mImeWindowVis=0x3', 'mCurrentFocus=Window{u0 launcher/.Home}', False),
+            ('unrecognized device dump', '', False),
+        ]:
+            with self.subTest(method=method, window=window):
+                self.assertEqual(native.keyboard_state(method, window)['dismiss'], expected)
+
+    def test_hidden_keyboard_never_sends_back_and_only_sanitized_state_is_retained(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            with patch.object(journey, 'adb', side_effect=[
+                'mInputShown=false mImeWindowVis=0x0 editorText=private-test-value',
+                'mCurrentFocus=Window{a u0 com.matterapp.online.qa/.MainActivity}',
+            ]) as adb:
+                journey.dismiss_keyboard_if_visible('login')
+            self.assertEqual(adb.call_count, 2)
+            report = (Path(directory) / 'journey.json').read_text()
+            self.assertNotIn('private-test-value', report)
+            self.assertFalse(json.loads(report)['keyboardChecks'][0]['dismiss'])
+
+    def test_visible_keyboard_uses_one_back_only_for_the_focused_qa_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            with patch.object(journey, 'adb', side_effect=[
+                'mInputShown=true mImeWindowVis=0x3',
+                'mCurrentFocus=Window{a u0 com.matterapp.online.qa/.MainActivity}', '',
+            ]) as adb:
+                journey.dismiss_keyboard_if_visible('manual-bag-entry')
+            self.assertEqual(adb.call_count, 3)
+            adb.assert_called_with('shell', 'input', 'keyevent', '4')
+
 
 class ManualRecoveryAssertions(unittest.TestCase):
     def setUp(self):

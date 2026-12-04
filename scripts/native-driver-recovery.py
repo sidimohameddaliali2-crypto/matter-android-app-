@@ -81,6 +81,20 @@ def find_node(root, text, *, exact=False):
     return min(matches, key=lambda item: item[0])[1] if matches else None
 
 
+def keyboard_state(input_method, windows):
+    # InputMethodService.IME_VISIBLE is bit 0x2. A request to show input is
+    # insufficient: the emulator may have a hardware keyboard or a restarting
+    # IME. Unknown/hidden state must never turn into a blind activity Back.
+    shown = re.search(r'\bmInputShown=(true|false)\b', input_method)
+    visible = re.search(r'\bmImeWindowVis=(0x[0-9a-fA-F]+|\d+)\b', input_method)
+    focus = re.search(r'^\s*mCurrentFocus=(.*)$', windows, re.M)
+    state = {'inputShown': None if shown is None else shown.group(1) == 'true',
+             'imeWindowVisible': None if visible is None else bool(int(visible.group(1), 0) & 0x2),
+             'qaWindowFocused': None if focus is None else PACKAGE + '/' in focus.group(1)}
+    state['dismiss'] = all(state[key] is True for key in ('inputShown', 'imeWindowVisible', 'qaWindowFocused'))
+    return state
+
+
 def collection_from(state, info):
     found = [record for record in state['deliveries'] if str(record['_id']) == info['collection']['id']]
     require(len(found) == 1, 'Expected exactly one seeded collection.')
@@ -258,6 +272,16 @@ class Journey:
             time.sleep(0.5)
         raise AssertionError(f'Could not find native button {text!r} after bounded scrolling.')
 
+    def dismiss_keyboard_if_visible(self, stage):
+        state = keyboard_state(self.adb('shell', 'dumpsys', 'input_method'),
+                               self.adb('shell', 'dumpsys', 'window', 'windows'))
+        # Keep only derived visibility/focus facts. Raw dumps can include
+        # editor contents and are unnecessary to diagnose a dismissal choice.
+        self.report.setdefault('keyboardChecks', []).append({'stage': stage, 'at': utc_now(), **state})
+        self.save_report()
+        if state['dismiss']:
+            self.adb('shell', 'input', 'keyevent', '4')
+
     def diagnostic(self, name):
         try:
             (self.results / (name + '.png')).write_bytes(self.adb('exec-out', 'screencap', '-p', binary=True))
@@ -428,6 +452,7 @@ class Journey:
         require(abs(device_ms - time.time() * 1000) < 5000, 'Emulator and host clocks differ too much to verify attempt time.')
         self.adb('shell', 'am', 'start', '-W', '-n', self.component, timeout=30)
         self.wait_text('Sign in')
+        self.diagnostic('01-native-sign-in')
 
     def login_and_cache(self):
         fields = [node for node in self.tree().iter('node') if node.get('class') == 'android.widget.EditText' and bounds(node)]
@@ -436,7 +461,7 @@ class Journey:
             require(re.fullmatch(r'[a-zA-Z0-9@._-]+', value), 'Synthetic input must not contain shell metacharacters.')
             self.tap_node(field)
             self.adb('shell', 'input', 'text', value)
-        self.adb('shell', 'input', 'keyevent', '4')
+        self.dismiss_keyboard_if_visible('login')
         self.tap('Sign in', exact=True)
         self.wait_text('Dashboard', timeout=75)
         self.collection_list()
@@ -576,7 +601,7 @@ class Journey:
         self.wait_text('Camera permission is required for scanning.')
         self.tap('Printed bag ID')
         self.adb('shell', 'input', 'text', 'BAG_00523')
-        self.adb('shell', 'input', 'keyevent', '4')
+        self.dismiss_keyboard_if_visible('manual-bag-entry')
         self.report['manualEntryStartedAt'] = utc_now()
         self.tap('Add Bag ID')
         self.tap('Done Scanning')
