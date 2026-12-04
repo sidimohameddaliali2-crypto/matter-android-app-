@@ -59,6 +59,72 @@ def keyboard_permission_tree(checkbox=None):
 
 
 class Api24KeyboardGuards(unittest.TestCase):
+    def test_android7_symbolic_visibility_uses_visible_bit_and_exact_ime(self):
+        focus = '  mCurrentFocus=Window{123 u0 com.matterapp.online.qa/com.matterapp.online.MainActivity}'
+        for value, visible in [('', False), ('Active', False), ('Visible', True), ('Active|Visible', True)]:
+            dump = '  mCurMethodId=' + api24.KEYBOARD_IME + '\n  mImeWindowVis=' + value + '\n  mInputShown=false\n'
+            with self.subTest(value=value):
+                state = api24.api24_keyboard_state(dump, focus)
+                self.assertEqual(state['imeWindowVisible'], visible)
+                self.assertEqual(state['imeWindowStatus'], value)
+                self.assertTrue(state['imeIdentityVerified'])
+                self.assertTrue(state['qaWindowFocused'])
+                self.assertEqual(state['imeVisibilityEncoding'], 'android7-symbolic')
+                self.assertIsNone(api24.native.keyboard_state(dump, focus)['imeWindowVisible'])
+
+    def test_missing_duplicate_or_unrecognized_visibility_never_becomes_hidden(self):
+        identity = '  mCurMethodId=' + api24.KEYBOARD_IME + '\n'
+        variants = ['', '  mImeWindowVis=0\n', '  mImeWindowVis=Invisible\n',
+                    '  mImeWindowVis=Visible|Active\n', '  mImeWindowVis=Active|Unknown\n',
+                    '  mImeWindowVis=\n  mImeWindowVis=\n', '  mImeWindowVis=Visible\n  mImeWindowVis=\n']
+        for dump in variants:
+            with self.subTest(dump=dump):
+                self.assertIsNone(api24.api24_keyboard_state(identity + dump, '')['imeWindowVisible'])
+        for identity in ['', '  mCurMethodId=foreign.keyboard/.IME\n', identity + identity]:
+            state = api24.api24_keyboard_state(identity + '  mImeWindowVis=\n',
+                '  mCurrentFocus=Window{123 u0 com.matterapp.online.qa/com.matterapp.online.MainActivity}')
+            self.assertIsNone(state['imeWindowVisible'])
+            self.assertIsNone(state['qaWindowFocused'])
+            self.assertFalse(state['imeIdentityVerified'])
+
+    def test_api24_reader_retains_only_sanitized_observed_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = api24.Api24Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            journey.adb = Mock(side_effect=[
+                '  mCurMethodId=' + api24.KEYBOARD_IME + '\n  mImeWindowVis=\n  mInputShown=false\nprivateEditor=must-not-retain',
+                '  mCurrentFocus=Window{123 u0 com.matterapp.online.qa/com.matterapp.online.MainActivity}\nprivateWindow=must-not-retain'])
+            state = journey.read_keyboard_state('api24-email-after-input-submit')
+            self.assertFalse(state['imeWindowVisible'])
+            self.assertTrue(state['qaWindowFocused'])
+            stored = (Path(directory) / 'journey.json').read_text()
+            self.assertNotIn('must-not-retain', stored)
+            self.assertIn('android7-symbolic', stored)
+            self.assertEqual(journey.report['keyboardChecks'][0]['imeWindowStatus'], '')
+
+    def test_inherited_enter_readiness_accepts_only_observed_hidden_api24_window(self):
+        for final_visibility, succeeds in [('', True), ('Active', True), ('Visible', False), ('Unknown', False)]:
+            with tempfile.TemporaryDirectory() as directory, patch.object(api24.time, 'sleep'), self.subTest(final=final_visibility):
+                journey = api24.Api24Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+                field = ET.fromstring('<node package="com.matterapp.online.qa" text="drivera@example.invalid" focused="true"/>')
+                journey.edit_field = Mock(return_value=field)
+                entered = []
+                def adb(*args, **kwargs):
+                    if args == ('shell', 'dumpsys', 'input_method'):
+                        value = final_visibility if entered else 'Active|Visible'
+                        return '  mCurMethodId=' + api24.KEYBOARD_IME + '\n  mImeWindowVis=' + value + '\n  mInputShown=false\n'
+                    if args == ('shell', 'dumpsys', 'window'):
+                        return '  mCurrentFocus=Window{123 u0 com.matterapp.online.qa/com.matterapp.online.MainActivity}'
+                    self.assertEqual(args, ('shell', 'input', 'keyevent', 'KEYCODE_ENTER'))
+                    entered.append(True)
+                    return ''
+                journey.adb = Mock(side_effect=adb)
+                if succeeds:
+                    journey.finish_text_entry(0, 'drivera@example.invalid', 'api24-email')
+                else:
+                    with self.assertRaisesRegex(AssertionError, 'Keyboard readiness was not observed'):
+                        journey.finish_text_entry(0, 'drivera@example.invalid', 'api24-email')
+                self.assertEqual(entered, [True])
+
     def test_only_observed_aosp_ime_components_are_accepted(self):
         for component in (api24.KEYBOARD_IME, api24.KEYBOARD_PACKAGE + '/' + api24.KEYBOARD_PACKAGE + '.LatinIME'):
             self.assertEqual(api24.validate_api24_keyboard_ime(component), api24.KEYBOARD_IME)

@@ -178,6 +178,23 @@ def api24_contacts_dialog(root, require_checkbox=False):
     return deny, checkbox
 
 
+def api24_keyboard_state(input_method, windows):
+    state = native.keyboard_state(input_method, windows)
+    methods = re.findall(r'^[ \t]*mCurMethodId=([^\r\n]*)$', input_method, re.M)
+    allowed_methods = (KEYBOARD_IME, KEYBOARD_PACKAGE + '/' + KEYBOARD_PACKAGE + '.LatinIME')
+    identity_verified = len(methods) == 1 and methods[0].strip() in allowed_methods
+    values = re.findall(r'^[ \t]*mImeWindowVis=([^\r\n]*)$', input_method, re.M)
+    value = values[0].strip() if len(values) == 1 else None
+    recognized = value in ('', 'Active', 'Visible', 'Active|Visible')
+    state['imeWindowVisible'] = ('Visible' in value) if recognized and identity_verified else None
+    state['imeWindowStatus'] = value if recognized else None
+    state['imeVisibilityEncoding'] = 'android7-symbolic'
+    state['imeIdentityVerified'] = identity_verified
+    if not identity_verified:
+        state['qaWindowFocused'] = None
+    return state
+
+
 def validate_finished_report(report, source_sha, backend_sha):
     require(report.get('sourceSha') == source_sha and report.get('backendSha') == backend_sha,
             'The API 24 receipt belongs to different source revisions.')
@@ -213,6 +230,18 @@ class Api24Journey(native.Journey):
         super().enter_text(index, value, label, placeholder, secret=secret)
         if index == 0 and label == 'email' and placeholder == 'driver@matter.com' and not secret:
             self.finish_text_entry(index, value, 'api24-email', secret=False)
+
+    def read_keyboard_state(self, stage):
+        started = time.monotonic()
+        try:
+            state = api24_keyboard_state(self.adb('shell', 'dumpsys', 'input_method', timeout=5),
+                                         self.adb('shell', 'dumpsys', 'window', timeout=5))
+        except (RuntimeError, subprocess.TimeoutExpired):
+            state = api24_keyboard_state('', '')
+        state['sampleDurationMs'] = round((time.monotonic() - started) * 1000)
+        self.report.setdefault('keyboardChecks', []).append({'stage': stage, 'at': utc_now(), **state})
+        self.save_report()
+        return state
 
     def wait_keyboard_contacts_preference(self):
         for _ in range(12):

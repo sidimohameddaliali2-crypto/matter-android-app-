@@ -13,7 +13,7 @@ import {
 import { useFocusEffect } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useDispatch, useSelector } from 'react-redux';
-import { fetchDriverDeliveries, markDeliveryCompleted, processSyncQueue, recordQueuedAction } from '../store/deliveriesSlice';
+import { fetchDriverDeliveries, markDeliveryCompleted, processSyncQueue, recordQueuedAction, WORKLIST_REQUEST_SUPERSEDED } from '../store/deliveriesSlice';
 import { offlineSyncService } from '../services/offlineSyncService';
 import { isBagCollectionStop as isCollectionItem } from '../services/deliveryParser';
 import { useAuth } from '../contexts/AuthContext';
@@ -165,7 +165,11 @@ const DeliveriesScreen = ({ navigation, route }) => {
         Alert.alert('Error', 'Driver profile not loaded. Please log in again.');
       }
     } catch (error) {
-      Alert.alert('Error', error?.message || 'Unable to load deliveries');
+      // Focus and return-route refreshes can overlap. Only the newer request
+      // owns the worklist; the old request is not a driver/network failure.
+      if (error?.code !== WORKLIST_REQUEST_SUPERSEDED) {
+        Alert.alert('Error', typeof error === 'string' ? error : error?.message || 'Unable to load deliveries');
+      }
     } finally {
       if (driverId) {
         try { await dispatch(processSyncQueue()).unwrap(); } catch { /* Displayed by syncError below. */ }

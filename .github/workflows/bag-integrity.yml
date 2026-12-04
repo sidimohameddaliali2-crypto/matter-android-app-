@@ -131,6 +131,17 @@ jobs:
           python3 -B scripts/check-android-room-constructor.py \
             --apk "${apks[0]}" \
             --json-output android/app/build/reports/matter/release-room-constructor-verification.json
+      - name: Verify actual APK excludes local data from backup and transfer
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/test-android-backup.py
+          apks=(android/app/build/outputs/apk/release/*.apk)
+          [[ ${#apks[@]} == 1 && -f "${apks[0]}" ]]
+          python3 -B scripts/check-android-backup.py \
+            --apk "${apks[0]}" \
+            --aapt2 "$ANDROID_HOME/build-tools/37.0.0/aapt2" \
+            --json-output android/app/build/reports/matter/release-backup-verification.json
       - name: Retain actual release dependency evidence
         if: always()
         uses: actions/upload-artifact@v4
