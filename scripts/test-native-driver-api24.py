@@ -11,7 +11,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
@@ -318,7 +318,10 @@ class Api24JourneyGuards(unittest.TestCase):
             events = []
             journey.tap = Mock(side_effect=lambda *args, **kwargs: events.append(('tap', args[0])))
             journey.wait_text, journey.collection_list, journey.diagnostic = Mock(), Mock(), Mock()
-            journey.api = Mock(return_value={'requests': [{'method': 'POST', 'path': '/api/auth/login'}]})
+            login = {'method': 'POST', 'path': '/api/auth/login'}
+            roster = {'method': 'GET', 'path': '/api/deliveries/driver/today'}
+            baseline = {'requests': [login, roster]}
+            journey.api = Mock(side_effect=[baseline, {'requests': baseline['requests'] + [login, roster]}])
             with patch.object(api24.native.Journey, 'enter_text',
                               side_effect=lambda index, value, label, placeholder, secret=False: events.append(('enter', label, secret))), \
                  patch.object(api24.native.Journey, 'finish_text_entry',
@@ -326,10 +329,12 @@ class Api24JourneyGuards(unittest.TestCase):
                 journey.login_and_cache()
                 self.assertEqual(events, [('enter', 'email', False), ('finish', 'api24-email', False),
                     ('enter', 'password', True), ('finish', 'login', True), ('tap', 'Sign in')])
-                journey.api.assert_called_once_with('/__fixture__/state')
-                journey.api.return_value = {'requests': []}
-                with self.assertRaisesRegex(AssertionError, 'never reached the real auth route'):
-                    journey.login_and_cache()
+                self.assertEqual(journey.api.call_args_list, [call('/__fixture__/state'), call('/__fixture__/state')])
+                for fresh, error in (([roster], 'No new native login POST'), ([login], 'authorized driver roster')):
+                    with self.subTest(fresh=fresh):
+                        journey.api.side_effect = [baseline, {'requests': baseline['requests'] + fresh}]
+                        with self.assertRaisesRegex(AssertionError, error):
+                            journey.login_and_cache()
 
     def test_all_ten_required_steps_run_in_order_without_skips(self):
         with tempfile.TemporaryDirectory() as directory:
