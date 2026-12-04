@@ -316,6 +316,156 @@ class NativeHarnessGuards(unittest.TestCase):
             self.assertNotIn('synthetic-secret-value', (Path(directory) / 'last-window.xml').read_text())
 
 
+class NativeTabBarGeometryGuards(unittest.TestCase):
+    def tree(self):
+        root = ET.Element('hierarchy')
+        app = ET.SubElement(root, 'node', {'package': native.PACKAGE,
+            'resource-id': native.PACKAGE + ':id/action_bar_root', 'bounds': '[0,0][500,900]'})
+        content = ET.SubElement(app, 'node', {'package': native.PACKAGE,
+            'resource-id': 'android:id/content', 'bounds': '[0,0][500,860]'})
+        ET.SubElement(content, 'node', {'package': native.PACKAGE, 'class': 'android.widget.TextView',
+                                      'text': 'Dashboard', 'bounds': '[10,10][100,30]', 'enabled': 'true'})
+        for index, label in enumerate(('Dashboard', 'Delivery', 'Return Bag', 'Route', 'Profile')):
+            target = ET.SubElement(content, 'node', {'package': native.PACKAGE, 'content-desc': label,
+                'clickable': 'true', 'enabled': 'true', 'bounds': f'[{index * 100},780][{(index + 1) * 100},840]'})
+            ET.SubElement(target, 'node', {'package': native.PACKAGE, 'class': 'android.widget.TextView',
+                'text': label, 'enabled': 'true', 'bounds': f'[{index * 100 + 5},810][{(index + 1) * 100 - 5},835]'})
+        return root
+
+    def tabs(self, root):
+        return [node for node in root.iter('node') if node.get('clickable') == 'true']
+
+    def test_five_actual_labels_are_inside_distinct_targets_and_observed_qa_frames(self):
+        report = native.tab_bar_geometry(self.tree())
+        self.assertEqual(report['status'], 'passed')
+        self.assertEqual(len(report['tabs']), 5)
+        self.assertEqual(report['errors'], [])
+        self.assertFalse(report['navigationRegionObserved'])
+        self.assertEqual(report['navigationObservation'], 'not_exposed_in_ui_hierarchy')
+
+    def test_zero_area_text_fails_even_when_all_clickable_targets_are_positive(self):
+        root = self.tree()
+        for target in self.tabs(root):
+            next(iter(target)).set('bounds', '[0,0][0,0]')
+        report = native.tab_bar_geometry(root)
+        self.assertEqual(report['status'], 'failed')
+        self.assertEqual(len([error for error in report['errors'] if 'empty or clipped' in error]), 5)
+        self.assertTrue(all(tab['targetBounds'] and tab['labelBounds'] is None for tab in report['tabs']))
+
+    def test_partial_text_clipping_or_target_outside_content_fails(self):
+        for rectangle, message in [('[5,830][95,850]', 'outside its target'), ('[5,810][105,835]', 'outside its target')]:
+            root = self.tree()
+            next(iter(self.tabs(root)[0])).set('bounds', rectangle)
+            self.assertTrue(any(message in error for error in native.tab_bar_geometry(root)['errors']))
+        root = self.tree()
+        self.tabs(root)[0].set('bounds', '[0,780][100,870]')
+        self.assertTrue(any('outside the observed QA content/root' in error
+                            for error in native.tab_bar_geometry(root)['errors']))
+
+    def test_missing_foreign_disabled_or_duplicate_actual_label_cannot_pass(self):
+        for mutation in ('missing', 'foreign', 'disabled', 'duplicate'):
+            with self.subTest(mutation=mutation):
+                root = self.tree()
+                target = self.tabs(root)[2]
+                label = next(iter(target))
+                if mutation == 'missing':
+                    target.remove(label)
+                elif mutation == 'foreign':
+                    label.set('package', 'com.example.other')
+                elif mutation == 'disabled':
+                    label.set('enabled', 'false')
+                else:
+                    target.append(copy.deepcopy(label))
+                self.assertEqual(native.tab_bar_geometry(root)['status'], 'failed')
+
+    def test_duplicate_content_wrong_target_or_overlapping_targets_fail(self):
+        for mutation in ('duplicate_content', 'wrong_target', 'overlap'):
+            with self.subTest(mutation=mutation):
+                root = self.tree()
+                if mutation == 'duplicate_content':
+                    ET.SubElement(root, 'node', {'package': native.PACKAGE, 'resource-id': 'android:id/content',
+                                                'bounds': '[0,0][500,860]'})
+                elif mutation == 'wrong_target':
+                    self.tabs(root)[2].set('content-desc', 'Unrelated action')
+                else:
+                    self.tabs(root)[1].set('bounds', '[90,780][200,840]')
+                self.assertEqual(native.tab_bar_geometry(root)['status'], 'failed')
+
+    def test_only_positive_observed_system_navigation_bounds_are_used(self):
+        root = self.tree()
+        navigation = ET.SubElement(root, 'node', {'package': 'com.android.systemui',
+            'resource-id': 'com.android.systemui:id/navigation_bar_frame', 'bounds': '[0,860][500,900]'})
+        report = native.tab_bar_geometry(root)
+        self.assertEqual(report['status'], 'passed')
+        self.assertTrue(report['navigationRegionObserved'])
+        navigation.set('bounds', '[0,825][500,900]')
+        self.assertEqual(native.tab_bar_geometry(root)['status'], 'failed')
+        navigation.set('bounds', '[0,0][0,0]')
+        report = native.tab_bar_geometry(root)
+        self.assertEqual(report['status'], 'passed')
+        self.assertFalse(report['navigationRegionObserved'])
+        self.assertIsNone(report['navigationRegions'][0]['bounds'])
+
+    def test_unknown_or_stale_focus_and_visible_keyboard_refuse_geometry_acceptance(self):
+        for state in [
+            {'qaWindowFocused': False, 'imeWindowVisible': False, 'sampleDurationMs': 20},
+            {'qaWindowFocused': True, 'imeWindowVisible': True, 'sampleDurationMs': 20},
+            {'qaWindowFocused': None, 'imeWindowVisible': None, 'sampleDurationMs': 20},
+            {'qaWindowFocused': True, 'imeWindowVisible': False, 'sampleDurationMs': 3001},
+        ]:
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+                journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+                with patch.object(journey, 'read_keyboard_state', return_value=state) as observation, \
+                     patch.object(journey, 'tree', return_value=self.tree()) as tree, patch.object(journey, 'adb') as adb:
+                    with self.assertRaisesRegex(AssertionError, 'freshly focused'):
+                        journey.verify_tab_bar_geometry('test')
+                    self.assertEqual(observation.call_count, 3)
+                    self.assertEqual(tree.call_count, 3)
+                    adb.assert_not_called()
+                    self.assertNotIn('tabBarGeometry', journey.report)
+
+    def test_slow_window_reads_recapture_hierarchy_before_a_fresh_final_observation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            root = self.tree()
+            (Path(directory) / 'last-window.xml').write_bytes(ET.tostring(root, encoding='utf-8'))
+            events = []
+            observations = iter([4100, 4200, 240])
+
+            def tree():
+                events.append('tree')
+                return root
+
+            def observe(stage):
+                events.append('focus')
+                return {'qaWindowFocused': True, 'imeWindowVisible': False, 'sampleDurationMs': next(observations)}
+
+            with patch.object(journey, 'read_keyboard_state', side_effect=observe), \
+                 patch.object(journey, 'tree', side_effect=tree), patch.object(journey, 'adb', return_value=b'png') as adb:
+                journey.verify_tab_bar_geometry('slow-first')
+                adb.assert_called_once_with('exec-out', 'screencap', '-p', binary=True)
+            self.assertEqual(events, ['tree', 'focus', 'tree', 'focus', 'tree', 'focus'])
+            self.assertEqual(journey.report['tabBarGeometry'][0]['status'], 'passed')
+
+    def test_failed_geometry_retains_actual_bounds_xml_and_screenshot_without_input(self):
+        root = self.tree()
+        next(iter(self.tabs(root)[0])).set('bounds', '[0,0][0,0]')
+        with tempfile.TemporaryDirectory() as directory:
+            journey = native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
+            xml = ET.tostring(root, encoding='utf-8')
+            (Path(directory) / 'last-window.xml').write_bytes(xml)
+            with patch.object(journey, 'read_keyboard_state', return_value={
+                'qaWindowFocused': True, 'imeWindowVisible': False, 'sampleDurationMs': 20
+            }), patch.object(journey, 'tree', return_value=root), patch.object(journey, 'adb', return_value=b'png') as adb:
+                with self.assertRaisesRegex(AssertionError, 'Native tab bar geometry failed'):
+                    journey.verify_tab_bar_geometry('observed')
+                adb.assert_called_once_with('exec-out', 'screencap', '-p', binary=True)
+            report = json.loads((Path(directory) / 'journey.json').read_text())
+            self.assertEqual(report['tabBarGeometry'][0]['status'], 'failed')
+            self.assertEqual((Path(directory) / 'observed-tab-bounds.xml').read_bytes(), xml)
+            self.assertEqual((Path(directory) / 'observed-tab-bounds.png').read_bytes(), b'png')
+
+
 class NativeTextEntryGuards(unittest.TestCase):
     def journey(self, directory):
         return native.Journey(SimpleNamespace(results=directory, source_sha='a' * 40, backend_sha='b' * 40))
@@ -484,7 +634,7 @@ class NativeTextEntryGuards(unittest.TestCase):
                 with patch.dict(os.environ, {'PAIRED_COLLECTIONS_BROWSER': '0'}), \
                      patch.object(journey, 'tree', return_value=self.login_form(driver)), patch.object(journey, 'enter_text'), \
                      patch.object(journey, 'finish_text_entry'), patch.object(journey, 'tap'), patch.object(journey, 'wait_text'), \
-                     patch.object(journey, 'collection_list'), patch.object(journey, 'diagnostic'), \
+                     patch.object(journey, 'verify_tab_bar_geometry'), patch.object(journey, 'collection_list'), patch.object(journey, 'diagnostic'), \
                      patch.object(journey, 'api', side_effect=[{'requests': [login, roster]}, {'requests': [login, roster] + fresh}]):
                     if error:
                         with self.assertRaisesRegex(AssertionError, error):

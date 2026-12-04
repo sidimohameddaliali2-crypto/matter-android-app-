@@ -99,22 +99,36 @@ export const deliveryService = {
     const url = `${api.defaults.baseURL}/upload/delivery-photo`;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 30_000);
+    let task;
     let response;
     try {
       if (base64) await file.write(base64, { encoding: 'base64' });
-      // Expo 58's fetch multipart encoder rejects RN URI descriptors. Native
-      // file upload streams both private JPEGs and content-provider URIs.
-      response = await file.upload(url, {
-        httpMethod: 'POST', uploadType: UploadType.MULTIPART, fieldName: 'image', mimeType,
-        parameters: { ...(clientId ? { clientId } : {}), ...(orderId ? { orderId } : {}) },
-        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), Accept: 'application/json' },
+      // Expo's global fetch no longer accepts React Native URI-only FormData
+      // parts. This public native uploader streams the original private file
+      // without loading another whole image or multipart copy into JS memory.
+      task = file.createUploadTask(url, {
+        httpMethod: 'POST',
+        uploadType: UploadType.MULTIPART,
+        fieldName: 'image',
+        mimeType,
+        parameters: {
+          ...(clientId ? { clientId } : {}),
+          ...(orderId ? { orderId } : {}),
+        },
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          Accept: 'application/json',
+        },
+        sessionType: 'foreground',
         signal: controller.signal,
       });
+      response = await task.uploadAsync();
     } catch (error) {
       if (controller.signal.aborted) throw new Error('Photo upload timed out. Please try again.');
       throw error;
     } finally {
       clearTimeout(timeout);
+      task?.release();
       if (base64) {
         try { await file.delete(); } catch { /* The original inline proof is retained in its queue. */ }
       }
@@ -127,8 +141,12 @@ export const deliveryService = {
       payload = null;
     }
 
-    if (response.status < 200 || response.status >= 300) {
-      throw Object.assign(new Error(payload?.message || 'Photo upload failed'), { status: response.status });
+    if (!(response.status >= 200 && response.status < 300)) {
+      const headers = Object.fromEntries(Object.entries(response.headers || {}).map(([key, value]) => [key.toLowerCase(), value]));
+      throw Object.assign(new Error(payload?.message || 'Photo upload failed'), {
+        status: response.status,
+        response: { status: response.status, data: payload, headers },
+      });
     }
 
     const photoUrl = payload?.url || payload?.data?.url || payload?.data?.photoUrl;

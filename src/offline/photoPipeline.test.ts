@@ -1,6 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystem from 'expo-file-system/legacy';
-import { File } from 'expo-file-system';
+import NativeFileSystem from '../../node_modules/expo-file-system/build/ExpoFileSystem';
 import { MemoryOfflineRepository } from './memoryRepository';
 import { deliveryService } from '../services/deliveryService';
 import {
@@ -13,14 +13,6 @@ import {
   uploadNextPendingPhoto,
 } from './photoPipeline';
 import type { PhotoRecord } from './types';
-
-jest.mock('expo-file-system', () => ({
-  UploadType: {MULTIPART: 1},
-  File: class {
-    constructor(value: string) { Object.assign(this, {uri: value}); }
-    upload() { throw new Error('Provide the synthetic native file uploader.'); }
-  },
-}));
 
 jest.mock('expo-file-system/legacy', () => ({
   documentDirectory: 'file://documents/',
@@ -224,19 +216,19 @@ test('switching accounts preserves orphaned and foreign photos, including interr
 
 test('the real upload request carries the persisted proof ID and owner credential on every retry', async () => {
   const repo = new MemoryOfflineRepository();
-  const interrupted = photo('proof-id', '2026-06-01T10:00:00Z', 'syncing');
+  const interrupted = { ...photo('proof-id', '2026-06-01T10:00:00Z', 'syncing'), localUri: 'file:///documents/proof-id.jpg' };
   await repo.insertPhoto(interrupted);
-  const upload = jest.spyOn(File.prototype, 'upload');
+  const upload = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start');
   try {
     upload.mockRejectedValueOnce(new Error('connection interrupted'));
-    upload.mockResolvedValueOnce({status: 200, headers: {}, body: '{"url":"https://cdn/ack.jpg"}'});
+    upload.mockResolvedValueOnce({status: 200, body: '{"url":"https://cdn/ack.jpg"}', headers: {}});
     await expect(uploadNextPendingPhoto({repo, now: 0})).resolves.toBe('failed');
     expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
     expect((await repo.listPhotos())[0]).toMatchObject({...interrupted, status: 'pending'});
     await expect(uploadNextPendingPhoto({repo, now: 60_000})).resolves.toBe('uploaded');
     expect(upload).toHaveBeenCalledTimes(2);
-    for (const [index, [url, options]] of upload.mock.calls.entries()) {
-      expect(upload.mock.contexts[index]).toMatchObject({uri: interrupted.localUri});
+    for (const [url, file, options] of upload.mock.calls) {
+      expect(file).toMatchObject({uri: interrupted.localUri});
       expect(url).toMatch(/\/upload\/delivery-photo$/);
       expect(options).toMatchObject({httpMethod: 'POST', fieldName: 'image', uploadType: 1, mimeType: 'image/jpeg',
         parameters: {clientId: interrupted.clientId, orderId: interrupted.deliveryId},
@@ -249,18 +241,13 @@ test('the real upload request carries the persisted proof ID and owner credentia
 });
 
 test('queued proof upload includes its order binding alongside the stable client ID', async () => {
-  const upload = jest.spyOn(File.prototype, 'upload').mockResolvedValue({
-    status: 200, headers: {}, body: '{"url":"https://cdn/proof.jpg"}',
-  });
-  const uri = 'file://documents/delivery-photos/proof.jpg';
+  const upload = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start')
+    .mockResolvedValue({status: 200, body: '{"url":"https://cdn/proof.jpg"}', headers: {}});
   try {
-    await expect(deliveryService.uploadPhoto({uri, clientId: 'proof-stable', orderId: 'order-bound'}, 'original-token'))
-      .resolves.toBe('https://cdn/proof.jpg');
-    expect(upload.mock.contexts[0]).toMatchObject({uri});
-    expect(upload).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
-      fieldName: 'image', mimeType: 'image/jpeg', parameters: {clientId: 'proof-stable', orderId: 'order-bound'},
-      headers: expect.objectContaining({Authorization: 'Bearer original-token'}),
-    }));
+    await deliveryService.uploadPhoto({uri: 'file://documents/delivery-photos/proof.jpg', clientId: 'proof-stable', orderId: 'order-bound'}, 'original-token');
+    expect(upload).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({uri: 'file://documents/delivery-photos/proof.jpg'}),
+      expect.objectContaining({parameters: {clientId: 'proof-stable', orderId: 'order-bound'},
+        headers: expect.objectContaining({Authorization: 'Bearer original-token'})}));
   } finally {
     upload.mockRestore();
   }

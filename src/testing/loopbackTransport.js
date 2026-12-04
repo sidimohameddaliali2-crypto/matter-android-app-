@@ -42,16 +42,22 @@ export async function loopbackAxiosAdapter(config) {
   return response;
 }
 
-export async function loopbackPhotoUpload(value, options) {
+export async function loopbackPhotoUpload(value, file, options) {
   loopbackUrl(value);
-  if (this.uri !== 'file://synthetic/proof.jpg' || options.uploadType !== 1
+  // This replaces only the native FileSystemUploadTask.start boundary. The
+  // production File / UploadTask wrappers, cancellation and response handling
+  // still run. The actual APK journey verifies native file reading/streaming.
+  if (file?.uri !== 'file://synthetic/proof.jpg' || options.uploadType !== 1
       || options.fieldName !== 'image' || options.mimeType !== 'image/jpeg') {
-    throw new Error('Unexpected native photo fixture or multipart contract.');
+    throw new Error('Unexpected native photo fixture.');
   }
   const boundary = 'matter-synthetic-native-photo';
   const chunks = [];
-  for (const [key, value] of Object.entries(options.parameters)) {
-    chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`));
+  for (const [name, part] of Object.entries(options.parameters || {})) {
+    if (!['clientId', 'orderId'].includes(name) || typeof part !== 'string' || /[\r\n"]/.test(part)) {
+      throw new Error('Unexpected native photo parameter.');
+    }
+    chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${part}\r\n`));
   }
   chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="proof.jpg"\r\nContent-Type: image/jpeg\r\n\r\n`),
     Buffer.from([0xff, 0xd8, 0x00, 0x80, 0xff, 0xd9]), Buffer.from(`\r\n--${boundary}--\r\n`));

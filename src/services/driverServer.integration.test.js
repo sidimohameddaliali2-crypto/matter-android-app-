@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { File } from 'expo-file-system';
+import NativeFileSystem from '../../node_modules/expo-file-system/build/ExpoFileSystem';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { configureStore } from '@reduxjs/toolkit';
 import api from './api';
@@ -21,10 +21,6 @@ const base = supplied ? loopbackUrl(supplied).origin : null;
 const integration = base ? describe : describe.skip;
 const transportTest = base || process.env.MATTER_DRIVER_TRANSPORT_SMOKE === '1' ? test : test.skip;
 const makeStore = () => configureStore({ reducer: { deliveries: deliveriesReducer } });
-jest.mock('expo-file-system', () => ({ UploadType: { MULTIPART: 1 }, File: class {
-  constructor(uri) { this.uri = uri; }
-  upload() { throw new Error('Synthetic native photo transport must be provided.'); }
-} }));
 const fixture = async (path, body) => {
   const result = await requestLoopback(base + '/__fixture__/' + path, body === undefined ? {} : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -54,7 +50,7 @@ transportTest('the production photo uploader sends its stable ID and order throu
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const prior = api.defaults.baseURL;
-  const upload = jest.spyOn(File.prototype, 'upload').mockImplementation(loopbackPhotoUpload);
+  const upload = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start').mockImplementation(loopbackPhotoUpload);
   api.defaults.baseURL = `http://127.0.0.1:${server.address().port}/api`;
   try {
     const result = await deliveryService.uploadPhoto({ uri: 'file://synthetic/proof.jpg', clientId: 'original-photo-id', orderId: 'original-order' }, 'synthetic-token');
@@ -86,7 +82,7 @@ integration('Android action queue against real Express routes and disposable Mon
     offline = false;
     api.defaults.baseURL = base + '/api';
     api.defaults.adapter = config => offline ? Promise.reject(Object.assign(new Error('Synthetic airplane mode'), { config })) : loopbackAxiosAdapter(config);
-    jest.spyOn(File.prototype, 'upload').mockImplementation(loopbackPhotoUpload);
+    jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start').mockImplementation(loopbackPhotoUpload);
   });
   afterEach(async () => { jest.restoreAllMocks(); await sync.adoptStorageAdapter(null); });
   afterAll(() => { api.defaults.adapter = previousAdapter; api.defaults.baseURL = previousBase; });

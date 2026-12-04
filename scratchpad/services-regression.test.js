@@ -1,6 +1,7 @@
 import { File } from 'expo-file-system';
 // Regression tests for delivery parsing, offline recovery and notifications.
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import NativeFileSystem from '../node_modules/expo-file-system/build/ExpoFileSystem';
 import { configureStore } from '@reduxjs/toolkit';
 import api from '../src/services/api';
 import { deliveryService } from '../src/services/deliveryService';
@@ -15,12 +16,6 @@ import notificationsReducer, { addNotification, markAllRead } from '../src/store
 import { isBagCode, toBagResourceId, toBagScanCode } from '../src/utils/bagId';
 import { isSameUAEDay } from '../src/utils/uaeTime';
 
-jest.mock('expo-file-system', () => ({ Paths: { cache: 'file://cache' }, UploadType: { MULTIPART: 1 }, File: class {
-  constructor(...parts) { this.uri = parts.join('/'); }
-  async upload() { throw new Error('Provide a synthetic native upload'); }
-  async write() {}
-  async delete() {}
-} }));
 jest.mock('../src/services/api', () => ({
   __esModule: true,
   default: { get: jest.fn(), post: jest.fn(), put: jest.fn(), patch: jest.fn(), defaults: { baseURL: 'https://test.invalid/api' } }
@@ -157,32 +152,38 @@ describe('API services and offline operations', () => {
     upload.mockRestore();
   });
   test('HTTP 200 upload missing URL is rejected', async () => {
-    const upload = jest.spyOn(File.prototype, 'upload').mockResolvedValue({ status: 200, body: '{"success":true}' });
+    const nativeUpload = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start')
+      .mockResolvedValue({ status: 200, body: '{"success":true}', headers: {} });
     try { await expect(deliveryService.uploadPhoto({ uri: 'file://a.jpg' })).rejects.toThrow('no image URL'); }
-    finally { upload.mockRestore(); }
+    finally { nativeUpload.mockRestore(); }
   });
 
   test('a stalled photo upload aborts and remains retryable', async () => {
     jest.useFakeTimers();
-    const sender = jest.spyOn(File.prototype, 'upload').mockImplementation((_url, { signal }) => new Promise((_, reject) => {
-      signal.addEventListener('abort', () => reject(new Error('Aborted')));
-    }));
+    let rejectNative;
+    const nativeUpload = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start')
+      .mockImplementation(() => new Promise((_, reject) => { rejectNative = reject; }));
+    const cancel = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'cancel')
+      .mockImplementation(() => rejectNative(new Error('Aborted')));
     try {
       const upload = deliveryService.uploadPhoto({ uri: 'file://a.jpg' }, 'test-token');
       const outcome = expect(upload).rejects.toThrow('Photo upload timed out');
       await jest.advanceTimersByTimeAsync(30_000);
       await outcome;
-      expect(sender.mock.calls[0][1].signal.aborted).toBe(true);
-    } finally { sender.mockRestore(); }
+      expect(cancel).toHaveBeenCalledTimes(1);
+    } finally {
+      nativeUpload.mockRestore();
+      cancel.mockRestore();
+    }
   });
 
   test.each(['file://documents/delivery-photos/old.jpg', 'content://photos/original.png'])(
     'streams a legacy photo URI through the native multipart sender: %s', async uri => {
-      const sent = jest.spyOn(File.prototype, 'upload').mockResolvedValue({ status: 200, body: '{"url":"saved-url"}' });
+      const sent = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start').mockResolvedValue({ status: 200, body: '{"url":"saved-url"}' });
       try {
         await expect(deliveryService.uploadPhoto(uri, 'test-token')).resolves.toBe('saved-url');
-        const [, options] = sent.mock.calls[0];
-        expect(sent.mock.contexts[0].uri).toBe(uri);
+        const [, file, options] = sent.mock.calls[0];
+        expect(file.uri).toBe(uri);
         expect(options).toMatchObject({ httpMethod: 'POST', uploadType: 1, fieldName: 'image',
           mimeType: uri.endsWith('.png') ? 'image/png' : 'image/jpeg', headers: { Authorization: 'Bearer test-token' } });
         expect(options.parameters).toEqual(uri.startsWith('file:') ? { clientId: 'legacy-proof:old.jpg' } : {});
@@ -191,17 +192,17 @@ describe('API services and offline operations', () => {
 
   test('an old inline JPEG preserves original bytes and IDs and removes only its temporary copy', async () => {
     const bytes = Buffer.from([0xff, 0xd8, 0x00, 0x80, 0xff, 0xd9]);
-    const write = jest.spyOn(File.prototype, 'write');
-    const remove = jest.spyOn(File.prototype, 'delete');
-    const send = jest.spyOn(File.prototype, 'upload').mockResolvedValue({ status: 200, body: '{"url":"saved-url"}' });
+    const write = jest.spyOn(File.prototype, 'write').mockImplementation(() => {});
+    const remove = jest.spyOn(File.prototype, 'delete').mockImplementation(() => {});
+    const send = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start').mockResolvedValue({ status: 200, body: '{"url":"saved-url"}' });
     try {
       const original = { uri: 'data:image/jpeg;base64,' + bytes.toString('base64'), clientId: 'original-photo', orderId: 'order' };
       await expect(deliveryService.uploadPhoto(original, 'test-token')).resolves.toBe('saved-url');
       expect(Buffer.from(write.mock.calls[0][0], 'base64')).toEqual(bytes);
       expect(write.mock.calls[0][1]).toEqual({ encoding: 'base64' });
-      expect(send.mock.calls[0][1]).toMatchObject({ mimeType: 'image/jpeg', parameters: { clientId: 'original-photo', orderId: 'order' } });
-      expect(remove.mock.contexts[0]).toBe(send.mock.contexts[0]);
-      expect(remove.mock.contexts[0].uri).toMatch(/^file:\/\/cache\/upload-/);
+      expect(send.mock.calls[0][2]).toMatchObject({ mimeType: 'image/jpeg', parameters: { clientId: 'original-photo', orderId: 'order' } });
+      expect(remove.mock.contexts[0]).toBe(send.mock.calls[0][1]);
+      expect(remove.mock.contexts[0].uri).toMatch(/\/upload-[^/]+\.jpeg$/);
     } finally { write.mockRestore(); remove.mockRestore(); send.mockRestore(); }
   });
   test('clears only successfully synced items', async () => {
