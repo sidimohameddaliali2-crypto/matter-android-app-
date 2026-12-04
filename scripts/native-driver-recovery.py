@@ -95,18 +95,6 @@ def location_accuracy_decline(root):
     return decline
 
 
-def api24_keyboard_contacts_deny(root):
-    installer = [node for node in root.iter('node') if node.get('package') == 'com.google.android.packageinstaller']
-    if not any(node.get('resource-id') == 'com.android.packageinstaller:id/permission_message'
-               and node.get('text') == 'Allow Android Keyboard (AOSP) to access your contacts?' for node in installer):
-        return None
-    deny = next((node for node in installer if node.get('resource-id') == 'com.android.packageinstaller:id/permission_deny_button'
-                 and node.get('class') == 'android.widget.Button' and node.get('text') == 'DENY'
-                 and node.get('enabled') == 'true' and node.get('clickable') == 'true' and bounds(node)), None)
-    require(deny is not None, 'The API 24 keyboard contacts prompt has no identifiable DENY button.')
-    return deny
-
-
 def keyboard_state(input_method, windows):
     # InputMethodService.IME_VISIBLE is bit 0x2. These are diagnostics and
     # readiness facts, never permission to send activity navigation keys:
@@ -282,29 +270,21 @@ class Journey:
     def tree(self):
         root = self.read_tree()
         steps = self.report['steps']
-        if not steps or steps[-1]['status'] != 'running':
+        if not steps or steps[-1]['name'] != 'paired_multi_bag' or steps[-1]['status'] != 'running':
             return root
-        if steps[-1]['name'] == 'paired_multi_bag':
-            # Shutter and submission can trigger separate location dialogs.
-            find_decline = location_accuracy_decline
-            count_key = 'pairedLocationAccuracyDeclines'
-        elif self.report.get('androidApi') == 24 and steps[-1]['name'] == 'native_login_and_cached_work':
-            # The Android 7 keyboard asks for contacts when first entering email.
-            find_decline = api24_keyboard_contacts_deny
-            count_key = 'api24KeyboardContactsDenials'
-        else:
-            return root
-        decline = find_decline(root)
+        # The shutter and Submit pickup make separate foreground location
+        # requests. Handle each distinct dialog once throughout this step.
+        decline = location_accuracy_decline(root)
         if decline is None:
             return root
         self.tap_node(decline)
-        self.report[count_key] = self.report.get(count_key, 0) + 1
+        self.report['pairedLocationAccuracyDeclines'] = self.report.get('pairedLocationAccuracyDeclines', 0) + 1
         for _ in range(6):
             root = self.read_tree()
-            if find_decline(root) is None:
+            if location_accuracy_decline(root) is None:
                 return root
             time.sleep(0.2)
-        raise AssertionError('The verified emulator dialog remained open after declining it.')
+        raise AssertionError('Google Location Accuracy dialog remained open after selecting No thanks.')
 
     def read_tree(self):
         self.adb('shell', 'uiautomator', 'dump', '/sdcard/matter-qa-window.xml', timeout=15)

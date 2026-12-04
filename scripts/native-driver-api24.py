@@ -23,6 +23,11 @@ _spec.loader.exec_module(native)
 PACKAGE, SERIAL = native.PACKAGE, native.SERIAL
 require, utc_now = native.require, native.utc_now
 validate_apk, bag_custody = native.validate_apk, native.bag_custody
+KEYBOARD_PACKAGE = 'com.android.inputmethod.latin'
+KEYBOARD_IME = KEYBOARD_PACKAGE + '/.LatinIME'
+CONTACTS_PERMISSION = 'android.permission.READ_CONTACTS'
+PERMISSION_UI_PACKAGE = 'com.google.android.packageinstaller'
+PERMISSION_RESOURCE_PREFIX = 'com.android.packageinstaller:id/'
 
 API24_STEPS = (
     ('validate_api24_qa_apk_and_emulator', 'setup'),
@@ -88,6 +93,91 @@ def parse_api24_uid(package_info, data_owner):
     return matches[0]
 
 
+def validate_api24_keyboard_ime(value):
+    require(value in (KEYBOARD_IME, KEYBOARD_PACKAGE + '/' + KEYBOARD_PACKAGE + '.LatinIME'),
+            'Only the observed API 24 AOSP keyboard may receive the contacts-denial preflight.')
+    return KEYBOARD_IME
+
+
+def api24_dump_section(text, header, optional=False):
+    matches = list(re.finditer(header, text, re.M))
+    require(len(matches) == 1 or (optional and not matches), 'The expected keyboard permission dump section is missing or ambiguous.')
+    if not matches:
+        return ''
+    match = matches[0]
+    indentation = len(match.group()) - len(match.group().lstrip())
+    lines = []
+    for line in text[match.end():].splitlines():
+        if line.strip() and len(line) - len(line.lstrip()) <= indentation:
+            break
+        lines.append(line)
+    return '\n'.join(lines)
+
+
+def parse_api24_keyboard_permission(package_info, require_record=True):
+    header = r'^[ \t]*Package \[' + re.escape(KEYBOARD_PACKAGE) + r'\][ \t]*\([^\n]*\):[ \t]*$'
+    package = api24_dump_section(package_info, header)
+    uids = re.findall(r'^[ \t]*userId=(\d+)[ \t]*$', package, re.M)
+    require(len(uids) == 1 and 10000 <= int(uids[0]) < 100000, 'The AOSP keyboard owner UID is ambiguous.')
+    requested = api24_dump_section(package, r'^[ \t]*requested permissions:[ \t]*$')
+    require(re.search(r'^[ \t]*' + re.escape(CONTACTS_PERMISSION) + r'[ \t]*$', requested, re.M),
+            'The AOSP keyboard does not declare the observed READ_CONTACTS permission.')
+    users = re.findall(r'^[ \t]*User (\d+):[^\n]*$', package, re.M)
+    require(users == ['0'], 'Only the fresh owner-profile keyboard permission state is allowed.')
+    owner = api24_dump_section(package, r'^[ \t]*User 0:[^\n]*$')
+    runtime = api24_dump_section(owner, r'^[ \t]*runtime permissions:[ \t]*$', optional=not require_record)
+    records = re.findall(r'^[ \t]*' + re.escape(CONTACTS_PERMISSION)
+                         + r': granted=(true|false)(?:, flags=\[([^\]\n]*)\])?[ \t]*$', runtime, re.M)
+    require(len(records) <= 1 and (bool(records) or not require_record),
+            'The explicit owner READ_CONTACTS permission state is missing or ambiguous.')
+    granted, raw_flags = records[0] if records else (None, '')
+    flags = set(filter(None, re.split(r'[|\s]+', raw_flags)))
+    require(not flags.intersection({'SYSTEM_FIXED', 'POLICY_FIXED'}), 'A policy-fixed keyboard permission cannot be changed.')
+    return {'package': KEYBOARD_PACKAGE, 'uid': int(uids[0]), 'permission': CONTACTS_PERMISSION,
+            'granted': None if granted is None else granted == 'true',
+            'userSet': 'USER_SET' in flags, 'userFixed': 'USER_FIXED' in flags}
+
+
+def api24_contacts_preference(root):
+    titles = [node for node in root.iter('node') if node.get('package') == KEYBOARD_PACKAGE
+              and node.get('resource-id') == 'android:id/title' and node.get('enabled') == 'true'
+              and node.get('text') == 'Suggest Contact names' and native.bounds(node)]
+    require(len(titles) == 1, 'The exact AOSP Suggest Contact names preference is missing or ambiguous.')
+    rows = []
+    for node in root.iter('node'):
+        children = list(node.iter('node'))
+        switches = [child for child in children if child.get('package') == KEYBOARD_PACKAGE
+                    and child.get('class') == 'android.widget.Switch' and child.get('enabled') == 'true'
+                    and child.get('checkable') == 'true' and native.bounds(child)]
+        if titles[0] in children and len(switches) == 1 and sum(child.get('resource-id') == 'android:id/title' for child in children) == 1:
+            rows.append((len(children), switches[0]))
+    require(rows, 'The contacts preference has no unambiguous native switch.')
+    switch = min(rows, key=lambda row: row[0])[1]
+    require(switch.get('checked') == 'false', 'The denied contacts preference must be OFF before requesting denial.')
+    return titles[0]
+
+
+def api24_contacts_dialog(root, require_checkbox=False):
+    def one(resource, optional=False):
+        matches = [node for node in root.iter('node') if node.get('resource-id') == PERMISSION_RESOURCE_PREFIX + resource]
+        require(len(matches) == 1 or (optional and not matches), 'The expected contacts permission control is missing or ambiguous.')
+        if not matches:
+            return None
+        node = matches[0]
+        require(node.get('package') == PERMISSION_UI_PACKAGE and node.get('enabled') == 'true'
+                and native.bounds(node), 'A permission control belongs to an unexpected window or is unavailable.')
+        return node
+    message = one('permission_message')
+    require(message.get('text') == 'Allow Android Keyboard (AOSP) to access your contacts?',
+            'Refusing to interact with a permission request for any other app or permission.')
+    deny, checkbox = one('permission_deny_button'), one('do_not_ask_checkbox', optional=not require_checkbox)
+    require(deny.get('text') == 'DENY' and deny.get('clickable') == 'true', 'The exact DENY control is unavailable.')
+    if checkbox is not None:
+        require(checkbox.get('class') == 'android.widget.CheckBox' and checkbox.get('checkable') == 'true'
+                and checkbox.get('clickable') == 'true', 'The native do-not-ask control is unavailable.')
+    return deny, checkbox
+
+
 def validate_finished_report(report, source_sha, backend_sha):
     require(report.get('sourceSha') == source_sha and report.get('backendSha') == backend_sha,
             'The API 24 receipt belongs to different source revisions.')
@@ -98,6 +188,12 @@ def validate_finished_report(report, source_sha, backend_sha):
             'The receipt is not the separate API 24 / 4 KiB smoke.')
     require(report.get('androidPageSizeSource') == '/proc/self/auxv:AT_PAGESZ',
             'The API 24 page size must come from the device kernel auxiliary vector.')
+    keyboard = report.get('keyboardContactsPreflight', {})
+    require(keyboard.get('ime') == KEYBOARD_IME and keyboard.get('package') == KEYBOARD_PACKAGE
+            and keyboard.get('permission') == CONTACTS_PERMISSION and keyboard.get('granted') is False
+            and keyboard.get('userFixed') is True and keyboard.get('contactsSuggestionsEnabled') is False
+            and keyboard.get('verifiedAfterQaLaunch') is True,
+            'The API 24 keyboard must retain verified, fixed contacts denial.')
     steps = report.get('steps', [])
     require([step.get('name') for step in steps] == [name for name, _ in API24_STEPS]
             and all(step.get('status') == 'passed' for step in steps),
@@ -113,8 +209,87 @@ class Api24Journey(native.Journey):
         super().__init__(options)
         self.report['scope'] = 'API 24 / 4 KiB emulator: real login, offline no-bags queue and restart recovery'
 
+    def enter_text(self, index, value, label, placeholder, secret=False):
+        super().enter_text(index, value, label, placeholder, secret=secret)
+        if index == 0 and label == 'email' and placeholder == 'driver@matter.com' and not secret:
+            self.finish_text_entry(index, value, 'api24-email', secret=False)
+
+    def wait_keyboard_contacts_preference(self):
+        for _ in range(12):
+            root = self.tree()
+            packages = {node.get('package') for node in root.iter('node') if node.get('package')}
+            require(packages <= {KEYBOARD_PACKAGE, PERMISSION_UI_PACKAGE}, 'An unrelated window blocked the keyboard preflight.')
+            if PERMISSION_UI_PACKAGE in packages:
+                api24_contacts_dialog(root)
+            elif any(node.get('text') == 'Suggest Contact names' for node in root.iter('node')):
+                try:
+                    return api24_contacts_preference(root)
+                except AssertionError:
+                    pass
+            time.sleep(0.25)
+        raise AssertionError('The public keyboard contacts preference did not become ready and OFF.')
+
+    def prepare_keyboard_contacts_denial(self):
+        ime = validate_api24_keyboard_ime(self.adb('shell', 'settings', 'get', 'secure', 'default_input_method'))
+        before_dump = self.adb('shell', 'dumpsys', 'package', KEYBOARD_PACKAGE)
+        (self.results / 'api24-keyboard-permissions-before.txt').write_text(before_dump)
+        before = parse_api24_keyboard_permission(before_dump, require_record=False)
+        require(before['granted'] is not True, 'The fresh AOSP keyboard unexpectedly has contacts access.')
+        self.adb('shell', 'pm', 'revoke', '--user', '0', KEYBOARD_PACKAGE, CONTACTS_PERMISSION)
+        self.adb('shell', 'am', 'start', '-W', '-n', KEYBOARD_PACKAGE + '/.settings.SettingsActivity',
+                 '--es', ':android:show_fragment', KEYBOARD_PACKAGE + '.settings.CorrectionSettingsFragment', timeout=30)
+        current = before
+        for attempt in range(1, 3):
+            preference = self.wait_keyboard_contacts_preference()
+            if current['userFixed'] and current['granted'] is False:
+                break
+            self.tap_node(preference)
+            dialog = None
+            for _ in range(12):
+                root = self.tree()
+                packages = {node.get('package') for node in root.iter('node') if node.get('package')}
+                require(packages <= {KEYBOARD_PACKAGE, PERMISSION_UI_PACKAGE}, 'An unrelated permission window blocked the preflight.')
+                if any(node.get('resource-id') == PERMISSION_RESOURCE_PREFIX + 'permission_message' for node in root.iter('node')):
+                    dialog = root
+                    break
+                time.sleep(0.25)
+            require(dialog is not None, 'The exact keyboard contacts request did not appear.')
+            deny, checkbox = api24_contacts_dialog(dialog, require_checkbox=current['userSet'])
+            self.diagnostic(f'api24-keyboard-denial-{attempt}-before')
+            deny, checkbox = api24_contacts_dialog(self.tree(), require_checkbox=current['userSet'])
+            if checkbox is not None and checkbox.get('checked') != 'true':
+                self.tap_node(checkbox)
+                deny, checkbox = api24_contacts_dialog(self.tree(), require_checkbox=True)
+                require(checkbox.get('checked') == 'true', 'The native do-not-ask choice was not applied.')
+            self.tap_node(deny)
+            current = None
+            for _ in range(8):
+                after_dump = self.adb('shell', 'dumpsys', 'package', KEYBOARD_PACKAGE)
+                state = parse_api24_keyboard_permission(after_dump, require_record=False)
+                require(state['uid'] == before['uid'] and state['granted'] is not True,
+                        'Keyboard identity or contacts denial changed unexpectedly.')
+                if state['granted'] is False and (state['userFixed'] if checkbox is not None else state['userSet']):
+                    current = state
+                    break
+                time.sleep(0.25)
+            require(current is not None, 'Android did not persist the observed contacts denial.')
+            self.report.setdefault('keyboardContactsDenials', []).append({'attempt': attempt, **current})
+            self.save_report()
+        final_dump = self.adb('shell', 'dumpsys', 'package', KEYBOARD_PACKAGE)
+        (self.results / 'api24-keyboard-permissions-after.txt').write_text(final_dump)
+        final = parse_api24_keyboard_permission(final_dump)
+        require(final['uid'] == before['uid'] and final['granted'] is False and final['userFixed'] is True,
+                'The keyboard contacts permission was not denied and user-fixed after two bounded attempts.')
+        validate_api24_keyboard_ime(self.adb('shell', 'settings', 'get', 'secure', 'default_input_method'))
+        self.wait_keyboard_contacts_preference()
+        self.report['keyboardContactsPreflight'] = {'ime': ime, **final, 'contactsSuggestionsEnabled': False}
+        self.save_report()
+        self.diagnostic('api24-keyboard-denial-complete')
+        self.adb('shell', 'input', 'keyevent', 'KEYCODE_HOME')
+
     def setup(self):
         self.report.update(validate_api24_device(self.adb))
+        self.prepare_keyboard_contacts_denial()
         apks = sorted(Path(self.options.apk_dir).glob('*.apk'))
         require(len(apks) == 1, 'Expected exactly one APK from the same-run build artifact.')
         badging = subprocess.check_output([self.options.aapt, 'dump', 'badging', str(apks[0])], text=True, timeout=30)
@@ -147,6 +322,12 @@ class Api24Journey(native.Journey):
         require(abs(device_ms - time.time() * 1000) < 5000, 'Emulator and host clocks differ too much to verify attempt time.')
         self.adb('shell', 'am', 'start', '-W', '-n', self.component, timeout=30)
         self.wait_text('Sign in')
+        keyboard = parse_api24_keyboard_permission(self.adb('shell', 'dumpsys', 'package', KEYBOARD_PACKAGE))
+        require(keyboard['uid'] == self.report['keyboardContactsPreflight']['uid']
+                and keyboard['granted'] is False and keyboard['userFixed'] is True,
+                'The keyboard contacts denial did not persist through QA startup.')
+        validate_api24_keyboard_ime(self.adb('shell', 'settings', 'get', 'secure', 'default_input_method'))
+        self.report['keyboardContactsPreflight']['verifiedAfterQaLaunch'] = True
         self.diagnostic('01-native-sign-in')
 
     def run(self):

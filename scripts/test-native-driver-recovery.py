@@ -436,30 +436,6 @@ class NativeTextEntryGuards(unittest.TestCase):
                     journey.activate_native_sign_in(driver)
                 self.assertEqual([c.args[-1] for c in adb.call_args_list], ['KEYCODE_TAB'] * 4)
 
-    def test_api24_denies_only_the_aosp_keyboard_contacts_prompt_and_restores_the_real_password_field(self):
-        driver = {'email': 'drivera@example.invalid', 'password': 'synthetic-password'}
-        def prompt(package='com.google.android.packageinstaller', message='Allow Android Keyboard (AOSP) to access your contacts?'):
-            root = ET.Element('hierarchy')
-            ET.SubElement(root, 'node', {'package': package, 'resource-id': 'com.android.packageinstaller:id/permission_message',
-                                        'text': message})
-            ET.SubElement(root, 'node', {'package': package, 'resource-id': 'com.android.packageinstaller:id/permission_deny_button',
-                'class': 'android.widget.Button', 'text': 'DENY', 'enabled': 'true', 'clickable': 'true', 'bounds': '[12,20][85,42]'})
-            return root
-
-        with tempfile.TemporaryDirectory() as directory:
-            journey = self.journey(directory)
-            journey.report.update(androidApi=24, steps=[{'name': 'native_login_and_cached_work', 'status': 'running'}])
-            with patch.object(journey, 'read_tree', side_effect=[prompt(), prompt(), self.login_form(driver)]), \
-                 patch.object(journey, 'tap_node') as tap, patch.object(native.time, 'sleep'):
-                self.assertEqual(journey.edit_field(1).get('password'), 'true')
-                self.assertEqual(tap.call_count, 1)
-                self.assertEqual(tap.call_args.args[0].get('text'), 'DENY')
-            for form in (prompt('another.app'), prompt(message='Allow Matter QA to access your contacts?')):
-                with patch.object(journey, 'read_tree', return_value=form), patch.object(journey, 'tap_node') as tap:
-                    with self.assertRaisesRegex(AssertionError, 'expected native text input is missing'):
-                        journey.edit_field(1)
-                    tap.assert_not_called()
-
     def test_standalone_login_requires_both_new_untagged_login_and_authorized_roster_requests(self):
         driver = {'email': 'drivera@example.invalid', 'password': 'synthetic-password'}
         login = {'method': 'POST', 'path': '/api/auth/login'}

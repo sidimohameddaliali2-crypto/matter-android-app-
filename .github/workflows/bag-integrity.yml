@@ -166,7 +166,7 @@ jobs:
     with:
       artifact-name: matter-qa-apk-${{ github.sha }}
       source-sha: ${{ github.sha }}
-      backend-ref: 6a7faa2ce8a9ff3eb53bed0eea143f93bd49c290
+      backend-ref: aba982a944d9ff503f8ef4865189da666726fcc4
   native-upgrade:
     # One-time SDK58 migration gate. Future upgrade PRs require a newly
     # reviewed retained baseline instead of depending on an expired artifact.
@@ -179,4 +179,4 @@ jobs:
     with:
       artifact-name: matter-qa-apk-${{ github.sha }}
       source-sha: ${{ github.sha }}
-      backend-ref: 6a7faa2ce8a9ff3eb53bed0eea143f93bd49c290
+      backend-ref: aba982a944d9ff503f8ef4865189da666726fcc4

@@ -41,6 +41,7 @@ PHOTO_HASH = '728c1ed1c7049bac51b1774b8b2c7f367847497dcad96cc21b6a79aabdd7e170'
 GPS_ID = 'native-upgrade:synthetic-gps-v1'
 GPS_RUN = 'native-upgrade:synthetic-run-v1'
 STEP_COUNT = 14
+QA_DATA_DIRS = ('/data/data/' + native.PACKAGE, '/data/user/0/' + native.PACKAGE)
 
 
 def digest(path):
@@ -276,6 +277,53 @@ class UpgradeJourney(native.Journey):
         require(actual == original, 'The seeded native file lost its original app-data SELinux context.')
         self.report.setdefault('storageContexts', []).append({'path': remote, 'context': actual})
 
+    def qa_document_directory(self, stage):
+        # Android can expose these two exact user-0 paths through a bind mount,
+        # so readlink spelling alone does not establish directory identity.
+        # Keep the package-declared path used by the actual app and require
+        # both aliases to resolve to the same device/inode and application UID.
+        package_info = self.adb('shell', 'pm', 'list', 'packages', '-U', native.PACKAGE)
+        package_dump = self.adb('shell', 'dumpsys', 'package', native.PACKAGE)
+        match = re.fullmatch(r'package:' + re.escape(native.PACKAGE) + r' uid:(\d+)', package_info)
+        data_dirs = sorted(set(re.findall(r'^\s*dataDir=(\S+)\s*$', package_dump, re.M)))
+        receipt = {'stage': stage, 'package': native.PACKAGE,
+                   'packageUid': match.group(1) if match else None,
+                   'declaredDataDirs': data_dirs, 'aliases': []}
+        self.report.setdefault('storagePathChecks', []).append(receipt)
+        self.save_report()
+        require(match is not None and int(match.group(1)) >= 10000 and package_info == self.original_uid,
+                'The QA package UID changed before document storage validation.')
+        require(len(data_dirs) == 1 and data_dirs[0] in QA_DATA_DIRS,
+                'The package-declared QA data directory is missing or outside the two exact allowed paths.')
+        allowed = tuple(directory + '/files' for directory in QA_DATA_DIRS)
+        identities = []
+        for path in allowed:
+            canonical = self.adb('shell', 'readlink', '-f', path)
+            observation = {'path': path, 'canonical': canonical}
+            receipt['aliases'].append(observation)
+            self.save_report()
+            require(canonical in allowed, 'Unexpected canonical QA document path; observed result is retained.')
+            metadata = self.adb('shell', 'stat', '-L', '-c', '%d:%i:%u:%g:%a', path)
+            observation['deviceInodeOwnerMode'] = metadata
+            self.save_report()
+            require(re.fullmatch(r'\d+:\d+:\d+:\d+:[0-7]{3,4}', metadata),
+                    'The QA document directory identity could not be measured.')
+            identity = tuple(metadata.split(':'))
+            require(int(identity[1]) > 0 and identity[2] == match.group(1),
+                    'The QA document directory is not owned by the installed application UID.')
+            identities.append(identity)
+        require(identities[0] == identities[1], 'The two QA document aliases do not identify the same device, inode, owner and mode.')
+        if hasattr(self, 'document_identity'):
+            require(identities[0] == self.document_identity, 'The app update replaced or changed the original QA document directory.')
+        declared = data_dirs[0] + '/files'
+        if hasattr(self, 'document_declared_path'):
+            require(declared == self.document_declared_path, 'The app update changed the original package-declared document path.')
+        self.document_identity = identities[0]
+        self.document_declared_path = declared
+        receipt.update(declaredFilesPath=declared, validated=True)
+        self.save_report()
+        return declared
+
     def replace_seed_database(self, remote, local):
         require(not self.adb('shell', 'pidof', native.PACKAGE, check=False), 'Synthetic seed must not race a running app.')
         require(remote in (self.sqlite_path, self.async_path), 'Only discovered QA fixture databases may be seeded.')
@@ -377,6 +425,11 @@ class UpgradeJourney(native.Journey):
 
     def seed_fixtures(self):
         self.stop()
+        # Validate and retain the actual paths before changing any seed rows
+        # or native files. The filename-only selection lets the baseline app
+        # produce its own original URI from this package-declared directory.
+        documents = self.qa_document_directory('before-seed')
+        self.documents_path = documents
         self.sqlite_path = self.find_database('matter-offline.db')
         self.async_path = self.find_database('RKStorage')
         offline = self.pull_database(self.sqlite_path, 'seed-offline')
@@ -388,8 +441,6 @@ class UpgradeJourney(native.Journey):
         seed_databases(offline, legacy, actor, self.info['meal']['id'], photo.stat().st_size, recorded_at)
         self.replace_seed_database(self.sqlite_path, offline)
         self.replace_seed_database(self.async_path, legacy)
-        documents = self.adb('shell', 'readlink', '-f', '/data/data/' + native.PACKAGE + '/files')
-        require(documents == '/data/user/0/' + native.PACKAGE + '/files', 'Unexpected native document storage path.')
         directory = documents + '/delivery-photos'
         self.photo_path = directory + '/' + PHOTO_NAME
         app_context = self.app_file_context(documents)
@@ -472,6 +523,8 @@ class UpgradeJourney(native.Journey):
         require(self.adb('shell', 'pm', 'list', 'packages', '-U', native.PACKAGE) == self.original_uid,
                 'An in-place upgrade must retain the exact application UID.')
         self.stop()
+        require(self.qa_document_directory('after-upgrade') == self.documents_path,
+                'The replacement package changed the original document path.')
         require(self.find_database('matter-offline.db') == self.sqlite_path and self.find_database('RKStorage') == self.async_path,
                 'The replacement package moved or duplicated native storage.')
         self.after_install = self.snapshot('after-install-before-launch')
