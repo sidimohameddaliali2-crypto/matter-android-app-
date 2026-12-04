@@ -266,6 +266,51 @@ class NativeTextEntryGuards(unittest.TestCase):
         return ET.Element('node', {'class': 'android.widget.EditText', 'text': text,
             'focused': str(focused).lower(), 'password': str(secret).lower(), 'bounds': '[10,10][300,100]'})
 
+    def login_form(self, driver, focused=False, extra_character=False, wrong_email=False):
+        root = ET.Element('hierarchy')
+        for node in [self.node('incorrect' if wrong_email else driver['email'], False),
+                     self.node('•' * (len(driver['password']) + int(extra_character)), not focused, True)]:
+            node.set('package', native.PACKAGE)
+            root.append(node)
+        ET.SubElement(root, 'node', {'package': native.PACKAGE, 'content-desc': 'Sign in',
+            'clickable': 'true', 'focusable': 'true', 'enabled': 'true',
+            'focused': str(focused).lower(), 'bounds': '[64,1214][1016,1326]'})
+        return root
+
+    def test_keyboard_covered_sign_in_activates_only_the_focused_button_with_rechecked_inputs(self):
+        driver = {'email': 'drivera@example.invalid', 'password': 'synthetic-password'}
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            with patch.object(journey, 'tree', side_effect=[self.login_form(driver), self.login_form(driver, True)]), \
+                 patch.object(journey, 'adb') as adb, patch.object(journey, 'tap_node') as tap:
+                journey.activate_native_sign_in(driver)
+                self.assertEqual([c.args[-1] for c in adb.call_args_list], ['KEYCODE_TAB', 'KEYCODE_DPAD_CENTER'])
+                tap.assert_not_called()
+            for form in (self.login_form(driver, True, extra_character=True), self.login_form(driver, True, wrong_email=True)):
+                with patch.object(journey, 'tree', return_value=form), patch.object(journey, 'adb') as adb:
+                    with self.assertRaisesRegex(AssertionError, 'inputs changed'):
+                        journey.activate_native_sign_in(driver)
+                    adb.assert_not_called()
+            with patch.object(journey, 'tree', return_value=self.login_form(driver)), patch.object(journey, 'adb') as adb:
+                with self.assertRaisesRegex(AssertionError, 'did not acquire keyboard focus'):
+                    journey.activate_native_sign_in(driver)
+                self.assertEqual([c.args[-1] for c in adb.call_args_list], ['KEYCODE_TAB'] * 4)
+
+    def test_a_previous_driver_login_and_a_new_web_login_do_not_prove_native_sign_in(self):
+        previous_driver = {'method': 'POST', 'path': '/api/auth/login', 'syntheticDriverLogin': True}
+        web_login = {**previous_driver, 'syntheticDriverLogin': False}
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            journey.info = {'driverA': {'email': 'drivera@example.invalid', 'password': 'synthetic-password'}}
+            with patch.object(journey, 'enter_text'), patch.object(journey, 'activate_native_sign_in'), \
+                 patch.object(journey, 'api', side_effect=[{'requests': [previous_driver]},
+                     {'requests': [previous_driver, web_login]}]), \
+                 patch.object(native.time, 'monotonic', side_effect=[0, 1, 46]), patch.object(native.time, 'sleep'), \
+                 patch.object(journey, 'wait_text') as wait_text:
+                with self.assertRaisesRegex(AssertionError, 'no new driver login POST'):
+                    journey.login_and_cache()
+                wait_text.assert_not_called()
+
     def test_exact_readback_rejects_the_observed_dropped_first_character(self):
         self.assertFalse(native.entered_text_matches(self.node('rivera@example.invalid'), 'drivera@example.invalid'))
         self.assertTrue(native.entered_text_matches(self.node('drivera@example.invalid'), 'drivera@example.invalid'))

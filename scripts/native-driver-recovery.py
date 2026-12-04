@@ -528,18 +528,55 @@ class Journey:
         self.wait_text('Sign in')
         self.diagnostic('01-native-sign-in')
 
+    def activate_native_sign_in(self, driver):
+        # The accessibility bounds can extend behind the IME. Hardware focus
+        # and activation operate on the real button even when its center is covered.
+        for move in range(5):
+            root = self.tree()
+            require(find_node(root, 'Sign in', exact=True) is not None, 'The native sign-in form is missing.')
+            button = next((node for node in root.iter('node') if node.get('package') == PACKAGE
+                           and 'Sign in' in labels(node) and node.get('clickable') == 'true'
+                           and node.get('enabled') == 'true' and node.get('focusable') == 'true'
+                           and node.get('focused') == 'true' and bounds(node)), None)
+            if button is not None:
+                fields = [node for node in root.iter('node') if node.get('package') == PACKAGE
+                          and node.get('class') == 'android.widget.EditText' and bounds(node)]
+                require(len(fields) == 2 and fields[0].get('text') == driver['email']
+                        and fields[1].get('password') == 'true'
+                        and len(fields[1].get('text', '')) == len(driver['password']),
+                        'Native sign-in inputs changed before activation; submission refused.')
+                self.adb('shell', 'input', 'keyevent', 'KEYCODE_DPAD_CENTER')
+                self.report['nativeLogin'] = {'focusedControlActivated': True, 'emailExact': True,
+                    'maskedPasswordLengthMatched': True}
+                return
+            if move < 4:
+                self.adb('shell', 'input', 'keyevent', 'KEYCODE_TAB')
+        raise AssertionError('The actual native Sign in button did not acquire keyboard focus; submission refused.')
+
     def login_and_cache(self):
-        fields = [node for node in self.tree().iter('node') if node.get('class') == 'android.widget.EditText' and bounds(node)]
-        require(len(fields) == 2, 'Expected the actual email and password login controls.')
-        self.enter_text(0, self.info['driverA']['email'], 'email', 'driver@matter.com')
-        self.enter_text(1, self.info['driverA']['password'], 'password', '••••••••', secret=True)
-        self.dismiss_keyboard_if_visible('login')
-        self.tap('Sign in', exact=True)
+        driver = self.info['driverA']
+        self.enter_text(0, driver['email'], 'email', 'driver@matter.com')
+        self.enter_text(1, driver['password'], 'password', '••••••••', secret=True)
+        # The paired browser may already have logged in. Only consider requests
+        # made after input entry, and independently require the driver's roster.
+        baseline = len(self.api('/__fixture__/state')['requests'])
+        self.activate_native_sign_in(driver)
+        until = time.monotonic() + 45
+        while time.monotonic() < until:
+            requests = self.api('/__fixture__/state')['requests'][baseline:]
+            if any(r['method'] == 'POST' and r['path'] == '/api/auth/login'
+                   and r.get('syntheticDriverLogin') is True for r in requests):
+                self.report['nativeLogin']['newDriverLoginPostObserved'] = True
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError('Sign in was activated but no new driver login POST reached the loopback fixture.')
         self.wait_text('Dashboard', timeout=75)
         self.collection_list()
-        state = self.api('/__fixture__/state')
-        require(any(request['method'] == 'POST' and request['path'] == '/api/auth/login' for request in state['requests']),
-                'The native login never reached the real auth route.')
+        requests = self.api('/__fixture__/state')['requests'][baseline:]
+        require(any(r['method'] == 'GET' and r['path'] == '/api/deliveries/driver/today' for r in requests),
+                'The installed driver app did not fetch its authorized roster after login.')
+        self.report['nativeLogin'].update(dashboardObserved=True, driverRosterObserved=True)
         self.diagnostic('02-online-cached-work')
         if os.environ.get('PAIRED_COLLECTIONS_BROWSER') == '1':
             self.paired_worklist_refresh()
