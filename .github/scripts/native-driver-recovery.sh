@@ -132,12 +132,6 @@ if [[ ${PAIRED_COLLECTIONS_BROWSER:-0} == 1 ]]; then
   native_stage=paired_compiled_collections
   node "$backend_root/server/tests/collectionsPaired.browser.cjs" > "$results/web-run.log" 2>&1 &
   web_pid=$!
-  for attempt in {1..70}; do
-    if [[ -s "$results/web-ready.json" ]]; then break; fi
-    kill -0 "$web_pid"
-    sleep 1
-  done
-  [[ -s "$results/web-ready.json" ]]
 fi
 
 native_stage=native_app_recovery_journey

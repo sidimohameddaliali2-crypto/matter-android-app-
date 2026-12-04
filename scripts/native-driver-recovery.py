@@ -496,6 +496,8 @@ class Journey:
         def wait_marker(name):
             until = time.monotonic() + 60
             while time.monotonic() < until:
+                if (self.results / 'web-failure.json').is_file():
+                    raise AssertionError('The paired staff client stopped. See web-failure.json.')
                 if (self.results / (name + '.json')).is_file():
                     return
                 time.sleep(0.1)
@@ -514,6 +516,7 @@ class Journey:
             raise AssertionError('Installed roster did not converge on the web assignment.')
 
         require(find_node(self.tree(), name) is None, 'Synthetic pickup should start unassigned.')
+        wait_marker('web-ready')
         mark('phone-ready')
         assigned = observe(True, self.info['driverA']['id'], 5000)
         mark('phone-assigned', {'ms': assigned})

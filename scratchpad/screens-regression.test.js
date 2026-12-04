@@ -1038,17 +1038,17 @@ test('a collection rescan after offline review reuses the accepted photo and pre
     <Provider store={store}><DeliveryDetailsScreen navigation={navigation}
       route={{ params: { deliveryId: orderId, delivery: collection, ...extra } }} /></Provider>
   );
-  const scan = (store, label, at) => {
+  const scan = (visit, store, label, at) => {
     const navigation = nav();
     jest.useFakeTimers().setSystemTime(new Date(at));
     try {
-      const scanner = render(<Provider store={store}><QRScannerScreen navigation={navigation}
+      // The test library dispatches presses only on its current renderer.
+      // Navigate both screens through this visit's single mounted root.
+      visit.rerender(<Provider store={store}><QRScannerScreen navigation={navigation}
         route={{ params: { mode: 'assigned_collection', deliveryId: orderId } }} /></Provider>);
-      fireEvent(scanner.UNSAFE_getByType('CameraView'), 'barcodeScanned', { type: 'qr', data: label });
+      fireEvent(visit.UNSAFE_getByType('CameraView'), 'barcodeScanned', { type: 'qr', data: label });
       act(() => jest.advanceTimersByTime(1500));
-      const result = navigation.navigate.mock.calls[0][0].params;
-      scanner.unmount();
-      return result;
+      return navigation.navigate.mock.calls[0][0].params;
     } finally {
       jest.useRealTimers();
     }
@@ -1097,7 +1097,7 @@ test('a collection rescan after offline review reuses the accepted photo and pre
   const firstScanAt = new Date(shutter + 10000).toISOString();
   const firstLabel = { orderId, bagId: 'BAG_0042', method: 'qr', scannedAt: firstScanAt };
   deliveryService.uploadPhoto.mockRejectedValueOnce(new Error('offline')).mockResolvedValue(remotePhoto);
-  first.rerender(detail(firstStore, firstNav, scan(firstStore, 'BAG-0042', firstScanAt)));
+  first.rerender(detail(firstStore, firstNav, scan(first, firstStore, 'BAG-0042', firstScanAt)));
   await submitPickup(first);
   await waitFor(() => expect(first.getByText('Collection pending sync')).toBeTruthy());
   await waitFor(async () => expect((await offlineSyncService.getSyncQueue())[0].status).toBe('failed'));
@@ -1149,7 +1149,7 @@ test('a collection rescan after offline review reuses the accepted photo and pre
   deliveryService.completeDelivery.mockImplementation(acceptedPickup);
   post.mockImplementation(async (url, body) => ({ data: await deliveryService.completeDelivery(url.split('/')[2], body) }));
   const nextScanAt = new Date().toISOString();
-  next.rerender(detail(restoredStore, nextNav, scan(restoredStore, 'BAG-0043', nextScanAt)));
+  next.rerender(detail(restoredStore, nextNav, scan(next, restoredStore, 'BAG-0043', nextScanAt)));
   await submitPickup(next);
   await waitFor(() => expect(next.getByText('Synced to ops')).toBeTruthy());
   expect(deliveryService.completeDelivery).toHaveBeenCalledTimes(1);
