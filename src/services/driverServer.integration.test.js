@@ -1,5 +1,5 @@
 import http from 'node:http';
-import NativeFormData from 'react-native/Libraries/Network/FormData';
+import NativeFileSystem from '../../node_modules/expo-file-system/build/ExpoFileSystem';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { configureStore } from '@reduxjs/toolkit';
 import api from './api';
@@ -11,7 +11,7 @@ import deliveriesReducer, { fetchDriverDeliveries, completeDelivery, updateDeliv
 import { bagAcquisition, returnEvidence } from '../utils/bagId';
 import { createOutboxQueueStorage } from '../offline/queueStorage';
 import { MemoryOfflineRepository } from '../offline/memoryRepository';
-import { loopbackUrl, requestLoopback, loopbackAxiosAdapter, loopbackPhotoFetch } from '../testing/loopbackTransport';
+import { loopbackUrl, requestLoopback, loopbackAxiosAdapter, loopbackPhotoUpload } from '../testing/loopbackTransport';
 
 jest.mock('../utils/logger', () => ({ __esModule: true, default: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
 jest.mock('@react-native-community/netinfo', () => ({ __esModule: true, default: { addEventListener: jest.fn(() => () => {}) } }));
@@ -21,9 +21,6 @@ const base = supplied ? loopbackUrl(supplied).origin : null;
 const integration = base ? describe : describe.skip;
 const transportTest = base || process.env.MATTER_DRIVER_TRANSPORT_SMOKE === '1' ? test : test.skip;
 const makeStore = () => configureStore({ reducer: { deliveries: deliveriesReducer } });
-const originalFormData = global.FormData;
-beforeAll(() => { global.FormData = NativeFormData; });
-afterAll(() => { global.FormData = originalFormData; });
 const fixture = async (path, body) => {
   const result = await requestLoopback(base + '/__fixture__/' + path, body === undefined ? {} : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -53,7 +50,7 @@ transportTest('the production photo uploader sends its stable ID and order throu
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const prior = api.defaults.baseURL;
-  const fetch = jest.spyOn(global, 'fetch').mockImplementation(loopbackPhotoFetch);
+  const upload = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start').mockImplementation(loopbackPhotoUpload);
   api.defaults.baseURL = `http://127.0.0.1:${server.address().port}/api`;
   try {
     const result = await deliveryService.uploadPhoto({ uri: 'file://synthetic/proof.jpg', clientId: 'original-photo-id', orderId: 'original-order' }, 'synthetic-token');
@@ -62,7 +59,7 @@ transportTest('the production photo uploader sends its stable ID and order throu
     expect(received.headers.authorization).toBe('Bearer synthetic-token');
     expect(received.body).toContain('name="clientId"\r\n\r\noriginal-photo-id');
     expect(received.body).toContain('name="orderId"\r\n\r\noriginal-order');
-  } finally { fetch.mockRestore(); api.defaults.baseURL = prior; await new Promise(resolve => server.close(resolve)); }
+  } finally { upload.mockRestore(); api.defaults.baseURL = prior; await new Promise(resolve => server.close(resolve)); }
 });
 
 // Requires the disposable fixture in Matter Admin. This suite never discovers
@@ -83,7 +80,7 @@ integration('Android action queue against real Express routes and disposable Mon
     offline = false;
     api.defaults.baseURL = base + '/api';
     api.defaults.adapter = config => offline ? Promise.reject(Object.assign(new Error('Synthetic airplane mode'), { config })) : loopbackAxiosAdapter(config);
-    jest.spyOn(global, 'fetch').mockImplementation(loopbackPhotoFetch);
+    jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start').mockImplementation(loopbackPhotoUpload);
   });
   afterEach(async () => { jest.restoreAllMocks(); await sync.adoptStorageAdapter(null); });
   afterAll(() => { api.defaults.adapter = previousAdapter; api.defaults.baseURL = previousBase; });

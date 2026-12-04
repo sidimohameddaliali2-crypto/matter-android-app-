@@ -42,22 +42,28 @@ export async function loopbackAxiosAdapter(config) {
   return response;
 }
 
-export async function loopbackPhotoFetch(value, options) {
+export async function loopbackPhotoUpload(value, file, options) {
   loopbackUrl(value);
-  const parts = options.body?._parts;
-  if (!Array.isArray(parts)) throw new Error('Expected native FormData for the photo upload.');
+  // This replaces only the native FileSystemUploadTask.start boundary. The
+  // production File / UploadTask wrappers, cancellation and response handling
+  // still run. The actual APK journey verifies native file reading/streaming.
+  if (file?.uri !== 'file://synthetic/proof.jpg' || options.uploadType !== 1
+      || options.fieldName !== 'image' || options.mimeType !== 'image/jpeg') {
+    throw new Error('Unexpected native photo fixture.');
+  }
   const boundary = 'matter-synthetic-native-photo';
   const chunks = [];
-  for (const [name, part] of parts) {
+  for (const [name, part] of Object.entries(options.parameters || {})) {
+    if (!['clientId', 'orderId'].includes(name) || typeof part !== 'string' || /[\r\n"]/.test(part)) {
+      throw new Error('Unexpected native photo parameter.');
+    }
     chunks.push(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"`);
-    if (part && typeof part === 'object') {
-      if (part.uri !== 'file://synthetic/proof.jpg') throw new Error('Unexpected native photo fixture.');
-      chunks.push(`; filename="proof.jpg"\r\nContent-Type: image/jpeg\r\n\r\nsynthetic-private-jpeg-bytes\r\n`);
-    } else chunks.push(`\r\n\r\n${part}\r\n`);
+    chunks.push(`\r\n\r\n${part}\r\n`);
   }
+  chunks.push(`--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="proof.jpg"\r\nContent-Type: image/jpeg\r\n\r\nsynthetic-private-jpeg-bytes\r\n`);
   chunks.push(`--${boundary}--\r\n`);
   const body = chunks.join('');
-  const response = await requestLoopback(value, { method: options.method,
+  const response = await requestLoopback(value, { method: options.httpMethod,
     headers: { ...options.headers, 'Content-Type': `multipart/form-data; boundary=${boundary}`, 'Content-Length': Buffer.byteLength(body) }, body });
-  return { ok: response.status >= 200 && response.status < 300, status: response.status, text: async () => response.text };
+  return { status: response.status, body: response.text, headers: response.headers };
 }

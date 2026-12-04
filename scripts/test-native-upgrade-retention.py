@@ -12,7 +12,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('upgrade', Path(__file__).with_name('native-upgrade-retention.py'))
@@ -227,6 +227,103 @@ class PendingEvidenceRetention(unittest.TestCase):
             mutate(after)
             with self.assertRaises(AssertionError):
                 upgrade.assert_pending_retention(before, after)
+
+
+class ReconnectFailureDiagnostics(unittest.TestCase):
+    def journey(self, directory, *, foreign=False):
+        results = Path(directory) / 'results'
+        journey = upgrade.UpgradeJourney(SimpleNamespace(results=str(results), apk_dir='unused', source_sha='a' * 40, backend_sha='b' * 40))
+        self.addCleanup(journey.temp.cleanup)
+        before = pending_fixture()
+        journey.info = {'driverA': {'id': before['actorId'], 'token': 'never-retain-auth-token'}}
+        journey.before = before
+        journey.photo_path = before['photoPath']
+        journey.sqlite_path = before['sqlitePath']
+        journey.report['nativeManualPending'] = {}
+        journey.component = upgrade.native.PACKAGE + '/.MainActivity'
+        database = journey.private / 'fixture.db'
+        with sqlite3.connect(database) as db:
+            db.execute('PRAGMA user_version=3')
+            db.execute('CREATE TABLE outbox(payload TEXT)')
+            db.execute('CREATE TABLE gps_points(client_id TEXT,recorded_at TEXT,synced INTEGER)')
+            db.execute('CREATE TABLE app_meta(key TEXT,value TEXT)')
+            for action in before['actions']:
+                if action['action'] == 'completeDeliveryWithPhoto':
+                    action.update(status='failed', error='Unsupported FormDataPart implementation', retries=2)
+                db.execute('INSERT INTO outbox VALUES(?)', (json.dumps({'accountKey': 'delivery_sync_queue:' + ('foreign' if foreign else before['actorId']),
+                                                                      'item': action}),))
+            db.execute('INSERT INTO gps_points VALUES(?,?,?)', (upgrade.GPS_ID, before['gps']['recorded_at'], 1))
+        journey.stop = Mock()
+        journey.diagnostic = Mock()
+        journey.api = Mock(return_value={'requests': []})
+        def pull(remote, label):
+            self.assertEqual(journey.stop.call_count, 1)
+            self.assertEqual(remote, journey.sqlite_path)
+            self.assertEqual(label, 'failed-reconnect-offline')
+            return database
+        journey.pull_database = Mock(side_effect=pull)
+        def adb(*args, **_kwargs):
+            if args == ('shell', 'stat', '-c', '%s', journey.photo_path):
+                return '6485'
+            if args == ('shell', 'sha256sum', journey.photo_path):
+                return upgrade.PHOTO_HASH + '  ' + journey.photo_path
+            if args == ('shell', 'stat', '-c', '%u:%g:%a', journey.photo_path):
+                return '10123:10123:600'
+            raise AssertionError('Unexpected failure-diagnostic command')
+        journey.adb = Mock(side_effect=adb)
+        journey.app_file_context = Mock(return_value='u:object_r:app_data_file:s0:c123,c256,c512,c768')
+        return journey
+
+    def test_failed_reconnect_retains_last_server_state_and_actual_stopped_queue_without_auth(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            state = {'deliveries': [{'status': 'assigned'}], 'requests': [{'method': 'POST', 'path': '/api/upload/delivery-photo'}]}
+            journey.capture_failed_reconnect(state)
+            self.assertEqual(json.loads((journey.results / 'upgrade-failed-server-state.json').read_text()), state)
+            saved = json.loads((journey.results / 'upgrade-failed-native-state.json').read_text())
+            self.assertEqual(saved['actions'], journey.before['actions'])
+            self.assertEqual(saved['actions'][1]['error'], 'Unsupported FormDataPart implementation')
+            self.assertEqual(saved['gps'][0]['synced'], 1)
+            self.assertEqual(saved['photoSha256'], upgrade.PHOTO_HASH)
+            self.assertEqual(saved['photoBytes'], 6485)
+            self.assertEqual(saved['photoOwnerMode'], '10123:10123:600')
+            self.assertTrue(saved['photoExists'])
+            self.assertEqual(journey.report['failedReconnectDiagnostics']['stoppedNativeQueueSaved'], True)
+            self.assertEqual(journey.pull_database.call_count, 1)
+            self.assertNotIn('never-retain-auth-token', ''.join(file.read_text() for file in journey.results.glob('*.json')))
+
+    def test_an_unreadable_photo_diagnostic_does_not_hide_queue_error_or_claim_file_loss(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            journey.adb = Mock(return_value='')
+            journey.capture_failed_reconnect(None)
+            saved = json.loads((journey.results / 'upgrade-failed-native-state.json').read_text())
+            self.assertIsNone(saved['photoExists'])
+            self.assertNotIn('photoSha256', saved)
+            self.assertEqual(saved['actions'][1]['error'], 'Unsupported FormDataPart implementation')
+
+    def test_foreign_queue_is_not_exported_in_failure_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory, foreign=True)
+            with self.assertRaisesRegex(AssertionError, 'another account'):
+                journey.capture_failed_reconnect({'requests': []})
+            self.assertFalse((journey.results / 'upgrade-failed-native-state.json').exists())
+
+    def test_timeout_keeps_original_receipt_failure_and_attempts_diagnostics_without_skipping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey = self.journey(directory)
+            journey.adb = Mock(return_value='')
+            state = {'requests': []}
+            journey.api = Mock(return_value=state)
+            journey.capture_failed_reconnect = Mock(side_effect=RuntimeError('diagnostic transport failed'))
+            with patch.object(upgrade.time, 'monotonic', side_effect=[0, 0, 181]), patch.object(upgrade.time, 'sleep'), \
+                    patch.object(upgrade, 'assert_upgrade_receipts', side_effect=AssertionError('original photo not delivered')):
+                with self.assertRaisesRegex(AssertionError, 'original photo not delivered'):
+                    journey.reconnect_all()
+            journey.capture_failed_reconnect.assert_called_once_with(state)
+            self.assertEqual(journey.report['failedReconnectDiagnostics']['captureErrorType'], 'RuntimeError')
+            self.assertNotIn('receipt', journey.report)
+            self.assertFalse((journey.results / 'upgrade-acknowledged-server-state.json').exists())
 
 
 class QaDocumentPathGuards(unittest.TestCase):

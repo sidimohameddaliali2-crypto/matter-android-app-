@@ -643,25 +643,84 @@ class UpgradeJourney(native.Journey):
 
     def reconnect_all(self):
         self.report['reconnectedAt'] = native.utc_now()
-        self.adb('reverse', 'tcp:4011', 'tcp:4011')
-        self.adb('shell', 'svc', 'wifi', 'enable')
-        self.adb('shell', 'svc', 'data', 'enable')
-        self.adb('shell', 'input', 'keyevent', '3')
-        self.adb('shell', 'am', 'start', '-W', '-n', self.component, timeout=30)
-        deadline = time.monotonic() + 180
-        last_error = None
-        while time.monotonic() < deadline:
-            state = self.api('/__fixture__/state')
+        state = None
+        try:
+            self.adb('reverse', 'tcp:4011', 'tcp:4011')
+            self.adb('shell', 'svc', 'wifi', 'enable')
+            self.adb('shell', 'svc', 'data', 'enable')
+            self.adb('shell', 'input', 'keyevent', '3')
+            self.adb('shell', 'am', 'start', '-W', '-n', self.component, timeout=30)
+            deadline = time.monotonic() + 180
+            last_error = None
+            while time.monotonic() < deadline:
+                state = self.api('/__fixture__/state')
+                try:
+                    receipt = assert_upgrade_receipts(state, self.info, self.before, self.report['nativeManualPending'], self.report['reconnectedAt'])
+                    self.report['receipt'] = receipt
+                    (self.results / 'upgrade-acknowledged-server-state.json').write_text(json.dumps(state, indent=2))
+                    self.writes_after_ack = [r for r in state['requests'] if r['method'] in ('POST', 'PATCH', 'PUT', 'DELETE')]
+                    return
+                except AssertionError as error:
+                    last_error = error
+                time.sleep(2)
+            raise AssertionError('The replacement app did not acknowledge all original evidence: ' + str(last_error))
+        except Exception:
+            # Preserve the actual stopped queue error and last synthetic server
+            # state, without exporting the auth database or changing the result.
             try:
-                receipt = assert_upgrade_receipts(state, self.info, self.before, self.report['nativeManualPending'], self.report['reconnectedAt'])
-                self.report['receipt'] = receipt
-                (self.results / 'upgrade-acknowledged-server-state.json').write_text(json.dumps(state, indent=2))
-                self.writes_after_ack = [r for r in state['requests'] if r['method'] in ('POST', 'PATCH', 'PUT', 'DELETE')]
-                return
-            except AssertionError as error:
-                last_error = error
-            time.sleep(2)
-        raise AssertionError('The replacement app did not acknowledge all original evidence: ' + str(last_error))
+                self.capture_failed_reconnect(state)
+            except Exception as diagnostic_error:
+                self.report.setdefault('failedReconnectDiagnostics', {})['captureErrorType'] = type(diagnostic_error).__name__
+            raise
+
+    def capture_failed_reconnect(self, state):
+        receipt = self.report.setdefault('failedReconnectDiagnostics', {'at': native.utc_now()})
+        if state is None:
+            try:
+                state = self.api('/__fixture__/state')
+            except Exception as error:
+                receipt['serverReadErrorType'] = type(error).__name__
+        if state is not None:
+            (self.results / 'upgrade-failed-server-state.json').write_text(json.dumps(state, indent=2))
+            receipt['lastServerStateSaved'] = True
+        try:
+            self.diagnostic('upgrade-failed-before-stop')
+        except Exception as error:
+            receipt['screenErrorType'] = type(error).__name__
+        self.stop()
+        offline = self.pull_database(self.sqlite_path, 'failed-reconnect-offline')
+        actor = self.info['driverA']['id']
+        with sqlite3.connect(offline) as db:
+            db.row_factory = sqlite3.Row
+            actions = []
+            for row in db.execute('SELECT payload FROM outbox'):
+                payload = json.loads(row['payload'])
+                require(payload.get('accountKey') == 'delivery_sync_queue:' + actor,
+                        'Failure diagnostics cannot expose another account queue.')
+                actions.append(payload['item'])
+            points = [dict(row) for row in db.execute('SELECT * FROM gps_points WHERE client_id=?', (GPS_ID,))]
+            history = db.execute('SELECT value FROM app_meta WHERE key=?', ('gps_history:' + compact([actor, actor]),)).fetchone()
+            data = {'actorId': actor, 'sqlitePath': self.sqlite_path, 'sqliteVersion': db.execute('PRAGMA user_version').fetchone()[0],
+                    'actions': actions, 'gps': points, 'gpsHistoryState': json.loads(history[0]) if history else None,
+                    'photoPath': self.photo_path}
+        # Write the queue first so an unreadable/missing photo cannot hide the
+        # recorded upload failure. No RKStorage/authSession copy is retained.
+        output = self.results / 'upgrade-failed-native-state.json'
+        output.write_text(json.dumps(data, indent=2))
+        receipt['stoppedNativeQueueSaved'] = True
+        try:
+            size = self.adb('shell', 'stat', '-c', '%s', self.photo_path, check=False)
+            data['photoExists'] = True if size.isdigit() else None
+            if size.isdigit():
+                data['photoBytes'] = int(size)
+                sha = self.adb('shell', 'sha256sum', self.photo_path).split()[0]
+                require(re.fullmatch(r'[0-9a-f]{64}', sha), 'The failed photo checksum is unavailable.')
+                data['photoSha256'] = sha
+                data['photoOwnerMode'] = self.adb('shell', 'stat', '-c', '%u:%g:%a', self.photo_path)
+                data['photoContext'] = self.app_file_context(self.photo_path)
+        except Exception as error:
+            data['photoDiagnosticErrorType'] = type(error).__name__
+        output.write_text(json.dumps(data, indent=2))
 
     def acknowledged_restart(self):
         self.wait_text('Bags to collect (0)')

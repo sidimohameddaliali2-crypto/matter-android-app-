@@ -591,7 +591,7 @@ class Api24JourneyGuards(unittest.TestCase):
         methods = [method for _, method in api24.API24_STEPS if method != 'setup']
         self.assertEqual(methods, ['login_and_cache', 'offline_cold_start', 'save_no_bags', 'pending_after_restart',
             'reconnect', 'server_confirmation', 'acknowledged_restart', 'repeated_resume', 'final_assertions'])
-        for method in methods + ['capture_pending_sqlite', 'restart', 'finish_text_entry', 'adb']:
+        for method in methods + ['capture_pending_sqlite', 'restart', 'finish_text_entry', 'verify_tab_bar_geometry', 'adb']:
             self.assertIs(getattr(api24.Api24Journey, method), getattr(api24.native.Journey, method))
 
     def test_inherited_login_finishes_email_before_fresh_password_entry_and_keeps_server_assertion(self):
@@ -604,6 +604,7 @@ class Api24JourneyGuards(unittest.TestCase):
             events = []
             journey.tap = Mock(side_effect=lambda *args, **kwargs: events.append(('tap', args[0])))
             journey.wait_text, journey.collection_list, journey.diagnostic = Mock(), Mock(), Mock()
+            journey.verify_tab_bar_geometry = Mock(side_effect=lambda stage: events.append(('tab_bounds', stage)))
             journey.api = Mock(return_value={'requests': [{'method': 'POST', 'path': '/api/auth/login'}]})
             with patch.object(api24.native.Journey, 'enter_text',
                               side_effect=lambda index, value, label, placeholder, secret=False: events.append(('enter', label, secret))), \
@@ -611,7 +612,8 @@ class Api24JourneyGuards(unittest.TestCase):
                               side_effect=lambda index, value, stage, secret=False: events.append(('finish', stage, secret))):
                 journey.login_and_cache()
                 self.assertEqual(events, [('enter', 'email', False), ('finish', 'api24-email', False),
-                    ('enter', 'password', True), ('finish', 'login', True), ('tap', 'Sign in')])
+                    ('enter', 'password', True), ('finish', 'login', True), ('tap', 'Sign in'), ('tab_bounds', '02-online')])
+                journey.verify_tab_bar_geometry.assert_called_once_with('02-online')
                 journey.api.assert_called_once_with('/__fixture__/state')
                 journey.api.return_value = {'requests': []}
                 with self.assertRaisesRegex(AssertionError, 'never reached the real auth route'):

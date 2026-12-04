@@ -81,6 +81,83 @@ def find_node(root, text, *, exact=False):
     return min(matches, key=lambda item: item[0])[1] if matches else None
 
 
+def tab_bar_geometry(root):
+    expected = ('Dashboard', 'Delivery', 'Return Bag', 'Route', 'Profile')
+    parents = {child: node for node in root.iter() for child in node}
+    errors = []
+
+    def within(inner, outer):
+        return (inner is not None and outer is not None and outer[0] <= inner[0] < inner[2] <= outer[2]
+                and outer[1] <= inner[1] < inner[3] <= outer[3])
+
+    def intersects(first, second):
+        return (first is not None and second is not None and max(first[0], second[0]) < min(first[2], second[2])
+                and max(first[1], second[1]) < min(first[3], second[3]))
+
+    def unique_frame(resource):
+        nodes = [node for node in root.iter('node')
+                 if node.get('package') == PACKAGE and node.get('resource-id') == resource]
+        if len(nodes) != 1 or bounds(nodes[0]) is None:
+            errors.append('Expected one positive QA frame: ' + resource)
+            return None, None
+        return nodes[0], bounds(nodes[0])
+
+    content, content_bounds = unique_frame('android:id/content')
+    qa_root, qa_bounds = unique_frame(PACKAGE + ':id/action_bar_root')
+    if not within(content_bounds, qa_bounds):
+        errors.append('QA content lies outside its observed application root.')
+    navigation_nodes = [node for node in root.iter('node')
+        if node.get('package') in (PACKAGE, 'android', 'com.android.systemui')
+        and node.get('resource-id') in ('android:id/navigationBarBackground',
+                                      'com.android.systemui:id/navigation_bar_frame',
+                                      'com.android.systemui:id/navigation_bar_view')]
+    navigation_regions = [{'resourceId': node.get('resource-id'), 'bounds': bounds(node)} for node in navigation_nodes]
+    observed_regions = [region['bounds'] for region in navigation_regions if region['bounds'] is not None]
+    tabs = []
+    targets = []
+    for label in expected:
+        matches = []
+        for node in root.iter('node'):
+            if (node.get('package') != PACKAGE or node.get('class') != 'android.widget.TextView'
+                    or node.get('text') != label):
+                continue
+            ancestor = parents.get(node)
+            target = None
+            belongs_to_content = False
+            while ancestor is not None:
+                if ancestor is content:
+                    belongs_to_content = True
+                description = ancestor.get('content-desc', '')
+                if (target is None and ancestor.get('package') == PACKAGE and ancestor.get('clickable') == 'true'
+                        and (description == label or description.startswith(label + ', '))):
+                    target = ancestor
+                ancestor = parents.get(ancestor)
+            if target is not None and belongs_to_content:
+                matches.append((node, target))
+        if len(matches) != 1:
+            errors.append('Expected one actual text label inside its own clickable QA tab: ' + label)
+            tabs.append({'label': label, 'matches': len(matches), 'labelBounds': None, 'targetBounds': None})
+            continue
+        node, target = matches[0]
+        label_bounds, target_bounds = bounds(node), bounds(target)
+        tabs.append({'label': label, 'matches': 1, 'labelBounds': label_bounds, 'targetBounds': target_bounds})
+        if node.get('enabled') != 'true' or target.get('enabled') != 'true':
+            errors.append('Tab label or target is disabled: ' + label)
+        if not within(label_bounds, target_bounds):
+            errors.append('Tab label has empty or clipped bounds outside its target: ' + label)
+        if not within(target_bounds, content_bounds) or not within(target_bounds, qa_bounds):
+            errors.append('Tab target lies outside the observed QA content/root: ' + label)
+        if any(intersects(target_bounds, region) for region in observed_regions):
+            errors.append('Tab target intersects an observed system navigation region: ' + label)
+        if any(target is prior or intersects(target_bounds, bounds(prior)) for prior in targets):
+            errors.append('Tab targets are duplicated or overlapping: ' + label)
+        targets.append(target)
+    return {'status': 'failed' if errors else 'passed', 'qaContentBounds': content_bounds, 'qaRootBounds': qa_bounds,
+            'navigationRegionObserved': bool(observed_regions), 'navigationRegions': navigation_regions,
+            'navigationObservation': 'positive_ui_hierarchy_bounds' if observed_regions else 'not_exposed_in_ui_hierarchy',
+            'tabs': tabs, 'errors': errors}
+
+
 def keyboard_state(input_method, windows):
     # InputMethodService.IME_VISIBLE is bit 0x2. These are diagnostics and
     # readiness facts, never permission to send activity navigation keys:
@@ -404,6 +481,23 @@ class Journey:
             # Diagnostics must not replace the original failing journey step.
             (self.results / (name + '-meminfo-error.txt')).write_text(str(error))
 
+    def verify_tab_bar_geometry(self, stage):
+        for attempt in range(1, 4):
+            root = self.tree()
+            state = self.read_keyboard_state(stage + '-tab-bounds-' + str(attempt))
+            if (state['qaWindowFocused'] is True and state['imeWindowVisible'] is False
+                    and state['sampleDurationMs'] <= 3000):
+                break
+        else:
+            raise AssertionError('Tab bounds require a freshly focused QA window with the keyboard hidden after three observations.')
+        geometry = tab_bar_geometry(root)
+        geometry.update(stage=stage, observedAt=utc_now())
+        self.report.setdefault('tabBarGeometry', []).append(geometry)
+        self.save_report()
+        (self.results / (stage + '-tab-bounds.xml')).write_bytes((self.results / 'last-window.xml').read_bytes())
+        (self.results / (stage + '-tab-bounds.png')).write_bytes(self.adb('exec-out', 'screencap', '-p', binary=True))
+        require(geometry['status'] == 'passed', 'Native tab bar geometry failed: ' + '; '.join(geometry['errors']))
+
     def step(self, name, work):
         entry = {'name': name, 'startedAt': utc_now(), 'status': 'running'}
         self.report['steps'].append(entry)
@@ -571,6 +665,7 @@ class Journey:
         self.finish_text_entry(1, self.info['driverA']['password'], 'login', secret=True)
         self.tap('Sign in', exact=True)
         self.wait_text('Dashboard', timeout=75)
+        self.verify_tab_bar_geometry('02-online')
         self.collection_list()
         state = self.api('/__fixture__/state')
         require(any(request['method'] == 'POST' and request['path'] == '/api/auth/login' for request in state['requests']),
@@ -615,6 +710,7 @@ class Journey:
         self.tap('Synthetic Customer')
         self.wait_text('No-bag report saved')
         self.wait_text(PENDING_TEXT)
+        self.verify_tab_bar_geometry('05-pending-after-restart')
         assert_unsubmitted(self.api('/__fixture__/state'), self.info, self.original_bags)
         self.diagnostic('05-pending-after-restart')
 

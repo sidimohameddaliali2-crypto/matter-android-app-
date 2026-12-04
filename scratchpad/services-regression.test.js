@@ -1,5 +1,6 @@
 // Regression tests for delivery parsing, offline recovery and notifications.
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import NativeFileSystem from '../node_modules/expo-file-system/build/ExpoFileSystem';
 import { configureStore } from '@reduxjs/toolkit';
 import api from '../src/services/api';
 import { deliveryService } from '../src/services/deliveryService';
@@ -150,26 +151,28 @@ describe('API services and offline operations', () => {
     upload.mockRestore();
   });
   test('HTTP 200 upload missing URL is rejected', async () => {
-    const previousFetch = global.fetch;
-    global.fetch = jest.fn().mockResolvedValue({ ok: true, text: async () => '{"success":true}' });
+    const nativeUpload = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start')
+      .mockResolvedValue({ status: 200, body: '{"success":true}', headers: {} });
     try { await expect(deliveryService.uploadPhoto({ uri: 'file://a.jpg' })).rejects.toThrow('no image URL'); }
-    finally { global.fetch = previousFetch; }
+    finally { nativeUpload.mockRestore(); }
   });
 
   test('a stalled photo upload aborts and remains retryable', async () => {
     jest.useFakeTimers();
-    const previousFetch = global.fetch;
-    global.fetch = jest.fn((_url, { signal }) => new Promise((_, reject) => {
-      signal.addEventListener('abort', () => reject(new Error('Aborted')));
-    }));
+    let rejectNative;
+    const nativeUpload = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start')
+      .mockImplementation(() => new Promise((_, reject) => { rejectNative = reject; }));
+    const cancel = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'cancel')
+      .mockImplementation(() => rejectNative(new Error('Aborted')));
     try {
       const upload = deliveryService.uploadPhoto({ uri: 'file://a.jpg' }, 'test-token');
       const outcome = expect(upload).rejects.toThrow('Photo upload timed out');
       await jest.advanceTimersByTimeAsync(30_000);
       await outcome;
-      expect(global.fetch.mock.calls[0][1].signal.aborted).toBe(true);
+      expect(cancel).toHaveBeenCalledTimes(1);
     } finally {
-      global.fetch = previousFetch;
+      nativeUpload.mockRestore();
+      cancel.mockRestore();
     }
   });
   test('clears only successfully synced items', async () => {

@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystem from 'expo-file-system/legacy';
+import NativeFileSystem from '../../node_modules/expo-file-system/build/ExpoFileSystem';
 import { MemoryOfflineRepository } from './memoryRepository';
 import { deliveryService } from '../services/deliveryService';
 import {
@@ -215,38 +216,34 @@ test('switching accounts preserves orphaned and foreign photos, including interr
 
 test('the real upload request carries the persisted proof ID and owner credential on every retry', async () => {
   const repo = new MemoryOfflineRepository();
-  const interrupted = photo('proof-id', '2026-06-01T10:00:00Z', 'syncing');
+  const interrupted = { ...photo('proof-id', '2026-06-01T10:00:00Z', 'syncing'), localUri: 'file:///documents/proof-id.jpg' };
   await repo.insertPhoto(interrupted);
-  const fetch = jest.spyOn(global, 'fetch');
-  const append = jest.spyOn(FormData.prototype, 'append');
+  const upload = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start');
   try {
-    fetch.mockRejectedValueOnce(new Error('connection interrupted'));
-    fetch.mockResolvedValueOnce({ok: true, text: async () => '{"url":"https://cdn/ack.jpg"}'} as Response);
+    upload.mockRejectedValueOnce(new Error('connection interrupted'));
+    upload.mockResolvedValueOnce({status: 200, body: '{"url":"https://cdn/ack.jpg"}', headers: {}});
     await expect(uploadNextPendingPhoto({repo, now: 0})).resolves.toBe('failed');
     expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
     await expect(uploadNextPendingPhoto({repo, now: 60_000})).resolves.toBe('uploaded');
-    expect(append.mock.calls.filter(call => call[0] === 'clientId')).toEqual([
-      ['clientId', 'proof-id'], ['clientId', 'proof-id'],
-    ]);
-    for (const [, request] of fetch.mock.calls) {
+    expect(upload.mock.calls.map(([, , request]) => request.parameters.clientId)).toEqual(['proof-id', 'proof-id']);
+    for (const [, file, request] of upload.mock.calls) {
+      expect(file.uri).toBe(interrupted.localUri);
       expect(request.headers.Authorization).toBe('Bearer token-A');
     }
   } finally {
-    append.mockRestore();
-    fetch.mockRestore();
+    upload.mockRestore();
   }
 });
 
 test('queued proof upload includes its order binding alongside the stable client ID', async () => {
-  const fetch = jest.spyOn(global, 'fetch').mockResolvedValue({ok: true, text: async () => '{"url":"https://cdn/proof.jpg"}'} as Response);
-  const append = jest.spyOn(FormData.prototype, 'append');
+  const upload = jest.spyOn(NativeFileSystem.FileSystemUploadTask.prototype, 'start')
+    .mockResolvedValue({status: 200, body: '{"url":"https://cdn/proof.jpg"}', headers: {}});
   try {
     await deliveryService.uploadPhoto({uri: 'file://documents/delivery-photos/proof.jpg', clientId: 'proof-stable', orderId: 'order-bound'}, 'original-token');
-    expect(append).toHaveBeenCalledWith('clientId', 'proof-stable');
-    expect(append).toHaveBeenCalledWith('orderId', 'order-bound');
-    expect(fetch).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({headers: expect.objectContaining({Authorization: 'Bearer original-token'})}));
+    expect(upload).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({uri: 'file://documents/delivery-photos/proof.jpg'}),
+      expect.objectContaining({parameters: {clientId: 'proof-stable', orderId: 'order-bound'},
+        headers: expect.objectContaining({Authorization: 'Bearer original-token'})}));
   } finally {
-    append.mockRestore();
-    fetch.mockRestore();
+    upload.mockRestore();
   }
 });

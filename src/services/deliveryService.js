@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { File, UploadType } from 'expo-file-system';
 import api from './api';
 import logger from '../utils/logger';
 
@@ -101,40 +102,49 @@ export const deliveryService = {
   async uploadPhoto(photoInput, sessionToken) {
     const photoAsset = getPhotoAsset(photoInput);
 
-    if (!photoAsset) {
+    if (!photoAsset || typeof photoAsset.uri !== 'string') {
       throw Object.assign(new Error('Invalid delivery photo format'), { retryable: false });
     }
 
-    const formData = new FormData();
-    formData.append('image', photoAsset);
     const privateName = typeof photoAsset.uri === 'string' && /\/delivery-photos\/([a-zA-Z0-9_-]+\.jpg)$/.exec(photoAsset.uri)?.[1];
     const clientId = photoInput?.clientId || (privateName ? `legacy-proof:${privateName}` : null);
-    if (clientId) formData.append('clientId', clientId);
     const orderId = photoInput?.orderId || photoInput?.capture?.orderId;
-    if (orderId) formData.append('orderId', orderId);
 
     const token = sessionToken === undefined ? await AsyncStorage.getItem('token') : sessionToken;
     const uploadUrl = `${api.defaults.baseURL}/upload/delivery-photo`;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 30_000);
+    let task;
     let response;
     let responseText;
     try {
-      response = await fetch(uploadUrl, {
-        method: 'POST',
+      // Expo's global fetch no longer accepts React Native URI-only FormData
+      // parts. This public native uploader streams the original private file
+      // without loading another whole image or multipart copy into JS memory.
+      task = new File(photoAsset.uri).createUploadTask(uploadUrl, {
+        httpMethod: 'POST',
+        uploadType: UploadType.MULTIPART,
+        fieldName: 'image',
+        mimeType: photoAsset.type,
+        parameters: {
+          ...(clientId ? { clientId } : {}),
+          ...(orderId ? { orderId } : {}),
+        },
         headers: {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
           Accept: 'application/json',
         },
-        body: formData,
+        sessionType: 'foreground',
         signal: controller.signal,
       });
-      responseText = await response.text();
+      response = await task.uploadAsync();
+      responseText = response.body;
     } catch (error) {
       if (controller.signal.aborted) throw new Error('Photo upload timed out. Please try again.');
       throw error;
     } finally {
       clearTimeout(timeout);
+      task?.release();
     }
     let payload = null;
 
@@ -144,8 +154,12 @@ export const deliveryService = {
       payload = null;
     }
 
-    if (!response.ok) {
-      throw Object.assign(new Error(payload?.message || 'Photo upload failed'), { status: response.status });
+    if (!(response.status >= 200 && response.status < 300)) {
+      const headers = Object.fromEntries(Object.entries(response.headers || {}).map(([key, value]) => [key.toLowerCase(), value]));
+      throw Object.assign(new Error(payload?.message || 'Photo upload failed'), {
+        status: response.status,
+        response: { status: response.status, data: payload, headers },
+      });
     }
 
     const photoUrl = payload?.url || payload?.data?.url || payload?.data?.photoUrl;

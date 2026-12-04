@@ -1,7 +1,9 @@
 import React from 'react';
+import { useWindowDimensions } from 'react-native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { createStackNavigator } from '@react-navigation/stack';
 import { getFocusedRouteNameFromRoute } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import MatterNavIcon from '../components/MatterNavIcon';
 import { colors } from '../theme/matterTheme';
 
@@ -40,9 +42,7 @@ const DeliveryStackNavigator = () => (
 );
 
 const BASE_TAB_BAR_STYLE = {
-  height: 82,
   paddingTop: 8,
-  paddingBottom: 10,
   backgroundColor: colors.bgAlt,
   borderTopColor: colors.border,
   borderTopWidth: 1,
@@ -54,6 +54,14 @@ const shouldHideTabBar = (route) => {
 };
 
 const TabNavigator = () => {
+  const insets = useSafeAreaInsets();
+  const { fontScale } = useWindowDimensions();
+  const tabBarStyle = {
+    ...BASE_TAB_BAR_STYLE,
+    height: 82 + insets.bottom + Math.ceil(24 * Math.max(0, fontScale - 1)),
+    paddingBottom: 10 + insets.bottom,
+  };
+
   return (
     <Tab.Navigator
       screenOptions={({ route }) => ({
@@ -76,7 +84,7 @@ const TabNavigator = () => {
         },
         tabBarActiveTintColor: colors.lime,
         tabBarInactiveTintColor: colors.muted,
-        tabBarStyle: BASE_TAB_BAR_STYLE,
+        tabBarStyle,
         tabBarItemStyle: {
           paddingVertical: 6,
         },
@@ -99,8 +107,8 @@ const TabNavigator = () => {
         options={({ route }) => ({
           tabBarLabel: 'Delivery',
           tabBarStyle: shouldHideTabBar(route)
-            ? { ...BASE_TAB_BAR_STYLE, display: 'none' }
-            : BASE_TAB_BAR_STYLE,
+            ? { ...tabBarStyle, display: 'none' }
+            : tabBarStyle,
         })}
       />
       <Tab.Screen
