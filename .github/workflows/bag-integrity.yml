@@ -36,6 +36,9 @@ jobs:
   android-apk:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    permissions:
+      contents: read
+      pull-requests: read
     env:
       MATTER_TEST_BUILD: '1'
       EXPO_PUBLIC_OFFLINE_SQLITE: '1'
@@ -75,10 +78,45 @@ jobs:
           cache-provider: basic
           # Reuse this PR's cache on subsequent QA builds; forks only read it.
           cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+      - name: Restore Gradle task outputs from earlier builds
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          # setup-gradle's basic cache key only changes with the Gradle files, so an
+          # exact hit is never re-saved and its build cache stays frozen.
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-${{ hashFiles('package-lock.json') }}-${{ github.sha }}
+          restore-keys: |
+            gradle-build-cache-${{ hashFiles('package-lock.json') }}-
+            gradle-build-cache-
+      - name: Choose native CPU types
+        id: abis
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        # The emulators only need x86_64, and compiling arm64 too doubles the native build.
+        # Pushes to main and PRs that can change native code still build the arm64 phone APK
+        # and run its 16 KiB page check.
+        run: |
+          set -euo pipefail
+          abis=arm64-v8a,x86_64
+          if [ "$EVENT" = pull_request ]; then
+            gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
+              --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed.txt"
+            count=$(wc -l < "$RUNNER_TEMP/changed.txt")
+            if [ "$count" -lt 3000 ] && ! grep -qE '^(package\.json|package-lock\.json|app\.json|app\.config\.js|eas\.json|android/|patches/|plugins/|scripts/check-android-native-alignment\.py|\.github/workflows/bag-integrity\.yml)' "$RUNNER_TEMP/changed.txt"; then
+              abis=x86_64
+            fi
+          fi
+          echo "list=$abis" >> "$GITHUB_OUTPUT"
+          echo "Native CPU types: $abis" >> "$GITHUB_STEP_SUMMARY"
       - name: Compile standalone test APK
         working-directory: android
-        # QA supports arm64 phones and the hosted x86_64 emulator. Production keeps all ABIs.
-        run: ./gradlew :app:writeMatterReleaseDependencies :app:assembleRelease --no-daemon --max-workers=2 --build-cache -PreactNativeArchitectures=arm64-v8a,x86_64
+        env:
+          ABIS: ${{ steps.abis.outputs.list }}
+        run: ./gradlew :app:writeMatterReleaseDependencies :app:assembleRelease --no-daemon --max-workers=2 --build-cache "-PreactNativeArchitectures=$ABIS"
       - name: Retain Android floor and QA signing evidence
         shell: bash
         run: |
@@ -97,13 +135,18 @@ jobs:
           "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "${apks[0]}" > android/app/build/reports/matter/apk-signing.txt
       - name: Verify actual APK supports 16 KiB native page layouts
         shell: bash
+        env:
+          ABIS: ${{ steps.abis.outputs.list }}
         run: |
           set -euo pipefail
           python3 scripts/test-android-native-alignment.py
           apks=(android/app/build/outputs/apk/release/*.apk)
           [[ ${#apks[@]} == 1 && -f "${apks[0]}" ]]
+          required=()
+          IFS=, read -ra abis <<< "$ABIS"
+          for abi in "${abis[@]}"; do required+=(--require-abi "$abi"); done
           python3 scripts/check-android-native-alignment.py "${apks[0]}" \
-            --require-abi arm64-v8a --require-abi x86_64 \
+            "${required[@]}" \
             --zipalign "$ANDROID_HOME/build-tools/37.0.0/zipalign" \
             --json-output native-alignment-results/apk-layout.json
       - name: Verify selected and packaged release HTTP dependencies
