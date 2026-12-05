@@ -1,9 +1,11 @@
 name: Claude code review
-# AI review of every same-repo pull request. It comments; it never approves,
+# AI review of same-repo pull requests. It comments; it never approves,
 # pushes or blocks a merge. Rules it checks live in CLAUDE.md.
+# Runs once per PR: the plugin's code-review command stops if Claude has
+# already commented, so re-running on every push would review nothing.
 on:
   pull_request:
-    types: [opened, synchronize, ready_for_review, reopened]
+    types: [opened, ready_for_review, reopened]
 permissions:
   contents: read
   pull-requests: read
@@ -19,13 +21,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Check the review key is configured
+      - name: Check the Claude token is configured
         id: key
         env:
-          HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          HAS_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
         run: |
           if [ "$HAS_KEY" != "true" ]; then
-            echo "::notice::ANTHROPIC_API_KEY is not set, so the AI review is skipped."
+            echo "::notice::CLAUDE_CODE_OAUTH_TOKEN is not set, so the AI review is skipped."
           fi
           echo "present=$HAS_KEY" >> "$GITHUB_OUTPUT"
       - if: steps.key.outputs.present == 'true'
@@ -36,7 +38,8 @@ jobs:
       - if: steps.key.outputs.present == 'true'
         uses: anthropics/claude-code-action@55f40d5a5f8e26ab89392273c9ba4aa91db07a19 # v1.0.295
         with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Subscription token from `claude setup-token`; usage counts against that plan.
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           plugin_marketplaces: https://github.com/anthropics/claude-plugins-official.git
           plugins: code-review@claude-plugins-official
           prompt: /code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}
