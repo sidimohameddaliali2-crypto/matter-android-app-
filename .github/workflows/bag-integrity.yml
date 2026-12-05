@@ -94,10 +94,9 @@ jobs:
           CCACHE_MAXSIZE: 2G
           CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
         # QA supports arm64 phones and the hosted x86_64 emulator. Production keeps all ABIs.
-        # The public-repository runner has 4 vCPUs, so Gradle uses all of them.
         run: |
           ccache --zero-stats
-          ./gradlew :app:writeMatterReleaseDependencies :app:assembleRelease --no-daemon --max-workers=4 --build-cache -PreactNativeArchitectures=arm64-v8a,x86_64
+          ./gradlew :app:writeMatterReleaseDependencies :app:assembleRelease --no-daemon --max-workers=2 --build-cache -PreactNativeArchitectures=arm64-v8a,x86_64
       - name: Report native compiler cache use
         if: always()
         env:
