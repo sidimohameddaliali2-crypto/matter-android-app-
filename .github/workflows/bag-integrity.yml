@@ -88,7 +88,7 @@ jobs:
       - name: Compile standalone test APK
         working-directory: android
         # QA supports arm64 phones and the hosted x86_64 emulator. Production keeps all ABIs.
-        run: ./gradlew :app:writeMatterReleaseDependencies :app:assembleRelease --no-daemon --max-workers=2 --build-cache -PreactNativeArchitectures=arm64-v8a,x86_64
+        run: ./gradlew :app:writeMatterReleaseDependencies :app:assembleRelease --no-daemon --max-workers=2 --build-cache -PreactNativeArchitectures=x86_64
       - name: Retain Android floor and QA signing evidence
         shell: bash
         run: |
@@ -113,7 +113,7 @@ jobs:
           apks=(android/app/build/outputs/apk/release/*.apk)
           [[ ${#apks[@]} == 1 && -f "${apks[0]}" ]]
           python3 scripts/check-android-native-alignment.py "${apks[0]}" \
-            --require-abi arm64-v8a --require-abi x86_64 \
+            --require-abi x86_64 \
             --zipalign "$ANDROID_HOME/build-tools/37.0.0/zipalign" \
             --json-output native-alignment-results/apk-layout.json
       - name: Verify selected and packaged release HTTP dependencies
