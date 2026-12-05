@@ -9,6 +9,7 @@ node_modules
 
 *.md
 !docs/offline-first-gps.md
+!/CLAUDE.md
 
 # Generated reports, local device captures, and build artifacts
 coverage/
