@@ -657,3 +657,30 @@ test('a late v3 receipt after sign-out can only confirm the original account que
   await sync.configureAccount('driver-a');
   expect((await sync.getSyncQueue())[0]).toMatchObject({ id: queueItem.id, status: 'synced', confirmedStatus: 'completed' });
 });
+
+test('a completion whose response was lost is resent after an app restart with the original operation only', async () => {
+  const repo = new MemoryOfflineRepository();
+  await sync.adoptStorageAdapter(createOutboxQueueStorage(repo));
+  const queued = await sync.addToSyncQueue('stop-a', 'completeDelivery', { status: 'delivered', proof: { bagId: 'BAG-0042' } });
+  const lost = Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK' });
+  api.post.mockRejectedValueOnce(lost);
+  await sync.processSyncQueue();
+  expect(api.post).toHaveBeenCalledTimes(1);
+  expect((await sync.getSyncQueue()).map(item => item.status)).not.toContain('synced');
+
+  await sync.adoptStorageAdapter(null);
+  await sync.configureAccount(null);
+  await sync.configureAccount('driver-a');
+  await sync.adoptStorageAdapter(createOutboxQueueStorage(repo));
+  api.post.mockResolvedValue({ data: { success: true, delivery: { _id: 'stop-a', status: 'delivered' } } });
+  await sync.processSyncQueue();
+
+  expect(api.post).toHaveBeenCalledTimes(2);
+  const sent = api.post.mock.calls.map(call => call[1].operationId);
+  expect(sent).toEqual([queued.operationId, queued.operationId]);
+  const rows = await sync.getSyncQueue();
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ operationId: queued.operationId, status: 'synced' });
+  await sync.processSyncQueue();
+  expect(api.post).toHaveBeenCalledTimes(2);
+});
