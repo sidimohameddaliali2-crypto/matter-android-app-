@@ -75,6 +75,16 @@ jobs:
           cache-provider: basic
           # Reuse this PR's cache on subsequent QA builds; forks only read it.
           cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+      - name: Restore Gradle task outputs from earlier builds
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          # setup-gradle's basic cache key only changes with the Gradle files, so an
+          # exact hit is never re-saved and its build cache stays frozen.
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-${{ hashFiles('package-lock.json') }}-${{ github.sha }}
+          restore-keys: |
+            gradle-build-cache-${{ hashFiles('package-lock.json') }}-
+            gradle-build-cache-
       - name: Compile standalone test APK
         working-directory: android
         # QA supports arm64 phones and the hosted x86_64 emulator. Production keeps all ABIs.
