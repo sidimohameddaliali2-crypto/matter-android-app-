@@ -20,6 +20,7 @@ import CollectionReceipts from '../components/CollectionReceipts';
 import { useAuth } from '../contexts/AuthContext';
 import { notificationService } from '../services/notificationService';
 import { colors } from '../theme/matterTheme';
+import { deliveryInstructions } from '../utils/deliveryInstructions';
 
 const STATUS_TABS = [
   { key: 'pending', label: 'Pending', color: colors.blue },
@@ -55,7 +56,7 @@ const DeliveryItem = ({ item, index, onPress }) => {
   const customerZone =
     customer.zone || customer.area || customer.district || customer.sector ||
     item.zone || item.area || item.district || item.sector || 'Zone —';
-  const instructions = customer.specialInstructions || item.specialInstructions || item.notes;
+  const instructions = deliveryInstructions(item);
   const bagsAssigned = item.bagsAssigned ?? item.items ?? 0;
   const stopNumber = item.stop ?? item.sequence ?? item.order ?? index + 1;
 

@@ -17,6 +17,7 @@ import useCollectionCapture, { addCollectionLabel, collectionQuantities } from '
 import { isBagCode, hasBagExceptions } from '../utils/bagId';
 import logger from '../utils/logger';
 import { colors } from '../theme/matterTheme';
+import { deliveryInstructions } from '../utils/deliveryInstructions';
 
 // Matches the "MATTER Driver App" design's brand marks for the two map buttons.
 const GoogleMapsIcon = ({ size = 22 }) => (
@@ -437,7 +438,7 @@ const DeliveryDetailsScreen = ({ navigation, route }) => {
       time: '',
     };
   })();
-  const specialInstructions = customer.specialInstructions || delivery?.specialInstructions;
+  const specialInstructions = deliveryInstructions(delivery);
 
   const handleCopyAddress = async () => {
     if (!fullAddressText) return;

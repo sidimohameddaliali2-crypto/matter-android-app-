@@ -11,6 +11,8 @@ import AppNavigator from './src/navigation/AppNavigator';
 import { navigationRef } from './src/navigation/navigationRef';
 import useDriverWorklistSync from './src/hooks/useDriverWorklistSync';
 import usePushNotificationDeepLink from './src/hooks/usePushNotificationDeepLink';
+import useRequiredUpdate from './src/hooks/useRequiredUpdate';
+import UpdateRequired from './src/components/UpdateRequired';
 import { StatusBar } from 'expo-status-bar';
 import { useFonts } from 'expo-font';
 import { Ionicons } from '@expo/vector-icons';
@@ -31,6 +33,16 @@ installOfflineFirst();
 const AppContent = () => {
   const invalidateWorklist = useDriverWorklistSync();
   const checkColdStartNotification = usePushNotificationDeepLink(invalidateWorklist);
+  const update = useRequiredUpdate();
+
+  if (update.required) {
+    return (
+      <SafeAreaProvider>
+        <StatusBar style="light" />
+        <UpdateRequired message={update.message} updateUrl={update.updateUrl} />
+      </SafeAreaProvider>
+    );
+  }
 
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>

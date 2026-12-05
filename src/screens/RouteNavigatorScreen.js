@@ -27,6 +27,7 @@ import {
   beginRouteRequest, finishRouteRequest, readRouteDirections, saveRouteDirections,
   validDirections, routeWorklistKey, routeContextKey, dubaiServiceDate,
 } from '../utils/routeDirections';
+import { deliveryInstructions } from '../utils/deliveryInstructions';
 
 const GPS_WATCH_OPTIONS = { accuracy: Location.Accuracy.Balanced, timeInterval: 5000, distanceInterval: 25 };
 
@@ -229,7 +230,7 @@ export default function RouteNavigatorScreen({ navigation }) {
         bags: d.bagsAssigned ?? d.items ?? 0,
         bagType: /cooler|cold|chilled/i.test(d.taskType || '') ? 'cooler' : 'paper',
         kind: isCollectionItem(d) ? 'collection' : 'pending',
-        note: customer.specialInstructions || d.specialInstructions || d.notes || ''
+        note: deliveryInstructions(d)
       };
     });
   }, [deliveries, completedDeliveries]);
